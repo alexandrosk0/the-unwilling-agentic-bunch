@@ -132,45 +132,46 @@ scan_ui_include_direction_file() {
     local -a lines=()
     local line
     while IFS= read -r line || [ -n "$line" ]; do lines+=("$line"); done < "$path"
-    local n=${#lines[@]} i j spec base rule
+    local n=${#lines[@]} i j spec base rule hits is_ac
     local re='^[[:space:]]*#[[:space:]]*include[[:space:]]*"([^"]+)"'
     for ((i = 0; i < n; i++)); do
         # Quote-form includes only; a comment mention of the path or an angle-bracket include never
         # matches.
         [[ "${lines[$i]}" =~ $re ]] || continue
         spec="${BASH_REMATCH[1]}"
-        rule=no-ui-include-in-domain
-        case "$spec" in
-            Ui/*) ;;
-            *)
-                base="${spec##*[/\\]}"
-                # Case-insensitive: the MSVC target resolves `appcontroller.h` to the same file.
-                # Spelled as a glob (not nocasematch / ${,,}) to keep the driver bash-3-safe.
-                case "$base" in
-                    [Aa][Pp][Pp][Cc][Oo][Nn][Tt][Rr][Oo][Ll][Ll][Ee][Rr].[Hh]) rule=no-appcontroller-include-in-domain ;;
-                    *) rule="" ;;
-                esac
-                if [ -n "$rule" ]; then
-                    # Out of scope for the Mcp plugin (see the header comment).
-                    case "/$f" in /Source/Plugins/Mcp/*|*/Source/Plugins/Mcp/*) continue ;; esac
-                else
-                    rule=no-ui-include-in-domain
-                    case "$spec" in */*|*\\*|*'|'*) continue ;; esac
-                    _uii_bare_resolves_to_ui "$spec" "$f" || continue
-                fi
-                ;;
+        # The two rules are evaluated INDEPENDENTLY: one include can hit both (`"Ui/AppController.h"`),
+        # and each hit carries its own deviation token, so one rule's escape never hides the other.
+        hits=""
+        # Case-insensitive AppController.h basename: the MSVC target resolves `appcontroller.h` to
+        # the same file. Spelled as a glob (not nocasematch / ${,,}) to keep the driver bash-3-safe.
+        base="${spec##*[/\\]}"
+        is_ac=0
+        case "$base" in
+            [Aa][Pp][Pp][Cc][Oo][Nn][Tt][Rr][Oo][Ll][Ll][Ee][Rr].[Hh])
+                is_ac=1
+                # Out of scope for the Mcp plugin (see the header comment).
+                case "/$f" in /Source/Plugins/Mcp/*|*/Source/Plugins/Mcp/*) ;; *) hits="no-appcontroller-include-in-domain" ;; esac ;;
         esac
-        # Nearest non-blank line ABOVE the include may carry the suppressing deviation (mirrors the
-        # include-cycle / dup nearest-non-blank-above grammar). The token is per rule id.
-        local dev=0
-        for ((j = i - 1; j >= 0; j--)); do
-            [[ "${lines[$j]}" =~ ^[[:space:]]*$ ]] && continue
-            case "${lines[$j]}" in *"SMATCHET_DEVIATION(rule=$rule"*) dev=1 ;; esac
-            break
+        case "$spec" in
+            Ui/*) hits="no-ui-include-in-domain $hits" ;;
+            */*|*\\*|*'|'*) ;;
+            # A bare AppController.h never went through bare-name Ui resolution; keep it that way so
+            # the Ui rule is unchanged for every AppController spelling.
+            *) if [ "$is_ac" -eq 0 ] && _uii_bare_resolves_to_ui "$spec" "$f"; then hits="no-ui-include-in-domain $hits"; fi ;;
+        esac
+        for rule in $hits; do
+            # Nearest non-blank line ABOVE the include may carry the suppressing deviation (mirrors
+            # the include-cycle / dup nearest-non-blank-above grammar). The token is per rule id.
+            local dev=0
+            for ((j = i - 1; j >= 0; j--)); do
+                [[ "${lines[$j]}" =~ ^[[:space:]]*$ ]] && continue
+                case "${lines[$j]}" in *"SMATCHET_DEVIATION(rule=$rule"*) dev=1 ;; esac
+                break
+            done
+            if [ "$dev" -eq 0 ]; then
+                printf '%s\t%s:%s\n' "$rule" "$f" "$((i + 1))"
+            fi
         done
-        if [ "$dev" -eq 0 ]; then
-            printf '%s\t%s:%s\n' "$rule" "$f" "$((i + 1))"
-        fi
     done
 }
 

@@ -508,6 +508,20 @@ case "$MODE" in
     printf '// SMATCHET_DEVIATION(rule=no-ui-include-in-domain; reason=test; owner=x; revisit=2099-01-01)\n#include "AppController.h"\n' > "$_uii_inc"
     if [ -z "$(scan_ui_include_direction_file "$_uii_inc")" ]; then
         echo "SELFTEST FAIL: no-appcontroller-include-in-domain was escaped by the no-ui-include-in-domain deviation token" >&2; miss=1; fi
+    # One include can hit both rules; the Ui rule's deviation must not hide the AppController hit.
+    printf '// SMATCHET_DEVIATION(rule=no-ui-include-in-domain; reason=test; owner=x; revisit=2099-01-01)\n#include "Ui/AppController.h"\n' > "$_uii_inc"
+    if [ "$(scan_ui_include_direction_file "$_uii_inc")" != "$(printf 'no-appcontroller-include-in-domain\t%s:2' "$_uii_inc")" ]; then
+        echo "SELFTEST FAIL: a no-ui-include-in-domain deviation hid the no-appcontroller-include-in-domain hit on a Ui/AppController.h include" >&2; miss=1; fi
+    printf '#include "Ui/AppController.h"\n' > "$_uii_inc"
+    if [ "$(scan_ui_include_direction_file "$_uii_inc" | wc -l | tr -d ' ')" != "2" ]; then
+        echo "SELFTEST FAIL: Ui/AppController.h must hit both include-direction rules" >&2; miss=1; fi
+    # A Ui-dir file named AppController.h must not make a bare `"AppController.h"` fire the Ui rule
+    # (that spelling never went through bare-name Ui resolution) nor leak into the Mcp carve-out.
+    : > "$_uii_fx/Source/Core/include/Ui/AppController.h"; _UIINCLUDE_UI_SET_FOR=""
+    printf '#include "AppController.h"\n' > "$_uii_inc"
+    if [ "$(scan_ui_include_direction_file "$_uii_inc")" != "$(printf 'no-appcontroller-include-in-domain\t%s:1' "$_uii_inc")" ]; then
+        echo "SELFTEST FAIL: a bare AppController.h include must hit only the AppController rule even when a Ui dir holds an AppController.h" >&2; miss=1; fi
+    rm -f "$_uii_fx/Source/Core/include/Ui/AppController.h"; _UIINCLUDE_UI_SET_FOR=""
     mkdir -p "$_uii_fx/Source/Plugins/Mcp"
     printf '#include "AppController.h"\n#include "SmatchetToast.h"\n' > "$_uii_fx/Source/Plugins/Mcp/McpFixture.cpp"
     if [ "$(scan_ui_include_direction_file Source/Plugins/Mcp/McpFixture.cpp)" != "$(printf 'no-ui-include-in-domain\tSource/Plugins/Mcp/McpFixture.cpp:2')" ]; then

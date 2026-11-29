@@ -731,6 +731,22 @@ _resolve_py() {
     [[ "$output" != *"TrackerAcDev.cpp"* ]]
 }
 
+@test "--scan-ui-include: Ui/AppController.h hits both rules, and the Ui deviation does not hide the AppController hit" {
+    tmp="$(mktemp -d)"
+    mkdir -p "$tmp/Source/Core/src/Tracker"
+    printf '#include "Ui/AppController.h"\n' > "$tmp/Source/Core/src/Tracker/TrackerBoth.cpp"
+    printf '// SMATCHET_DEVIATION(rule=no-ui-include-in-domain; reason=test; owner=x; revisit=2099-01-01)\n#include "Ui/AppController.h"\n' \
+        > "$tmp/Source/Core/src/Tracker/TrackerUiDevOnly.cpp"
+    ( cd "$tmp" && git init -q && git add -A ) >/dev/null 2>&1
+    run bash "$LINT" --root "$tmp" --scan-ui-include
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"no-ui-include-in-domain"*"TrackerBoth.cpp:1"* ]]
+    [[ "$output" == *"no-appcontroller-include-in-domain"*"TrackerBoth.cpp:1"* ]]
+    [[ "$output" == *"no-appcontroller-include-in-domain"*"TrackerUiDevOnly.cpp:2"* ]]
+    # Line-anchored: the Ui rule must NOT report the deviated file (a bare glob would match across lines).
+    ! printf '%s\n' "$output" | grep -qE '^no-ui-include-in-domain[[:space:]].*TrackerUiDevOnly'
+}
+
 @test "--scan-ui-include: an AppController.h include outside the domain dirs and in Plugins/Mcp is out of scope" {
     tmp="$(mktemp -d)"
     mkdir -p "$tmp/Source/Core/src/Commands" "$tmp/Source/Core/src/Ui" "$tmp/Source/Plugins/Mcp"
