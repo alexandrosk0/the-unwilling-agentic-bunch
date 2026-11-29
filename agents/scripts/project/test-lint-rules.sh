@@ -39,11 +39,11 @@
 #   catch-all-swallow      EMPTY catch (...) body — no statement, no justifying comment
 #                          (all first-party C++; absolute-0; exception-handling-policy hard rule 1)
 #   no-ui-include-in-domain  #include "Ui/..." or a bare-name #include resolving to a src/ or include/Ui/
-#                          header, in a DOMAIN subsystem (Tracker/Sync/Persistence/Config + include
-#                          mirrors + Plugins/Mcp; absolute-0 — layer-DAG inversion the
+#                          header, in a DOMAIN subsystem (Tracker/Sync/Persistence/Config/Diagnostics/
+#                          Privacy/Imaging + include mirrors + Plugins/Mcp; absolute-0 — layer-DAG inversion the
 #                          header->header include-cycle gate can't see)
 #   no-appcontroller-include-in-domain  a quote-form #include of AppController.h (basename match;
-#                          AppControllerImpl.h does not) in Tracker/Sync/Persistence/Config (+ include
+#                          AppControllerImpl.h does not) in the same domain dirs minus Mcp (+ include
 #                          mirrors; NOT Plugins/Mcp; absolute-0 — domain code reaches the app through
 #                          a deps interface, and the count-based fan-in gate lets a swap through)
 #   (advisory)             unbounded-recursive-json-walker — self-recursive fn over a
@@ -530,6 +530,39 @@ case "$MODE" in
     printf '#include "SmatchetToast.h"\n#include "SameDirShadow.h"\n' > "$_uii_inc"
     if [ "$(cd / && scan_ui_include_direction_file Source/Core/src/Tracker/Sub/Fixture.cpp)" != "$(printf 'no-ui-include-in-domain\t%s:1' Source/Core/src/Tracker/Sub/Fixture.cpp)" ]; then
         echo "SELFTEST FAIL: no-ui-include-in-domain did not resolve a root-relative includer against UIINCLUDE_TREE_ROOT" >&2; miss=1; fi
+    # --- domain scope: UIINCLUDE_DOMAIN_DIRS is the single source for the scanned directories and
+    # must agree with the AGENTS.md contract-card row (a dir added to one and not the other would
+    # silently widen or narrow the gate). Then a real git tree through compute_ui_include_direction_
+    # violations: a Ui hit and an AppController hit in EACH domain dir (src + include mirror) fire;
+    # Commands/, Ui/ and the src/include roots stay out of scope; Mcp is covered by the Ui rule only. ---
+    _uii_dirs_csv="$(IFS=,; echo "${UIINCLUDE_DOMAIN_DIRS[*]}")"
+    if ! grep -qF "Source/Core/{src,include}/{$_uii_dirs_csv}/" "$_tlr_agents_md"; then
+        echo "SELFTEST FAIL: UIINCLUDE_DOMAIN_DIRS ($_uii_dirs_csv) does not match the AGENTS.md include-direction row scope" >&2; miss=1; fi
+    _uii_scope="$(mktemp -d 2>/dev/null || { mkdir -p "${TMPDIR:-/tmp}/uii_scope.$$" && echo "${TMPDIR:-/tmp}/uii_scope.$$"; })"
+    _uii_scope_want_f="$(mktemp 2>/dev/null || echo "${TMPDIR:-/tmp}/uii_scope_want.$$")"; : > "$_uii_scope_want_f"
+    for _d in "${UIINCLUDE_DOMAIN_DIRS[@]}"; do
+        mkdir -p "$_uii_scope/Source/Core/src/$_d" "$_uii_scope/Source/Core/include/$_d"
+        printf '#include "Ui/SmatchetToast.h"\n#include "AppController.h"\n' > "$_uii_scope/Source/Core/src/$_d/Scope.cpp"
+        printf '#pragma once\n#include "Ui/SmatchetToast.h"\n#include "AppController.h"\n' > "$_uii_scope/Source/Core/include/$_d/Scope.h"
+        printf 'no-ui-include-in-domain\tSource/Core/src/%s/Scope.cpp:1\nno-appcontroller-include-in-domain\tSource/Core/src/%s/Scope.cpp:2\n' "$_d" "$_d" >> "$_uii_scope_want_f"
+        printf 'no-ui-include-in-domain\tSource/Core/include/%s/Scope.h:2\nno-appcontroller-include-in-domain\tSource/Core/include/%s/Scope.h:3\n' "$_d" "$_d" >> "$_uii_scope_want_f"
+    done
+    mkdir -p "$_uii_scope/Source/Core/src/Commands" "$_uii_scope/Source/Core/src/Ui" "$_uii_scope/Source/Core/include/Ui" \
+        "$_uii_scope/Source/Core/src/NotADomain" "$_uii_scope/Source/Plugins/Mcp"
+    for _o in Source/Core/src/Commands/Out.cpp Source/Core/src/Ui/Out.cpp Source/Core/include/Ui/Out.h \
+        Source/Core/src/NotADomain/Out.cpp Source/Core/src/Out.cpp Source/Core/include/Out.h; do
+        printf '#include "Ui/SmatchetToast.h"\n#include "AppController.h"\n' > "$_uii_scope/$_o"
+    done
+    printf '#include "Ui/SmatchetToast.h"\n#include "AppController.h"\n' > "$_uii_scope/Source/Plugins/Mcp/McpOut.cpp"
+    printf 'no-ui-include-in-domain\tSource/Plugins/Mcp/McpOut.cpp:1\n' >> "$_uii_scope_want_f"
+    git -C "$_uii_scope" init -q >/dev/null 2>&1 && git -C "$_uii_scope" add -A >/dev/null 2>&1
+    _uii_scope_root="$UIINCLUDE_TREE_ROOT"; UIINCLUDE_TREE_ROOT="."; _UIINCLUDE_UI_SET_FOR=""
+    _uii_scope_got="$(cd "$_uii_scope" && compute_ui_include_direction_violations | sort)"
+    UIINCLUDE_TREE_ROOT="$_uii_scope_root"; _UIINCLUDE_UI_SET_FOR=""
+    if [ "$_uii_scope_got" != "$(sort "$_uii_scope_want_f")" ]; then
+        echo "SELFTEST FAIL: include-direction domain scope: expected a hit per rule in each of the ${#UIINCLUDE_DOMAIN_DIRS[@]} domain dirs (src + include) and nothing in Commands/Ui/roots/Mcp-AppController; got:" >&2
+        printf '%s\n' "$_uii_scope_got" >&2; miss=1; fi
+    rm -rf "$_uii_scope" "$_uii_scope_want_f" 2>/dev/null || true
     # An absent Ui/ dir (no host tree) must not error, and the quote-form spelling still fires.
     UIINCLUDE_TREE_ROOT="$_uii_fx/no-such-tree"; _UIINCLUDE_UI_SET_FOR=""
     printf '#include "SmatchetToast.h"\n#include "Ui/SmatchetToast.h"\n' > "$_uii_inc"
@@ -832,7 +865,7 @@ case "$MODE" in
     ;;
 
   scanuiinclude)
-    # no-ui-include-in-domain set over the domain subsystems (Tracker/Sync/Persistence/Config +
+    # no-ui-include-in-domain set over the domain subsystems (UIINCLUDE_DOMAIN_DIRS +
     # include mirrors + Plugins/Mcp) — debug + bats harness. `--root <dir>` (handled above) points
     # this at an arbitrary tree.
     compute_ui_include_direction_violations
@@ -1156,8 +1189,8 @@ case "$MODE" in
 
     # --- no-ui-include-in-domain (domain subsystems; ABSOLUTE-0) ---
     # A quote-form `#include "Ui/..."` — or a bare-name include resolving to an include/Ui/ header
-    # (same-dir + earlier include roots shadow it) — in a DOMAIN subsystem (Tracker/Sync/Persistence/
-    # Config + include mirrors + Plugins/Mcp) inverts the architecture layer DAG (Ui ranks above every domain
+    # (same-dir + earlier include roots shadow it) — in a DOMAIN subsystem (UIINCLUDE_DOMAIN_DIRS +
+    # include mirrors + Plugins/Mcp) inverts the architecture layer DAG (Ui ranks above every domain
     # layer) and compile-couples backend logic to the render layer. The include-cycle gate's
     # back-edge check is header->header by design, so a domain .cpp -> Ui/ header edge escaped it
     # (the TouchCellEditGesture.h class). Absolute-0, no grandfathering (same model as no-glfw /
@@ -1182,7 +1215,7 @@ case "$MODE" in
                 echo "  or add SMATCHET_DEVIATION(rule=no-appcontroller-include-in-domain; reason=...; owner=...; revisit=...) above the include." ;;
         esac
     else
-        echo "[test-lint-rules] PASS — no Ui/ or AppController.h include in domain subsystems (Tracker/Sync/Persistence/Config; Ui also Mcp)"
+        echo "[test-lint-rules] PASS — no Ui/ or AppController.h include in domain subsystems (Tracker/Sync/Persistence/Config/Diagnostics/Privacy/Imaging; Ui also Mcp)"
     fi
 
     # --- unused-symbol-under-config-guard (CHANGED first-party .cpp; WARN-first) ---

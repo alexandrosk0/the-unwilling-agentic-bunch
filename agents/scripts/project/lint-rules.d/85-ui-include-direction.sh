@@ -2,7 +2,8 @@
 # 85-ui-include-direction.sh — no-ui-include-in-domain rule (sourced by test-lint-rules.sh, not run directly).
 
 # no-ui-include-in-domain — include-direction rule over the DOMAIN subsystems (Source/Core/
-# {src,include}/{Tracker,Sync,Persistence,Config}/ + Source/Plugins/Mcp/). A quote-form
+# {src,include}/{Tracker,Sync,Persistence,Config,Diagnostics,Privacy,Imaging}/ + Source/Plugins/Mcp/;
+# the directory list is UIINCLUDE_DOMAIN_DIRS below). A quote-form
 # `#include "Ui/..."` in domain code inverts the architecture layer DAG (Ui=6 sits ABOVE every
 # domain layer — include_cycle_audit.py's ranking): the domain becomes compile-coupled to the
 # render layer, so a Ui refactor rebuilds/breaks Tracker and the domain TUs stop being buildable
@@ -38,16 +39,25 @@
 # include whose basename is AppController.h (any directory spelling, forward or back slash, and any
 # letter case, so `"Core/AppController.h"` and `"Core\\appcontroller.h"` fire; `AppControllerImpl.h`
 # does not; unlike the Ui bare-name half, the "Known limits" above about backslash / case-only
-# spellings do not apply to it) in the Tracker/Sync/Persistence/Config dirs. AppController
+# spellings do not apply to it) in the UIINCLUDE_DOMAIN_DIRS dirs. AppController
 # is the orchestrator (layer 5) and a domain service reaches it through a deps interface
 # (Interfaces/IApp*.h), never the god header. The count-based app-controller-fan-in gate lets a
 # new includer through whenever another one is dropped in the same diff; this rule is the absolute
 # direction check for the domain dirs only. Source/Plugins/Mcp/ is deliberately OUT of scope for
-# this rule (McpPlugin.cpp includes AppController.h and its owner has not said whether that is
-# sanctioned); the Ui rule above still covers Mcp. Escape:
+# this rule: McpPlugin::OnStart(AppController&) is the IPlugin lifecycle contract, so any plugin
+# that overrides it must include AppController.h (Whisper and LuaConsole do too) — sanctioned by
+# the owner; revisit only if IPlugin gets a narrower host interface. The Ui rule above still
+# covers Mcp. Escape:
 # SMATCHET_DEVIATION(rule=no-appcontroller-include-in-domain; ...) on the nearest non-blank line
 # above the include.
 UIINCLUDE_RULES=(no-ui-include-in-domain no-appcontroller-include-in-domain)
+
+# The DOMAIN subsystem directories (each under Source/Core/src/ and Source/Core/include/): the code
+# in them must not reach up to the Ui or to AppController. This is the lint scope only; it is NOT
+# the strict-zone list (00-common.sh — Diagnostics/Privacy/Imaging are not strict zones) and NOT
+# the compiler include-root lists below, which mirror the host build. Adding a directory here widens
+# BOTH rules; update the AGENTS.md contract-card row and docs/agent-rules/cpp-rules.md with it.
+UIINCLUDE_DOMAIN_DIRS=(Tracker Sync Persistence Config Diagnostics Privacy Imaging)
 
 # Include roots in compiler search order. Two parts, mirrored separately:
 #   * the PRIVATE src roots of the core impl targets (smatchet_configure_core_impl_target in the
@@ -176,17 +186,17 @@ scan_ui_include_direction_file() {
 }
 
 compute_ui_include_direction_violations() {
-    # Domain scope = the strict-zone subsystems MINUS Commands/ (see the header comment), src +
-    # include mirrors + the Mcp plugin. Ui/ itself, AppController TUs, and the root src/include
-    # leaves are out of scope (legitimate or grandfathered Ui consumers live there).
-    local files=() f
+    # Domain scope = UIINCLUDE_DOMAIN_DIRS (src + include mirrors) + the Mcp plugin (see the header
+    # comment). Commands/ (sanctioned Scenario/view-visibility Ui seams), Ui/ itself, and the root
+    # src/include leaves are out of scope (legitimate or grandfathered Ui consumers live there).
+    local files=() f d
+    local -a specs=()
+    for d in "${UIINCLUDE_DOMAIN_DIRS[@]}"; do
+        specs+=("Source/Core/src/$d/**" "Source/Core/include/$d/**")
+    done
+    specs+=('Source/Plugins/Mcp/**')
     while IFS= read -r f; do files+=("$f"); done < <(
-        git ls-files \
-            'Source/Core/src/Tracker/**' 'Source/Core/include/Tracker/**' \
-            'Source/Core/src/Sync/**' 'Source/Core/include/Sync/**' \
-            'Source/Core/src/Persistence/**' 'Source/Core/include/Persistence/**' \
-            'Source/Core/src/Config/**' 'Source/Core/include/Config/**' \
-            'Source/Plugins/Mcp/**' \
+        git ls-files "${specs[@]}" \
             2>/dev/null \
             | grep -E '\.(cpp|h|hpp)$' | grep -vE '(^|/)ThirdParty/' || true
     )
