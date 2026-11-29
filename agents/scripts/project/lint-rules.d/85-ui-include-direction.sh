@@ -33,7 +33,21 @@
 # regression or a coupling that must carry a reviewed escape. A
 # SMATCHET_DEVIATION(rule=no-ui-include-in-domain; ...) on the nearest non-blank line above the
 # include escapes.
-UIINCLUDE_RULES=(no-ui-include-in-domain)
+#
+# no-appcontroller-include-in-domain (same scan, own rule id + own deviation token): a quote-form
+# include whose basename is AppController.h (any directory spelling, forward or back slash, and any
+# letter case, so `"Core/AppController.h"` and `"Core\\appcontroller.h"` fire; `AppControllerImpl.h`
+# does not; unlike the Ui bare-name half, the "Known limits" above about backslash / case-only
+# spellings do not apply to it) in the Tracker/Sync/Persistence/Config dirs. AppController
+# is the orchestrator (layer 5) and a domain service reaches it through a deps interface
+# (Interfaces/IApp*.h), never the god header. The count-based app-controller-fan-in gate lets a
+# new includer through whenever another one is dropped in the same diff; this rule is the absolute
+# direction check for the domain dirs only. Source/Plugins/Mcp/ is deliberately OUT of scope for
+# this rule (McpPlugin.cpp includes AppController.h and its owner has not said whether that is
+# sanctioned); the Ui rule above still covers Mcp. Escape:
+# SMATCHET_DEVIATION(rule=no-appcontroller-include-in-domain; ...) on the nearest non-blank line
+# above the include.
+UIINCLUDE_RULES=(no-ui-include-in-domain no-appcontroller-include-in-domain)
 
 # Include roots in compiler search order. Two parts, mirrored separately:
 #   * the PRIVATE src roots of the core impl targets (smatchet_configure_core_impl_target in the
@@ -104,8 +118,10 @@ _uii_bare_resolves_to_ui() {
 
 scan_ui_include_direction_file() {
     # $1 = a first-party C++ file (.cpp/.h/.hpp). Emits `no-ui-include-in-domain\t<f>:<line>` per
-    # quote-form `#include "Ui/..."`, or bare-name quote include resolving to a Ui/ header (see the
-    # header comment), with no suppressing deviation. Path-agnostic (the domain-dir scoping lives in
+    # quote-form `#include "Ui/..."`, or bare-name quote include resolving to a Ui/ header, and
+    # `no-appcontroller-include-in-domain\t<f>:<line>` per quote-form include of AppController.h
+    # (see the header comment), with no suppressing deviation. Path-agnostic apart from the
+    # AppController rule's Source/Plugins/Mcp/ carve-out (the domain-dir scoping lives in
     # compute_ui_include_direction_violations; --scan-file / selftest fixtures exercise this
     # directly); a relative <f> and every root resolve against UIINCLUDE_TREE_ROOT.
     local f="$1" path="$1"
@@ -116,29 +132,46 @@ scan_ui_include_direction_file() {
     local -a lines=()
     local line
     while IFS= read -r line || [ -n "$line" ]; do lines+=("$line"); done < "$path"
-    local n=${#lines[@]} i j spec
+    local n=${#lines[@]} i j spec base rule hits is_ac
     local re='^[[:space:]]*#[[:space:]]*include[[:space:]]*"([^"]+)"'
     for ((i = 0; i < n; i++)); do
         # Quote-form includes only; a comment mention of the path or an angle-bracket include never
         # matches.
         [[ "${lines[$i]}" =~ $re ]] || continue
         spec="${BASH_REMATCH[1]}"
-        case "$spec" in
-            Ui/*) ;;
-            */*|*\\*|*'|'*) continue ;;
-            *) _uii_bare_resolves_to_ui "$spec" "$f" || continue ;;
+        # The two rules are evaluated INDEPENDENTLY: one include can hit both (`"Ui/AppController.h"`),
+        # and each hit carries its own deviation token, so one rule's escape never hides the other.
+        hits=""
+        # Case-insensitive AppController.h basename: the MSVC target resolves `appcontroller.h` to
+        # the same file. Spelled as a glob (not nocasematch / ${,,}) to keep the driver bash-3-safe.
+        base="${spec##*[/\\]}"
+        is_ac=0
+        case "$base" in
+            [Aa][Pp][Pp][Cc][Oo][Nn][Tt][Rr][Oo][Ll][Ll][Ee][Rr].[Hh])
+                is_ac=1
+                # Out of scope for the Mcp plugin (see the header comment).
+                case "/$f" in /Source/Plugins/Mcp/*|*/Source/Plugins/Mcp/*) ;; *) hits="no-appcontroller-include-in-domain" ;; esac ;;
         esac
-        # Nearest non-blank line ABOVE the include may carry the suppressing deviation (mirrors the
-        # include-cycle / dup nearest-non-blank-above grammar).
-        local dev=0
-        for ((j = i - 1; j >= 0; j--)); do
-            [[ "${lines[$j]}" =~ ^[[:space:]]*$ ]] && continue
-            case "${lines[$j]}" in *'SMATCHET_DEVIATION(rule=no-ui-include-in-domain'*) dev=1 ;; esac
-            break
+        case "$spec" in
+            Ui/*) hits="no-ui-include-in-domain $hits" ;;
+            */*|*\\*|*'|'*) ;;
+            # A bare AppController.h never went through bare-name Ui resolution; keep it that way so
+            # the Ui rule is unchanged for every AppController spelling.
+            *) if [ "$is_ac" -eq 0 ] && _uii_bare_resolves_to_ui "$spec" "$f"; then hits="no-ui-include-in-domain $hits"; fi ;;
+        esac
+        for rule in $hits; do
+            # Nearest non-blank line ABOVE the include may carry the suppressing deviation (mirrors
+            # the include-cycle / dup nearest-non-blank-above grammar). The token is per rule id.
+            local dev=0
+            for ((j = i - 1; j >= 0; j--)); do
+                [[ "${lines[$j]}" =~ ^[[:space:]]*$ ]] && continue
+                case "${lines[$j]}" in *"SMATCHET_DEVIATION(rule=$rule"*) dev=1 ;; esac
+                break
+            done
+            if [ "$dev" -eq 0 ]; then
+                printf '%s\t%s:%s\n' "$rule" "$f" "$((i + 1))"
+            fi
         done
-        if [ "$dev" -eq 0 ]; then
-            printf 'no-ui-include-in-domain\t%s:%s\n' "$f" "$((i + 1))"
-        fi
     done
 }
 
