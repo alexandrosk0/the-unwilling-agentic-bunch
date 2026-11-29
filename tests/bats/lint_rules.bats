@@ -585,7 +585,7 @@ _resolve_py() {
 
 # ---------- no-ui-include-in-domain (include-direction; domain zones, absolute-0) ----------
 # A quote-form `#include "Ui/..."` — or a bare-name include resolving to an include/Ui/ header —
-# in a domain subsystem (Tracker/Sync/Persistence/Config + include mirrors + Plugins/Mcp) inverts
+# in a domain subsystem (Tracker/Sync/Persistence/Config/Diagnostics/Privacy/Imaging + include mirrors + Plugins/Mcp) inverts
 # the layer DAG; the header->header include-cycle gate
 # can't see a domain .cpp -> Ui/ edge. --scan-ui-include emits the detected set for bats.
 
@@ -688,7 +688,7 @@ _resolve_py() {
 }
 
 # ---------- no-appcontroller-include-in-domain (same scan; domain dirs only, absolute-0) ----------
-# A quote-form include of AppController.h (basename match) in Tracker/Sync/Persistence/Config (src +
+# A quote-form include of AppController.h (basename match) in the domain dirs (UIINCLUDE_DOMAIN_DIRS: Tracker, Sync, Persistence, Config, Diagnostics, Privacy, Imaging) (src +
 # include mirrors). Source/Plugins/Mcp/ is out of scope for this rule; AppControllerImpl.h is a
 # different header. Its deviation token is its own rule id.
 
@@ -754,6 +754,53 @@ _resolve_py() {
     printf '#include "AppController.h"\n' > "$tmp/Source/Core/src/Ui/UiAc.cpp"
     printf '#include "AppController.h"\n' > "$tmp/Source/Core/src/RootAc.cpp"
     printf '#include "AppController.h"\n' > "$tmp/Source/Plugins/Mcp/McpPlugin.cpp"
+    ( cd "$tmp" && git init -q && git add -A ) >/dev/null 2>&1
+    run bash "$LINT" --root "$tmp" --scan-ui-include
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+}
+
+# ---------- domain scope: Diagnostics / Privacy / Imaging are domain subsystems too ----------
+# Both rules share the domain dir list (UIINCLUDE_DOMAIN_DIRS); src + include mirrors of each dir.
+
+@test "--scan-ui-include fires both rules in Diagnostics, Privacy and Imaging (src and include mirrors)" {
+    tmp="$(mktemp -d)"
+    for d in Diagnostics Privacy Imaging; do
+        mkdir -p "$tmp/Source/Core/src/$d" "$tmp/Source/Core/include/$d"
+        printf '#include "Ui/SmatchetToast.h"\n#include "AppController.h"\n' > "$tmp/Source/Core/src/$d/${d}Bad.cpp"
+        printf '#pragma once\n#include "Ui/SmatchetToast.h"\n#include "AppController.h"\n' > "$tmp/Source/Core/include/$d/${d}Bad.h"
+    done
+    ( cd "$tmp" && git init -q && git add -A ) >/dev/null 2>&1
+    run bash "$LINT" --root "$tmp" --scan-ui-include
+    [ "$status" -eq 0 ]
+    for d in Diagnostics Privacy Imaging; do
+        printf '%s\n' "$output" | grep -qE "^no-ui-include-in-domain[[:space:]].*src/$d/${d}Bad.cpp:1"
+        printf '%s\n' "$output" | grep -qE "^no-appcontroller-include-in-domain[[:space:]].*src/$d/${d}Bad.cpp:2"
+        printf '%s\n' "$output" | grep -qE "^no-ui-include-in-domain[[:space:]].*include/$d/${d}Bad.h:2"
+        printf '%s\n' "$output" | grep -qE "^no-appcontroller-include-in-domain[[:space:]].*include/$d/${d}Bad.h:3"
+    done
+}
+
+@test "--scan-ui-include: in Diagnostics a no-ui-include-in-domain deviation escapes only the include it sits above" {
+    tmp="$(mktemp -d)"
+    mkdir -p "$tmp/Source/Core/src/Diagnostics"
+    printf '#if defined(X)\n// SMATCHET_DEVIATION(rule=no-ui-include-in-domain; reason=test; owner=x; revisit=2099-01-01)\n#include "Ui/SmatchetImGuiHostC.h"\n#endif\n#include "Ui/SmatchetToast.h"\n' \
+        > "$tmp/Source/Core/src/Diagnostics/DiagDev.cpp"
+    ( cd "$tmp" && git init -q && git add -A ) >/dev/null 2>&1
+    run bash "$LINT" --root "$tmp" --scan-ui-include
+    [ "$status" -eq 0 ]
+    printf '%s\n' "$output" | grep -qE '^no-ui-include-in-domain[[:space:]].*DiagDev.cpp:5$'
+    [ "$(printf '%s\n' "$output" | grep -c .)" -eq 1 ]
+}
+
+@test "--scan-ui-include: the src root, Commands, Ui and a non-domain dir stay out of scope for both rules" {
+    tmp="$(mktemp -d)"
+    mkdir -p "$tmp/Source/Core/src/Commands" "$tmp/Source/Core/src/Ui" "$tmp/Source/Core/src/Telemetry" \
+        "$tmp/Source/Core/include/Telemetry"
+    for f in Source/Core/src/RootOut.cpp Source/Core/src/Commands/CmdOut.cpp Source/Core/src/Ui/UiOut.cpp \
+        Source/Core/src/Telemetry/TelOut.cpp Source/Core/include/Telemetry/TelOut.h; do
+        printf '#include "Ui/SmatchetToast.h"\n#include "AppController.h"\n' > "$tmp/$f"
+    done
     ( cd "$tmp" && git init -q && git add -A ) >/dev/null 2>&1
     run bash "$LINT" --root "$tmp" --scan-ui-include
     [ "$status" -eq 0 ]
