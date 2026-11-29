@@ -687,6 +687,63 @@ _resolve_py() {
     [ -z "$output" ]
 }
 
+# ---------- no-appcontroller-include-in-domain (same scan; domain dirs only, absolute-0) ----------
+# A quote-form include of AppController.h (basename match) in Tracker/Sync/Persistence/Config (src +
+# include mirrors). Source/Plugins/Mcp/ is out of scope for this rule; AppControllerImpl.h is a
+# different header. Its deviation token is its own rule id.
+
+@test "--scan-ui-include fires on an AppController.h include in a Tracker TU and a Sync mirror header" {
+    tmp="$(mktemp -d)"
+    mkdir -p "$tmp/Source/Core/src/Tracker" "$tmp/Source/Core/include/Sync"
+    printf '#include "TrackerLabelsPure.h"\n#include "AppController.h"\n' \
+        > "$tmp/Source/Core/src/Tracker/TrackerAc.cpp"
+    printf '#pragma once\n#include "Core/AppController.h"\n' > "$tmp/Source/Core/include/Sync/SyncAc.h"
+    ( cd "$tmp" && git init -q && git add -A ) >/dev/null 2>&1
+    run bash "$LINT" --root "$tmp" --scan-ui-include
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"no-appcontroller-include-in-domain"*"TrackerAc.cpp:2"* ]]
+    [[ "$output" == *"no-appcontroller-include-in-domain"*"SyncAc.h:2"* ]]
+    [[ "$output" != *"TrackerAc.cpp:1"* ]]
+}
+
+@test "--scan-ui-include: AppControllerImpl.h, a comment mention and an angle-bracket include are not AppController.h hits" {
+    tmp="$(mktemp -d)"
+    mkdir -p "$tmp/Source/Core/src/Persistence"
+    printf '// formerly included AppController.h\n#include "AppControllerImpl.h"\n#include <AppController.h>\n' \
+        > "$tmp/Source/Core/src/Persistence/PersistAcClean.cpp"
+    ( cd "$tmp" && git init -q && git add -A ) >/dev/null 2>&1
+    run bash "$LINT" --root "$tmp" --scan-ui-include
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+}
+
+@test "--scan-ui-include respects a no-appcontroller-include-in-domain deviation, but not the Ui rule's token" {
+    tmp="$(mktemp -d)"
+    mkdir -p "$tmp/Source/Core/src/Tracker"
+    printf '// SMATCHET_DEVIATION(rule=no-appcontroller-include-in-domain; reason=test; owner=x; revisit=2099-01-01)\n#include "AppController.h"\n' \
+        > "$tmp/Source/Core/src/Tracker/TrackerAcDev.cpp"
+    printf '// SMATCHET_DEVIATION(rule=no-ui-include-in-domain; reason=test; owner=x; revisit=2099-01-01)\n#include "AppController.h"\n' \
+        > "$tmp/Source/Core/src/Tracker/TrackerAcWrongToken.cpp"
+    ( cd "$tmp" && git init -q && git add -A ) >/dev/null 2>&1
+    run bash "$LINT" --root "$tmp" --scan-ui-include
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"TrackerAcWrongToken.cpp:2"* ]]
+    [[ "$output" != *"TrackerAcDev.cpp"* ]]
+}
+
+@test "--scan-ui-include: an AppController.h include outside the domain dirs and in Plugins/Mcp is out of scope" {
+    tmp="$(mktemp -d)"
+    mkdir -p "$tmp/Source/Core/src/Commands" "$tmp/Source/Core/src/Ui" "$tmp/Source/Plugins/Mcp"
+    printf '#include "AppController.h"\n' > "$tmp/Source/Core/src/Commands/CmdAc.cpp"
+    printf '#include "AppController.h"\n' > "$tmp/Source/Core/src/Ui/UiAc.cpp"
+    printf '#include "AppController.h"\n' > "$tmp/Source/Core/src/RootAc.cpp"
+    printf '#include "AppController.h"\n' > "$tmp/Source/Plugins/Mcp/McpPlugin.cpp"
+    ( cd "$tmp" && git init -q && git add -A ) >/dev/null 2>&1
+    run bash "$LINT" --root "$tmp" --scan-ui-include
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+}
+
 # Runs vacuously in this repository's own CI (no Source/ tree); when the layer is mounted it scans the
 # host tree and asserts the rule reports no hit there.
 @test "--scan-ui-include reports no hit on the scanned tree" {

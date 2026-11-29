@@ -42,6 +42,10 @@
 #                          header, in a DOMAIN subsystem (Tracker/Sync/Persistence/Config + include
 #                          mirrors + Plugins/Mcp; absolute-0 — layer-DAG inversion the
 #                          header->header include-cycle gate can't see)
+#   no-appcontroller-include-in-domain  a quote-form #include of AppController.h (basename match;
+#                          AppControllerImpl.h does not) in Tracker/Sync/Persistence/Config (+ include
+#                          mirrors; NOT Plugins/Mcp; absolute-0 — domain code reaches the app through
+#                          a deps interface, and the count-based fan-in gate lets a swap through)
 #   (advisory)             unbounded-recursive-json-walker — self-recursive fn over a
 #                          nlohmann::json/sol::object param with no depth/budget token (WARN)
 #   (advisory)             unbounded-file-slurp — rdbuf()/istreambuf whole-file read (WARN)
@@ -484,6 +488,30 @@ case "$MODE" in
         if [ -n "$(scan_ui_include_direction_file "$_uii_inc")" ]; then
             echo "SELFTEST FAIL: no-ui-include-in-domain matched a name across the set's | delimiters" >&2; miss=1; fi
     fi
+    # --- no-appcontroller-include-in-domain: a quote-form AppController.h include fires (any dir
+    # spelling); a comment mention, AppControllerImpl.h, an angle-bracket include and an in-window
+    # deviation of ITS OWN rule id do not; the Ui rule's deviation does not escape it; and the
+    # Source/Plugins/ carve-out keeps the Mcp plugin out of scope. ---
+    printf '#include "AppController.h"\n#include "Core/AppController.h"\n' > "$_uii_inc"
+    _uii_want="$(printf 'no-appcontroller-include-in-domain\t%s:1\nno-appcontroller-include-in-domain\t%s:2' "$_uii_inc" "$_uii_inc")"
+    if [ "$(scan_ui_include_direction_file "$_uii_inc")" != "$_uii_want" ]; then
+        echo "SELFTEST FAIL: no-appcontroller-include-in-domain missed a quote-form AppController.h include" >&2; miss=1; fi
+    printf '#include "core\\appcontroller.H"\n' > "$_uii_inc"
+    if [ "$(scan_ui_include_direction_file "$_uii_inc")" != "$(printf 'no-appcontroller-include-in-domain\t%s:1' "$_uii_inc")" ]; then
+        echo "SELFTEST FAIL: no-appcontroller-include-in-domain missed a case-only / backslash AppController.h spelling" >&2; miss=1; fi
+    printf '// no longer includes AppController.h\n#include "AppControllerImpl.h"\n#include <AppController.h>\n#include "MyAppController.h"\n' > "$_uii_inc"
+    if [ -n "$(scan_ui_include_direction_file "$_uii_inc")" ]; then
+        echo "SELFTEST FAIL: no-appcontroller-include-in-domain fired on a comment / AppControllerImpl.h / angle-bracket / other-basename include" >&2; miss=1; fi
+    printf '// SMATCHET_DEVIATION(rule=no-appcontroller-include-in-domain; reason=test; owner=x; revisit=2099-01-01)\n#include "AppController.h"\n' > "$_uii_inc"
+    if [ -n "$(scan_ui_include_direction_file "$_uii_inc")" ]; then
+        echo "SELFTEST FAIL: no-appcontroller-include-in-domain fired despite its own SMATCHET_DEVIATION" >&2; miss=1; fi
+    printf '// SMATCHET_DEVIATION(rule=no-ui-include-in-domain; reason=test; owner=x; revisit=2099-01-01)\n#include "AppController.h"\n' > "$_uii_inc"
+    if [ -z "$(scan_ui_include_direction_file "$_uii_inc")" ]; then
+        echo "SELFTEST FAIL: no-appcontroller-include-in-domain was escaped by the no-ui-include-in-domain deviation token" >&2; miss=1; fi
+    mkdir -p "$_uii_fx/Source/Plugins/Mcp"
+    printf '#include "AppController.h"\n#include "SmatchetToast.h"\n' > "$_uii_fx/Source/Plugins/Mcp/McpFixture.cpp"
+    if [ "$(scan_ui_include_direction_file Source/Plugins/Mcp/McpFixture.cpp)" != "$(printf 'no-ui-include-in-domain\tSource/Plugins/Mcp/McpFixture.cpp:2')" ]; then
+        echo "SELFTEST FAIL: no-appcontroller-include-in-domain must stay out of Source/Plugins/Mcp (and the Ui rule must still fire there)" >&2; miss=1; fi
     # A root-relative includer path resolves (file + same-dir shadow) against the tree root, not cwd.
     printf '#include "SmatchetToast.h"\n#include "SameDirShadow.h"\n' > "$_uii_inc"
     if [ "$(cd / && scan_ui_include_direction_file Source/Core/src/Tracker/Sub/Fixture.cpp)" != "$(printf 'no-ui-include-in-domain\t%s:1' Source/Core/src/Tracker/Sub/Fixture.cpp)" ]; then
@@ -1126,13 +1154,21 @@ case "$MODE" in
     if [ -n "$uii_out" ]; then
         rc=1
         echo
-        echo "FAIL: Ui/ header included from a domain subsystem (layer inversion — domain code must never depend on the Ui layer):"
+        echo "FAIL: upward include from a domain subsystem (layer inversion — domain code must never depend on the Ui layer or the AppController god header):"
         printf '%s\n' "$uii_out" | sed 's/^/  /'
-        echo "  Relocate the shared logic to a layer-neutral leaf header (Source/Core/include/ root — see TouchCellEditGesture.h),"
-        echo "  or invert via an interface the Ui layer implements,"
-        echo "  or add SMATCHET_DEVIATION(rule=no-ui-include-in-domain; reason=...; owner=...; revisit=...) above the include."
+        case "$uii_out" in
+            *no-ui-include-in-domain*)
+                echo "  no-ui-include-in-domain: relocate the shared logic to a layer-neutral leaf header (Source/Core/include/ root — see TouchCellEditGesture.h),"
+                echo "  or invert via an interface the Ui layer implements,"
+                echo "  or add SMATCHET_DEVIATION(rule=no-ui-include-in-domain; reason=...; owner=...; revisit=...) above the include." ;;
+        esac
+        case "$uii_out" in
+            *no-appcontroller-include-in-domain*)
+                echo "  no-appcontroller-include-in-domain: take the narrower Interfaces/IApp*.h (or a deps interface the app implements) instead of AppController.h,"
+                echo "  or add SMATCHET_DEVIATION(rule=no-appcontroller-include-in-domain; reason=...; owner=...; revisit=...) above the include." ;;
+        esac
     else
-        echo "[test-lint-rules] PASS — no Ui/ include in domain subsystems (Tracker/Sync/Persistence/Config/Mcp)"
+        echo "[test-lint-rules] PASS — no Ui/ or AppController.h include in domain subsystems (Tracker/Sync/Persistence/Config; Ui also Mcp)"
     fi
 
     # --- unused-symbol-under-config-guard (CHANGED first-party .cpp; WARN-first) ---
