@@ -26,7 +26,7 @@ Modes:
   appcontroller_fan_in_audit.py                 # human report: current includer count + list
   appcontroller_fan_in_audit.py --list          # one includer repo-path per line
   appcontroller_fan_in_audit.py --diff <ref>    # DELTA gate: exit 1 on a NEW includer (FAILS CLOSED)
-  appcontroller_fan_in_audit.py --selftest      # assert count/regression logic + live baseline + AGENTS.md row
+  appcontroller_fan_in_audit.py --selftest      # assert count/regression logic + no hard-coded baseline + AGENTS.md row
 
 Exit contract (so test-lint-rules.sh fails CLOSED): 0 = clean / ratcheted-down,
 1 = NEW includer (blocking), >=2 = infra error (main wraps in try/except -> exit 2).
@@ -241,7 +241,7 @@ def run_report():
 # --- selftest ---------------------------------------------------------------------------------
 
 def run_selftest():
-    """Assert the count + regression-logic invariants AND the live baseline / AGENTS.md row."""
+    """Assert the count + regression-logic invariants AND the no-hard-coded-baseline rule + AGENTS.md row."""
     miss = 0
 
     # selftest: asserts-failure — a NEW un-suppressed includer MUST be detected (the gate's job).
