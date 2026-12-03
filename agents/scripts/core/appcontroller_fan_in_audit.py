@@ -26,7 +26,7 @@ Modes:
   appcontroller_fan_in_audit.py                 # human report: current includer count + list
   appcontroller_fan_in_audit.py --list          # one includer repo-path per line
   appcontroller_fan_in_audit.py --diff <ref>    # DELTA gate: exit 1 on a NEW includer (FAILS CLOSED)
-  appcontroller_fan_in_audit.py --selftest      # assert count/regression logic + live baseline + AGENTS.md row
+  appcontroller_fan_in_audit.py --selftest      # assert count/regression logic + no hard-coded baseline + AGENTS.md row
 
 Exit contract (so test-lint-rules.sh fails CLOSED): 0 = clean / ratcheted-down,
 1 = NEW includer (blocking), >=2 = infra error (main wraps in try/except -> exit 2).
@@ -49,13 +49,9 @@ CPP_EXT = (".cpp", ".h", ".hpp", ".cc", ".cxx")
 RULE = "app-controller-fan-in"
 TARGET_BASENAME = "AppController.h"
 
-# Documented current fan-in (informational doc reference; the .cpp/.h split drifts so it is not
-# asserted). The DOWN-only ratchet is enforced by `--diff` vs merge-base, NOT by this constant, so
-# a legitimate concurrent includer addition does not need a same-PR bump — `--selftest` only WARNs
-# on drift (it broke twice as a hard assert: 113->114 at authoring, then 114->115 when the omnibar
-# feature #1261 landed a new includer right after). Bump opportunistically (e.g. after a phase that
-# reduces fan-in) together with the AGENTS.md row.
-BASELINE_FAN_IN = 70
+# There is deliberately NO hard-coded baseline count. The DOWN-only ratchet is the merge-base
+# includer SET (`--diff REF`), so a constant could only drift (it did: 113->114->115->70 vs 71/72
+# measured). `--selftest` asserts no such constant or `currently <N>` doc number reappears.
 
 # Quote-form include whose spelling's BASENAME is AppController.h (bare `"AppController.h"` or a
 # path-qualified `"../include/AppController.h"`). Excludes AppControllerImpl.h etc. by basename.
@@ -234,7 +230,7 @@ def run_list():
 def run_report():
     inc = includer_set(texts_head())
     print("## AppController.h fan-in audit — Source/-wide quote-includers (current tree)\n")
-    print("- includers: %d (documented baseline %d)" % (len(inc), BASELINE_FAN_IN))
+    print("- includers: %d (cap = merge-base includer set)" % len(inc))
     cpp = sum(1 for p in inc if p.endswith((".cpp", ".cc", ".cxx")))
     print("- split: %d .cpp / %d .h" % (cpp, len(inc) - cpp))
     print("- ratchet: DOWN-only (a new includer FAILS the gate unless it carries a "
@@ -245,7 +241,7 @@ def run_report():
 # --- selftest ---------------------------------------------------------------------------------
 
 def run_selftest():
-    """Assert the count + regression-logic invariants AND the live baseline / AGENTS.md row."""
+    """Assert the count + regression-logic invariants AND the no-hard-coded-baseline rule + AGENTS.md row."""
     miss = 0
 
     # selftest: asserts-failure — a NEW un-suppressed includer MUST be detected (the gate's job).
@@ -293,21 +289,12 @@ def run_selftest():
         print("SELFTEST FAIL: bare/path-qualified AppController.h not matched", file=sys.stderr)
         miss = 1
 
-    # Live baseline: WARN (never FAIL) on drift. The DOWN-only ratchet is enforced by `--diff` vs
-    # merge-base, NOT by this constant — so a legitimate concurrent includer add/remove must not break
-    # the selftest (it did twice as a hard assert: 113->114 at authoring, 114->115 when omnibar #1261
-    # landed). The constant is an informational doc reference; bump it + the AGENTS.md row when
-    # convenient. Skipped if not in a git tree.
-    try:
-        live = len(includer_set(texts_head()))
-        if live != BASELINE_FAN_IN:
-            print("appcontroller_fan_in_audit: selftest NOTE: live AppController.h fan-in = %d, documented "
-                  "BASELINE_FAN_IN = %d — bump the constant + the AGENTS.md row when convenient "
-                  "(informational; the --diff merge-base ratchet is the enforcement)."
-                  % (live, BASELINE_FAN_IN), file=sys.stderr)
-    except Exception as e:
-        print("appcontroller_fan_in_audit: selftest WARN: could not count live fan-in (%s)" % e,
-              file=sys.stderr)
+    # No hard-coded baseline may exist: the cap is the merge-base includer set, and a literal count
+    # only drifts. Checked on the module namespace so this assertion cannot match itself.
+    if "BASELINE" + "_FAN_IN" in globals():
+        print("SELFTEST FAIL: a hard-coded fan-in baseline constant exists; the cap is the merge-base "
+              "includer set (delete it)", file=sys.stderr)
+        miss = 1
 
     # AGENTS.md must document the rule row (delta-gated contract-card). Resolve
     # the path from the script location (not CWD) and fail CLOSED if it cannot be
@@ -316,17 +303,21 @@ def run_selftest():
     agents_md = os.path.join(_repo_root(), "AGENTS.md")
     try:
         with open(agents_md, "r", encoding="utf-8", errors="replace") as fh:
-            if RULE not in fh.read():
-                print("SELFTEST FAIL: rule '%s' missing from AGENTS.md" % RULE, file=sys.stderr)
-                miss = 1
+            rows = [ln for ln in fh.read().splitlines() if "`%s`" % RULE in ln]
+        if not rows:
+            print("SELFTEST FAIL: rule '%s' missing from AGENTS.md" % RULE, file=sys.stderr)
+            miss = 1
+        elif any(re.search(r"currently\s+\d+", ln) for ln in rows):
+            print("SELFTEST FAIL: the AGENTS.md '%s' row pins a hard-coded count (\"currently N\"); "
+                  "the cap is the merge-base includer set" % RULE, file=sys.stderr)
+            miss = 1
     except OSError as e:
         print("SELFTEST FAIL: AGENTS.md not readable at %s (%s)" % (agents_md, e), file=sys.stderr)
         miss = 1
 
     if miss:
         return 1
-    print("selftest: fan-in count/regression logic + live baseline (%d) + AGENTS.md row OK"
-          % BASELINE_FAN_IN)
+    print("selftest: fan-in regression logic + no hard-coded baseline + AGENTS.md row OK")
     return 0
 
 
