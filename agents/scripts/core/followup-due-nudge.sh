@@ -170,39 +170,57 @@ due=()    # "P<n>\t<file>\t<action>\t<baseline>"
 warns=()  # "<file>: MALFORMED Triggered-follow-up: <when>"
 
 scan() {
-    local f pri line when action baseline fired verdict
+    local f="" pri="P3" g line when action baseline fired verdict
+    local files=()
     # Two sources, read in union: the legacy monolith categories/<cat>.md (flat,
     # *.md) PLUS the new per-entry files categories/<cat>/<date>-<slug>.md (one
     # entry each, in a per-category subdir). The */*.md glob picks up the new
     # layout so a Triggered-follow-up: on a new per-entry file is not silently
     # invisible. Unmatched globs stay literal and are skipped by the [ -f ] guard
     # (so a flat $CAT_DIR with no subdirs — the bats fixture — still works).
-    for f in "$CAT_DIR"/*.md "$CAT_DIR"/*/*.md; do
-        [ -f "$f" ] || continue
-        pri="P3"
-        while IFS= read -r line || [ -n "$line" ]; do
-            line="${line%$'\r'}"
-            # Track the current entry's priority (header: "- DATE · … · P<n> — title").
-            if printf '%s' "$line" | grep -qE '^- .* P[0-3] '; then
-                pri="$(printf '%s' "$line" | grep -oE 'P[0-3]' | head -1)"
-                continue
-            fi
-            case "$line" in *"Triggered-follow-up:"*) ;; *) continue ;; esac
-            when="$(_field "$line" when action)"
-            action="$(_field "$line" action baseline)"
-            baseline="$(_field "$line" baseline fired)"
-            fired="$(_field "$line" fired '')"
-            # Suppress entries already acted on (fired= starts with a real date).
-            _fired_done "$fired" && continue
-            [ -n "$when" ] || { warns+=("$f: empty when= in Triggered-follow-up"); continue; }
-            verdict="$(eval_trigger "$when")"
-            case "$verdict" in
-                FIRE)      due+=("$pri"$'\t'"$f"$'\t'"$action"$'\t'"$baseline") ;;
-                MALFORMED) warns+=("$f: MALFORMED when=$when") ;;
-                *)         : ;;  # SKIP / UNAVAILABLE → silent
-            esac
-        done < "$f"
+    # An unreadable file is skipped too: awk stops at the first file it cannot
+    # open, which would drop every file after it without a word.
+    for g in "$CAT_DIR"/*.md "$CAT_DIR"/*/*.md; do
+        if [ -f "$g" ] && [ -r "$g" ]; then files+=("$g"); fi
     done
+    [ "${#files[@]}" -gt 0 ] || return 0
+    # One awk pass over every file keeps only the lines this loop acts on, tagged:
+    #   F:<file>   a new file starts (priority resets to P3)
+    #   H:<P<n>>   an entry header ("- DATE · … · P<n> — title"); its leftmost P<n>
+    #   T:<line>   a Triggered-follow-up: line
+    # The backlog is 15k lines on the host. Reading it line by line in bash, with
+    # a `printf | grep` per line to spot a header, cost over half an hour of
+    # process spawns on Windows and held SessionStart for all of it; bash's own
+    # `read` alone is seconds there. Nothing below spawns per backlog line, only
+    # a few subshells per Triggered-follow-up: line.
+    while IFS= read -r line; do
+        case "$line" in
+            F:*) f="${line#F:}"; pri="P3"; continue ;;
+            H:*) pri="${line#H:}"; continue ;;
+            T:*) line="${line#T:}" ;;
+            *)   continue ;;
+        esac
+        # Suppress entries already acted on (fired= starts with a real date).
+        fired="$(_field "$line" fired '')"
+        _fired_done "$fired" && continue
+        when="$(_field "$line" when action)"
+        [ -n "$when" ] || { warns+=("$f: empty when= in Triggered-follow-up"); continue; }
+        verdict="$(eval_trigger "$when")"
+        case "$verdict" in
+            FIRE)
+                action="$(_field "$line" action baseline)"
+                baseline="$(_field "$line" baseline fired)"
+                due+=("$pri"$'\t'"$f"$'\t'"$action"$'\t'"$baseline")
+                ;;
+            MALFORMED) warns+=("$f: MALFORMED when=$when") ;;
+            *)         : ;;  # SKIP / UNAVAILABLE → silent
+        esac
+    done < <(awk '
+        FNR == 1 { print "F:" FILENAME }
+        { sub(/\r$/, "") }
+        /^- .* P[0-3] / { match($0, /P[0-3]/); print "H:" substr($0, RSTART, RLENGTH); next }
+        /Triggered-follow-up:/ { print "T:" $0 }
+    ' "${files[@]}")
 }
 
 # --- emit (priority-sorted P0→P3) -------------------------------------------
