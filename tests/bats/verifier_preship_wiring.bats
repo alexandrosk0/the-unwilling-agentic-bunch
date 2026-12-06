@@ -53,11 +53,11 @@ setup() {
 }
 
 # diff_fingerprint — the sha256 pre-ship.sh pins an ack/artifact to, over the same
-# first-party C++ path set ra_fingerprint uses.
+# first-party C++ path set ra_fingerprint uses. Reads RA_CPP_GLOBS from the lib
+# itself, so this copy cannot drift from the array the gate hashes.
 diff_fingerprint() {
-    (cd "$REPO_TMP" && git diff base...HEAD -- 'Source/Core/*.cpp' 'Source/Core/*.h' \
-        'Source/Plugins/*.cpp' 'Source/Plugins/*.h' 'Source/Standalone/*.cpp' \
-        'Source/Standalone/*.h' 'tests/*.cpp' 'tests/*.h' | sha256sum | cut -d' ' -f1)
+    (cd "$REPO_TMP" && . "$LAYER/agents/scripts/core/lib/review-ack.sh" \
+        && git diff base...HEAD -- "${RA_CPP_GLOBS[@]}" | sha256sum | cut -d' ' -f1)
 }
 
 teardown() {

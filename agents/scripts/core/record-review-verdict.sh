@@ -33,7 +33,9 @@
 # check it reuses: it closes "recorded without reviewing", not a determined
 # forgery of the artifact — see pre-ship.sh's own comment on that trade-off.
 # Also honest that "substantive" is scoped to first-party C++ (RA_CPP_GLOBS,
-# lib/review-ack.sh) — a diff touching ONLY this script / pre-ship.sh / other
+# lib/review-ack.sh: the core, plugin, standalone and test trees plus each
+# Unreal plugin's own Source/ tree, never its ThirdParty/ copies) — a diff
+# touching ONLY this script / pre-ship.sh / other
 # shell tooling is therefore never substantive under this rule, so the gate
 # scripts editing their OWN enforcement are not (yet) forced through it either.
 # Pre-existing scope, not something this change narrowed or widened.

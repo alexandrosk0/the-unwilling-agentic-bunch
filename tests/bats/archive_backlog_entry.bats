@@ -182,6 +182,68 @@ MD
     [[ "$output" == *"INBOUND-PROSE"* ]]
 }
 
+# Windows CreateProcess caps a command line at 32,767 characters; Linux ARG_MAX
+# is ~2 MB, so a big fixture alone would pass on the ubuntu CI lane with or
+# without the fix. A python shim enforces the Windows cap on every platform and
+# logs each exec's argv length, so the test bites everywhere.
+_make_py_argv_shim() {
+    # Resolve the real interpreter BEFORE the shim dir goes on PATH, or the shim
+    # would exec itself.
+    REAL_PY="$(command -v "$PY")"; export REAL_PY
+    ARGV_LOG="$BATS_TEST_TMPDIR/argv.log"; export ARGV_LOG
+    : > "$ARGV_LOG"
+    mkdir -p "$BATS_TEST_TMPDIR/shim" "$BATS_TEST_TMPDIR/tmp"
+    local n
+    for n in python3 python py; do
+        cat > "$BATS_TEST_TMPDIR/shim/$n" <<'SH'
+#!/usr/bin/env bash
+t=${#0}
+for a in "$@"; do t=$((t + ${#a} + 1)); done
+echo "$t" >> "$ARGV_LOG"
+[ "$t" -le 32767 ] || { echo "$0: Argument list too long" >&2; exit 126; }
+exec "$REAL_PY" "$@"
+SH
+        chmod +x "$BATS_TEST_TMPDIR/shim/$n"
+    done
+}
+
+_run_archive_shimmed() {  # <args...>
+    ( PATH="$BATS_TEST_TMPDIR/shim:$PATH" TMPDIR="$BATS_TEST_TMPDIR/tmp" _run_archive "$@" )
+}
+
+@test "inbound: a repo whose .md path list exceeds the Windows 32767-char exec cap still scans every file" {
+    _make_py_argv_shim
+    local pad i
+    pad="$(printf 'x%.0s' $(seq 1 80))"
+    for i in $(seq 1 300); do
+        : > "$WORK/docs/self-improvement/categories/tooling/2026-01-01-$pad-$i.md"
+    done
+    printf '[e](docs/self-improvement/categories/process/2026-01-02-subject.md)\n' > "$WORK/zz-referrer.md"
+    git -C "$WORK" add -A && git -C "$WORK" commit -qm big
+    # Premise guard: the fixture really is over the cap.
+    [ "$(git -C "$WORK" ls-files '*.md' | wc -c)" -gt 32767 ]
+
+    # Dry run (inbound-scan). The OUTPUT check is the load-bearing one: it does
+    # not depend on `set -e` turning a failed $(archive_py …) into a non-zero rc.
+    run _run_archive_shimmed --dry-run "$ENTRY"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"INBOUND-LINK  zz-referrer.md"* ]]
+    [[ "$output" != *"Argument list too long"* ]]
+
+    # Real run: inbound-fix plus the residual re-scan, both over the same list.
+    run _run_archive_shimmed "$ENTRY"
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"Argument list too long"* ]]
+    grep -q '](docs/self-improvement/categories/applied.md)' "$WORK/zz-referrer.md"
+    [ ! -e "$WORK/$ENTRY" ]
+
+    # The list left argv entirely (not merely shrank under the cap) ...
+    [ -s "$ARGV_LOG" ]
+    while read -r len; do [ "$len" -lt 4096 ]; done < "$ARGV_LOG"
+    # ... and the EXIT trap removed the temp list file.
+    [ -z "$(compgen -G "$BATS_TEST_TMPDIR/tmp/archive-md-list.*" || true)" ]
+}
+
 # ── Mechanics ────────────────────────────────────────────────────────────────
 
 @test "the source file is removed and both sides are staged" {

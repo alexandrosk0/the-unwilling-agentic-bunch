@@ -94,6 +94,15 @@ done
 # `../../../../agents/…` → `../../../agents/…`, `../tooling/slug.md` →
 # `tooling/slug.md`, `../applied.md` → `applied.md` — and, unlike a sed table,
 # it stays correct if the per-entry convention ever nests deeper.
+#
+# argv discipline: the repo-wide .md file list NEVER goes on argv. Windows
+# CreateProcess caps a whole command line at 32,767 characters, and the host's
+# list was already ~33.7-34.4 KB on 2026-11-27 ("Argument list too long" at the
+# exec). stdin is not free either: the heredoc below IS the program text. So the
+# inbound modes take the PATH of a NUL-separated list file instead. Same class
+# as tooling/2026-08-18-merge-gate-argv-exceeds-windows-exec-cap.md — shared
+# shell tooling with no Windows CI lane. (Non-ASCII paths in the LINK/MENTION
+# stdout round-trip are a separate, unaddressed concern.)
 archive_py() {  # <mode> <args...>  — mode: redepth | inbound-scan | inbound-fix
     "$PY" - "$@" <<'PY'
 import os, posixpath, re, sys
@@ -165,10 +174,15 @@ if MODE == "redepth":
     sys.stdout.write(rewrite_links(body, lambda t: rebase(t, cat)))
 
 elif MODE in ("inbound-scan", "inbound-fix"):
-    # argv: <mode> <entry-relpath> <applied-relpath> <file>...
+    # argv: <mode> <entry-relpath> <applied-relpath> <nul-separated-list-file>
+    # (the list is a file, not argv — see "argv discipline" above archive_py).
     entry = sys.argv[2]
     applied = sys.argv[3]
-    files = sys.argv[4:]
+    with open(sys.argv[4], "rb") as lf:
+        files = [b.decode("utf-8", "surrogateescape")
+                 for b in lf.read().split(b"\0") if b]
+    # The `find` fallback prints `./`-prefixed paths; git ls-files does not.
+    files = [f[2:] if f.startswith("./") else f for f in files]
     entry_base = posixpath.basename(entry)
     for f in files:
         if os.path.abspath(f) == os.path.abspath(entry):
@@ -345,17 +359,26 @@ git ls-files --error-unmatch -- "$ENTRY" >/dev/null 2>&1 || entry_tracked=false
 # not in `git ls-files` yet, and silently orphaning it is the exact failure this
 # script exists to prevent. `--others --exclude-standard` adds untracked files
 # while still honouring .gitignore.
-mapfile -t md_files < <(
-    { git ls-files '*.md' 2>/dev/null
-      git ls-files --others --exclude-standard '*.md' 2>/dev/null
-    } | sort -u
-)
-if [ "${#md_files[@]}" -eq 0 ]; then
-    mapfile -t md_files < <(find . -name '*.md' -not -path './.git/*' | sed 's|^\./||')
+#
+# Built ONCE, NUL-separated, into a temp file whose PATH is what archive_py gets
+# (argv discipline above). The inbound-fix pass rewrites file contents, never
+# the set of files, so the same list serves the residual re-scan below. The EXIT
+# trap is set here, before every later exit (dry-run, rc 3, rc 4, success); the
+# selftest's own trap has already exited above.
+md_list="$(mktemp -t archive-md-list.XXXXXX)"
+trap 'rm -f "$md_list"' EXIT
+# `|| true` on each: outside a git work tree git exits 128, and under pipefail
+# that would end the script before the `find` fallback below can run.
+{ git ls-files -z -- '*.md' 2>/dev/null || true
+  git ls-files -z --others --exclude-standard -- '*.md' 2>/dev/null || true
+} | LC_ALL=C sort -z -u > "$md_list"
+if [ ! -s "$md_list" ]; then
+    # `./` prefixes are stripped on the python side.
+    find . -name '*.md' -not -path './.git/*' -print0 > "$md_list"
 fi
 inbound_mode="inbound-fix"
 [ "$DRY_RUN" = true ] && inbound_mode="inbound-scan"
-inbound="$(archive_py "$inbound_mode" "$ENTRY" "$APPLIED" "${md_files[@]}")"
+inbound="$(archive_py "$inbound_mode" "$ENTRY" "$APPLIED" "$md_list")"
 
 n_links=0
 n_mentions=0
@@ -401,7 +424,7 @@ fi
 # recognises; this re-scans and refuses to delete if any inbound LINK still
 # resolves to the entry — a link shape the parser missed would otherwise be
 # orphaned silently at exit 0, which is the original bug wearing a new mask.
-residual="$(archive_py inbound-scan "$ENTRY" "$APPLIED" "${md_files[@]}" | grep '^LINK' || true)"
+residual="$(archive_py inbound-scan "$ENTRY" "$APPLIED" "$md_list" | grep '^LINK' || true)"
 if [ -n "$residual" ]; then
     echo "archive-backlog-entry: inbound link(s) still resolve to $ENTRY after the rewrite pass — refusing to delete:" >&2
     printf '%s\n' "$residual" >&2

@@ -81,6 +81,8 @@ Never record while a Critical/High finding stands, never record a review that en
 FP="$(bash scripts/dev/pre-ship.sh --review-fingerprint)"
 ```
 
+`--review-fingerprint` only prints; it writes nothing, and you write `.review-findings.json`. It hashes only the first-party C++ trees in `RA_CPP_GLOBS` (`agents/scripts/core/lib/review-ack.sh`), so pass the same base ref the gate uses. If it prints `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` (the hash of an empty diff) and `git rev-parse --verify <base>` resolves, the diff holds no first-party C++ (an unresolvable base hashes to the same value, so check it first): the C++ review-artifact requirement is N/A; the enforcement-surface independent review still applies. Still write the artifact, and say in the punch list that the stamp pins no code.
+
 Then write `.review-findings.json` (gitignored, repo root) with that `FP`:
 
 ```json
