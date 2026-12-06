@@ -64,12 +64,26 @@
 #   blocks forever).
 # ----------------------------------------------------------------------------
 
-# The C++ trees whose diff content the fingerprint covers (mirrors pre-ship.sh's
-# clang-format target globs — keep the two in sync).
+# The C++ trees whose diff content the fingerprint covers. Every gate primitive
+# below reads this array. The host's scripts/dev/pre-ship.sh still keeps its
+# own copy of the list for its clang-format targets (without the Unreal plugin
+# entries); keep the two in sync until it reuses this array.
+#
+# Git pathspecs: `*` also matches `/`, so each entry covers its whole subtree.
+# Unreal plugins are covered only under <plugin>/Source/**. Their
+# <plugin>/ThirdParty/Smatchet/include holds CMake-packaged copies of
+# Source/Core headers (the originals are already covered above) plus vendored
+# imgui, so it stays out; a hand edit to only the packaged copy is the residual
+# gap. *.Build.cs (UnrealBuildTool rules) is C#, not C++, and is out by design.
+# The exclusion is done by keeping the pathspecs POSITIVE: `:(exclude)*/ThirdParty/*`
+# silently matched nothing at all in one checkout (rc 0, zero files) and nothing
+# was excluded in another, and a fingerprint that silently covers no files is
+# the failure this array exists to prevent.
 RA_CPP_GLOBS=(
     'Source/Core/*.cpp' 'Source/Core/*.h'
     'Source/Plugins/*.cpp' 'Source/Plugins/*.h'
     'Source/Standalone/*.cpp' 'Source/Standalone/*.h'
+    'Source/UnrealPlugins/*/Source/*.cpp' 'Source/UnrealPlugins/*/Source/*.h'
     'tests/*.cpp' 'tests/*.h'
 )
 

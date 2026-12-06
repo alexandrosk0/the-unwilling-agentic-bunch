@@ -144,6 +144,27 @@ stamp_artifact() {
     [[ "$output" == *"bypassed"* ]]
 }
 
+@test "an Unreal-plugin-only substantive branch needs the review artifact" {
+    # RA_CPP_GLOBS covers <plugin>/Source/**: before it did, this diff hashed to the
+    # empty-diff fingerprint and the gate said N/A however large the change was.
+    git -C "$REPO_TMP" checkout --quiet -b unreal base
+    mkdir -p "$REPO_TMP/Source/UnrealPlugins/P/Source/P/Private"
+    local i
+    for ((i = 0; i < 80; i++)); do
+        echo "int fn_${i}() { return ${i}; }" >> "$REPO_TMP/Source/UnrealPlugins/P/Source/P/Private/UP.cpp"
+    done
+    git -C "$REPO_TMP" add -A
+    git -C "$REPO_TMP" commit --quiet -m unreal
+    run preship --ack-review base
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"no code-review artifact found"* ]]
+    [ ! -f "$REPO_TMP/.review-ack" ]
+    stamp_artifact
+    run preship --ack-review base
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Safe to push"* ]]
+}
+
 # ---- enforcement-surface advisory (WARN-first, process 2026-09-14) ----------
 # A diff touching only the review-enforcement scripts is never substantive under
 # the C++-only test, so pre-ship WARNs (never blocks) until an `--ack-review`

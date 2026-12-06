@@ -38,6 +38,8 @@ setup() {
         "$REPO_TMP/agents/scripts/core/lib" \
         "$REPO_TMP/Source/Core/src/Sync" \
         "$REPO_TMP/Source/Core/src/Ui" \
+        "$REPO_TMP/Source/UnrealPlugins/P/Source/P/Private" \
+        "$REPO_TMP/Source/UnrealPlugins/P/ThirdParty/X/include" \
         "$REPO_TMP/docs"
     cp "$ROOT/scripts/git-hooks/pre-commit" "$REPO_TMP/scripts/git-hooks/pre-commit"
     cp "$LAYER/agents/scripts/core/review-ack.sh" "$REPO_TMP/agents/scripts/core/review-ack.sh"
@@ -46,6 +48,10 @@ setup() {
     printf '{"lint":{"zones":{"strict":["Source/Core/src/Sync/"]}}}\n' > "$REPO_TMP/project.config.json"
     echo "// base" > "$REPO_TMP/Source/Core/src/Sync/S.cpp"
     echo "// base" > "$REPO_TMP/Source/Core/src/Ui/U.cpp"
+    # An Unreal plugin: its own Source/ tree is first-party C++; its ThirdParty/
+    # holds packaged copies + vendored headers and must stay out of the gate.
+    echo "// base" > "$REPO_TMP/Source/UnrealPlugins/P/Source/P/Private/UP.cpp"
+    echo "// base" > "$REPO_TMP/Source/UnrealPlugins/P/ThirdParty/X/include/T.h"
     git -C "$REPO_TMP" add -A
     git -C "$REPO_TMP" commit --quiet -m base
     git -C "$REPO_TMP" config --local core.hooksPath scripts/git-hooks
@@ -136,6 +142,64 @@ commit_in_fixture() {
     run env SMATCHET_REVIEW_ACK_FORCE_NO_PY=1 bash -c "cd '$REPO_TMP' && bash agents/scripts/core/review-ack.sh --check --staged 2>&1"
     [ "$status" -eq 1 ]
     [[ "$output" == *"no working python"* ]]
+}
+
+# -- Unreal plugin C++ (RA_CPP_GLOBS covers <plugin>/Source/**, not ThirdParty/) --
+
+UP=Source/UnrealPlugins/P/Source/P/Private/UP.cpp
+UT=Source/UnrealPlugins/P/ThirdParty/X/include/T.h
+EMPTY_FP=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+
+staged_fp() {
+    (cd "$REPO_TMP" && . agents/scripts/core/lib/review-ack.sh && ra_fingerprint staged)
+}
+
+@test "a large Unreal-plugin-only C++ diff is substantive and blocks without an ack" {
+    stage_lines "$UP" 80
+    run check
+    [ "$status" -eq 1 ]
+    [[ "$output" == *">= 60"* ]]
+}
+
+@test "an Unreal-plugin ack re-arms on a later plugin edit" {
+    stage_lines "$UP" 80
+    record
+    run check
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"ack current"* ]]
+    stage_lines "$UP" 1
+    run check
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"is stale"* ]]
+}
+
+@test "the fingerprint covers Unreal plugin C++" {
+    stage_lines "$UP" 1
+    run staged_fp
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ ^[0-9a-f]{64}$ ]]
+    [ "$output" != "$EMPTY_FP" ]
+}
+
+@test "plugin ThirdParty headers stay out of the fingerprint and the gate" {
+    # Guards the exclusion: widening the glob to Source/UnrealPlugins/* fails this.
+    stage_lines "$UT" 80
+    run check
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"N/A"* ]]
+    run staged_fp
+    [ "$output" = "$EMPTY_FP" ]
+}
+
+@test "a sub-threshold Unreal-plugin diff stays N/A (Unreal is not a strict zone)" {
+    # Documents the threshold behaviour: a 56-line plugin diff (the size of the
+    # change that surfaced this gap) is fingerprinted but not substantive.
+    stage_lines "$UP" 56
+    run check
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"N/A"* ]]
+    run staged_fp
+    [ "$output" != "$EMPTY_FP" ]
 }
 
 @test "a legacy bare-sha marker is migrated to the branch record" {
