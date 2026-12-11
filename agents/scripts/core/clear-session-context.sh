@@ -217,4 +217,31 @@ on the standard ship-loop pause exceptions.
 LOOPEOF
 fi
 
+# --- Autonomy banner (docs/agent-rules/autonomy-mode.md) ----------------------
+# Same env > config > off resolution as above, via the one resolver. Silent when
+# off (the default), so a normal session sees no change.
+_autonomy="off"
+if [ -f "$LAYER_DIR/agents/scripts/core/autonomy-mode.sh" ]; then
+    _autonomy="$(PC_CONFIG_FILE="${PC_CONFIG_FILE:-$PROJECT_DIR/project.config.json}" \
+        bash "$LAYER_DIR/agents/scripts/core/autonomy-mode.sh" status 2>/dev/null | tr -d '\r\n' || true)"
+fi
+if [ "$_autonomy" = "on" ]; then
+    cat >> "$SCRATCHPAD" <<'LOOPEOF' || true
+
+## === autonomy: on ===
+
+Autonomous mode (project.config.json § governance.autonomy / SMATCHET_AUTONOMY).
+The project's per-action human approvals are GRANTED: override labels, the
+pre-push gate override, goldens, ship-loop pauses + work-item sign-offs,
+SKIP_MERGE_GATES, layer merges + pointer bumps, plan-lock overrides, PR comments
++ issues, approvals relayed by a coordinator. Before each such action, LOG it:
+`bash agent-layer/agents/scripts/core/autonomy-mode.sh grant <kind> <target> <reason>`
+(exit 0 = proceed; anything else = do not). NEVER granted (ask the user):
+branch-protection changes, admin-merge past a red check, discarding another
+session's work, force-push. Harness permission prompts are not project
+approvals — this mode cannot answer them. See docs/agent-rules/autonomy-mode.md.
+
+LOOPEOF
+fi
+
 exit 0

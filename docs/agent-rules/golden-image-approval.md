@@ -25,7 +25,7 @@ anyway).
 
 1. **Build** the change that produces the artefact.
 2. **Hand the artefact path + the launched-app handle to the user** showing the captured state. For PNGs, `SendUserFile` the file with a one-line caption naming the scenario + what the state is supposed to represent (e.g. "dark theme post-switch, no residual colors").
-3. **Wait for an explicit "looks right" / "approve golden" verdict** before any `git add tests/golden/<file>` + commit.
+3. **Wait for an explicit "looks right" / "approve golden" verdict** before any `git add tests/golden/<file>` + commit. *Autonomous mode* ([`autonomy-mode.md`](autonomy-mode.md)) grants this verdict for CI-bootstrapped goldens only after the agent has reviewed every PNG itself and logged a `golden` grant; a PNG that shows the bug under test is still refused.
 4. **On rejection**: `git checkout -- tests/golden/<file>` and iterate the underlying fix BEFORE re-bootstrapping. **Never amend the golden to match a buggy state** — that's the exact failure mode this rule exists to prevent.
 
 ## Where bucket-C goldens come from — CI, not your GPU

@@ -54,4 +54,4 @@ These cannot run on a non-Windows / non-Mesa dev box and are **accepted residue*
 
 - **Full, auto-fixing** (recommended before any push): `bash scripts/dev/pre-ship.sh` — clang-format `-i` + comment-noise auto-strip, then the same gates the push hook runs.
 - **Automatic** (no action needed): the `pre-push` hook step (D) runs the non-mutating mirrors on every feature-branch push. Wire the hook via `bash agents/scripts/core/setup-harness.sh <harness>` (`git config core.hooksPath scripts/git-hooks`).
-- **Override** (sanctioned, logged): `SMATCHET_SKIP_PRESHIP_GATE=1 git push …` — use only when the gate itself misfires; never to ship a known-red change.
+- **Override** (sanctioned, logged): `SMATCHET_SKIP_PRESHIP_GATE=1 git push …` — use only when the gate itself misfires; never to ship a known-red change. Needs the user's OK, except in autonomous mode ([`autonomy-mode.md`](autonomy-mode.md)), where the pre-push hook logs a `preship-skip` grant.

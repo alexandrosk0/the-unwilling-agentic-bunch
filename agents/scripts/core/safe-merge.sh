@@ -420,6 +420,7 @@ print_snapshot_paste() {
     local red="$4" override="$5" merged_at="${6:-<mergedAt>}" cr_state="${7:-}" cr_env=""
     local verdict="${8:-GATES_PASSED}"
     [ -n "$cr_state" ] && cr_env="SNAPSHOT_CR_STATE=$(_paste_quote "$cr_state") "
+    [ -n "${SNAPSHOT_APPROVAL:-}" ] && cr_env="${cr_env}SNAPSHOT_APPROVAL=$(_paste_quote "$SNAPSHOT_APPROVAL") "
     printf '  %sSNAPSHOT_MERGED_AT=%s bash %s %s %s %s %s %s %s orchestrator-automerge\n' \
         "$cr_env" "$merged_at" "$(_paste_quote "$SCRIPT_DIR/merge-snapshot-append.sh")" "$pr" "$mc" "$head" \
         "$verdict" "$(_paste_quote "$red")" "$(_paste_quote "$override")"
@@ -439,6 +440,27 @@ gate_verdict() {
         printf 'GATES_SKIPPED'
     else
         printf 'GATES_PASSED'
+    fi
+}
+
+# autonomy_mark_merge <pr> <gate_out> — when autonomous mode is on (see
+# autonomy-mode.sh), export SNAPSHOT_APPROVAL=autonomous so the ledger row says
+# no human granted this merge, and log a merge-gates-skip grant when the poll
+# was bypassed. A failed grant write refuses the arm (exit 1): an unlogged
+# autonomous skip would be an audit hole. With the mode off nothing changes —
+# SKIP_MERGE_GATES then stays the user-driven git-janitor path it always was.
+autonomy_mark_merge() {
+    local pr="$1" gate_out="$2" mode
+    [ -f "$SCRIPT_DIR/autonomy-mode.sh" ] || return 0
+    mode=$(bash "$SCRIPT_DIR/autonomy-mode.sh" status 2>/dev/null | tr -d '\r\n')
+    [ "$mode" = "on" ] || return 0
+    export SNAPSHOT_APPROVAL=autonomous
+    if [ "$(gate_verdict "$gate_out")" = "GATES_SKIPPED" ]; then
+        if ! bash "$SCRIPT_DIR/autonomy-mode.sh" grant merge-gates-skip "PR #$pr" \
+            "SKIP_MERGE_GATES=true under autonomous mode"; then
+            echo "REFUSED — PR #$pr: could not log the autonomous merge-gates-skip grant; NOT arming." >&2
+            exit 1
+        fi
     fi
 }
 
@@ -950,6 +972,9 @@ main() {
         exit 0
     fi
     command -v gh >/dev/null 2>&1 || { echo "safe-merge: gh required to arm the merge" >&2; exit 2; }
+    # Autonomous mode (docs/agent-rules/autonomy-mode.md): the merge row records
+    # who granted it, and a skipped poll is logged as a grant BEFORE the arm.
+    autonomy_mark_merge "$pr" "$gate_out"
     # Labels are captured BEFORE the arm: GitHub strips override labels
     # post-merge, so a post-merge read would record a bypassed gate as clean.
     local labels
