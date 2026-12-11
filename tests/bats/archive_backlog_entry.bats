@@ -25,9 +25,14 @@
 # ----------------------------------------------------------------------------
 
 setup() {
-    REPO_ROOT="$(git rev-parse --show-toplevel)"
-    export REPO_ROOT
-    SCRIPT="$REPO_ROOT/agents/scripts/core/archive-backlog-entry.sh"
+    # The scripts under test come from THIS suite's own tree, never from cwd's git
+    # top-level: mounted as a host's agent-layer/ submodule and run from the host
+    # root, `git rev-parse --show-toplevel` names the host, the script path does not
+    # exist there, and every test fails in setup with a real-looking error. The
+    # fixture repo the archiver acts on is the separate $WORK below.
+    LAYER_ROOT="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
+    export LAYER_ROOT
+    SCRIPT="$LAYER_ROOT/agents/scripts/core/archive-backlog-entry.sh"
     export SCRIPT
     [ -r "$SCRIPT" ]
     PY=""
@@ -448,12 +453,12 @@ _cat_dir() { echo "$WORK/docs/self-improvement/categories"; }
 
 _run_rotate() {  # <args...>
     ( cd "$WORK" && ROTATE_APPLIED_TODAY="$ROT_TODAY" \
-        bash "$REPO_ROOT/agents/scripts/core/rotate-applied-md.sh" "$@" )
+        bash "$LAYER_ROOT/agents/scripts/core/rotate-applied-md.sh" "$@" )
 }
 
 _run_sort() {  # <args...>
     SMATCHET_APPLIED_MD="$(_cat_dir)/applied.md" \
-        bash "$REPO_ROOT/agents/scripts/core/sort-applied-md.sh" "$@"
+        bash "$LAYER_ROOT/agents/scripts/core/sort-applied-md.sh" "$@"
 }
 
 # A bare `! grep` mid-test never fails a bats test (errexit ignores negated

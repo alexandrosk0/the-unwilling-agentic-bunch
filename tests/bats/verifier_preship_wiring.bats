@@ -26,6 +26,13 @@ setup() {
     LAYER="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
     ROOT="$(PC_ROOTS_ONLY=1 . "$LAYER/scripts/dev/project-config.sh" >/dev/null 2>&1; printf '%s' "${PROJECT_ROOT:-$LAYER}")"
     export ROOT
+    # Resolve a WORKING python 3 the way the scripts under test do: a bare
+    # `python3` is the Microsoft Store stub on Windows (resolves on PATH, exits
+    # non-zero when run), which would fail the endpoint tests for setup reasons.
+    # Empty when none works — start_endpoint / need_py skip instead of failing.
+    . "$LAYER/agents/scripts/core/lib/resolve-py.sh"
+    PY="$(resolve_py || true)"
+    export PY
     REPO_TMP="$(mktemp -d)"
     export REPO_TMP
     git init --quiet -b base "$REPO_TMP"
@@ -65,21 +72,27 @@ teardown() {
     rm -rf "${REPO_TMP:-}"
 }
 
+# need_py — skip the calling test when no working python 3 was resolved in setup.
+need_py() {
+    [ -n "${PY:-}" ] || skip "no working python 3 interpreter (python3/python/py all failed the exec probe); the canned verifier endpoint needs one"
+}
+
 # start_endpoint [--fixed <letter>] — boot the canned endpoint, export VERIFIER_BASE_URL.
 start_endpoint() {
     local port out
-    port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
-    python3 "$ROOT/scripts/dev/verifier-endpoint.py" --port "$port" "$@" >/dev/null 2>&1 &
+    need_py
+    port=$("$PY" -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+    "$PY" "$ROOT/scripts/dev/verifier-endpoint.py" --port "$port" "$@" >/dev/null 2>&1 &
     ENDPOINT_PID=$!
     export VERIFIER_BASE_URL="http://127.0.0.1:$port"
     export VERIFIER_MODEL=stub
     # Wait for the listener rather than sleeping a fixed interval.
     for _ in $(seq 1 50); do
-        if python3 -c "
+        if "$PY" -c "
 import socket,sys
 s=socket.socket(); s.settimeout(0.2)
 sys.exit(0 if s.connect_ex(('127.0.0.1',$port))==0 else 1)"; then return 0; fi
-        python3 -c 'import time;time.sleep(0.1)'
+        "$PY" -c 'import time;time.sleep(0.1)'
     done
     out="endpoint did not come up on $port"
     echo "$out" >&2
@@ -141,7 +154,7 @@ marker_fields() {
     # high. This asserts the number came from the real pipeline rather than a default.
     run bash -c "awk -F'\t' '\$1 == \"branch\" { print \$3 }' '$REPO_TMP/.review-ack'"
     [ -n "$output" ]
-    run python3 -c "import sys; sys.exit(0 if float('$output') > 0.9 else 1)"
+    run "$PY" -c "import sys; sys.exit(0 if float('$output') > 0.9 else 1)"
     [ "$status" -eq 0 ]
 }
 
@@ -195,15 +208,15 @@ marker_fields() {
     [ "$status" -eq 0 ]
     meta="$(ls "$REPO_TMP"/.verifier-traces/*.meta.json)"
     head="$(git -C "$REPO_TMP" rev-parse HEAD)"
-    [ "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["headSha"])' "$meta")" = "$head" ]
-    [ "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["branch"])' "$meta")" = "feature" ]
-    python3 -c 'import json,sys;s=json.load(open(sys.argv[1]))["overall_score"];assert isinstance(s,float) and 0<=s<=1' "$meta"
+    [ "$("$PY" -c 'import json,sys;print(json.load(open(sys.argv[1]))["headSha"])' "$meta")" = "$head" ]
+    [ "$("$PY" -c 'import json,sys;print(json.load(open(sys.argv[1]))["branch"])' "$meta")" = "feature" ]
+    "$PY" -c 'import json,sys;s=json.load(open(sys.argv[1]))["overall_score"];assert isinstance(s,float) and 0<=s<=1' "$meta"
     # End to end: the merged head labels 1 and lands in a set verifier-calibrate.py reads.
     printf '{"pr":7,"headSha":"%s","gates":"GATES_PASSED","redChecks":[]}\n' "$head" > "$REPO_TMP/ledger.jsonl"
-    run python3 "$ROOT/scripts/dev/verifier-labels.py" --traces "$REPO_TMP/.verifier-traces" \
+    run "$PY" "$ROOT/scripts/dev/verifier-labels.py" --traces "$REPO_TMP/.verifier-traces" \
         --ledger "$REPO_TMP/ledger.jsonl" --postmortems "$REPO_TMP/none.md" --out "$REPO_TMP/cal.json"
     [ "$status" -eq 0 ]
-    [ "$(python3 -c 'import json,sys;c=json.load(open(sys.argv[1]))["cases"];print(len(c), c[0]["outcome"])' "$REPO_TMP/cal.json")" = "1 1" ]
-    run python3 "$ROOT/scripts/dev/verifier-calibrate.py" "$REPO_TMP/cal.json"
+    [ "$("$PY" -c 'import json,sys;c=json.load(open(sys.argv[1]))["cases"];print(len(c), c[0]["outcome"])' "$REPO_TMP/cal.json")" = "1 1" ]
+    run "$PY" "$ROOT/scripts/dev/verifier-calibrate.py" "$REPO_TMP/cal.json"
     [ "$status" -eq 0 ]
 }
