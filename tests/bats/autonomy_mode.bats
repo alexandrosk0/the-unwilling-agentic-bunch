@@ -26,7 +26,8 @@ setup() {
     printf '{"governance":{}}'                   > "$TMP/absent.json"
     printf 'not json'                            > "$TMP/broken.json"
     export AUTONOMY_GRANTS_LEDGER="$TMP/grants.jsonl"
-    unset SMATCHET_AUTONOMY
+    # A leaked knob from the caller's shell must not decide any assertion here.
+    unset SMATCHET_AUTONOMY SKIP_MERGE_GATES SNAPSHOT_APPROVAL PC_CONFIG_FILE
 }
 
 teardown() {
@@ -85,7 +86,37 @@ teardown() {
     [ "$(jq -r '.reason' "$AUTONOMY_GRANTS_LEDGER")" = "CodeRabbit rate-limited" ]
     [ "$(jq -r '.session' "$AUTONOMY_GRANTS_LEDGER")" = "sess-1" ]
     [ "$(jq -r '.schema' "$AUTONOMY_GRANTS_LEDGER")" = "1" ]
+    [ "$(jq -r '.source' "$AUTONOMY_GRANTS_LEDGER")" = "config" ]
     [[ "$(jq -r '.ts' "$AUTONOMY_GRANTS_LEDGER")" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$ ]]
+}
+
+@test "grant: an env-enabled grant records source=env" {
+    SMATCHET_AUTONOMY=on PC_CONFIG_FILE="$TMP/off.json" run bash "$AM" grant pr-comment "PR #3" "reply"
+    [ "$status" -eq 0 ]
+    [ "$(jq -r '.source' "$AUTONOMY_GRANTS_LEDGER")" = "env" ]
+}
+
+@test "status: a config value other than the exact string \"on\" is off (true, \"yes\", \"1\")" {
+    printf '{"governance":{"autonomy":true}}'  > "$TMP/c1.json"
+    printf '{"governance":{"autonomy":"yes"}}' > "$TMP/c2.json"
+    printf '{"governance":{"autonomy":"1"}}'   > "$TMP/c3.json"
+    for c in c1 c2 c3; do
+        PC_CONFIG_FILE="$TMP/$c.json" run bash "$AM" status
+        [ "$output" = "off" ]
+    done
+}
+
+@test "paths: default config + ledger resolve under the project root (no overrides)" {
+    unset AUTONOMY_GRANTS_LEDGER
+    root="$(PC_ROOTS_ONLY=1 bash -c '. "$1/scripts/dev/project-config.sh" >/dev/null 2>&1; printf %s "$PROJECT_ROOT"' _ "$REPO_ROOT")"
+    [ -n "$root" ]
+    run bash "$AM" paths
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"config=$root/project.config.json"* ]]
+    [[ "$output" == *"ledger=$root/docs/self-improvement/autonomy-grants.jsonl"* ]]
+    # The real committed config resolves without error to a plain on/off.
+    run bash "$AM" status
+    [[ "$output" == "on" || "$output" == "off" ]]
 }
 
 @test "grant: every grantable kind is accepted when on" {
@@ -168,7 +199,12 @@ _stub_gh() {
     mkdir -p "$TMP/bin"
     cat > "$TMP/bin/gh" <<'STUB'
 #!/usr/bin/env bash
-if [ "$1" = "pr" ] && [ "$2" = "merge" ]; then printf '%s\n' "$*" >> "$TMP/merge-fired"; exit 0; fi
+if [ "$1" = "pr" ] && [ "$2" = "merge" ]; then
+    printf '%s\n' "$*" >> "$TMP/merge-fired"
+    # Order probe: how many grant rows existed when the merge was armed.
+    if [ -f "${AUTONOMY_GRANTS_LEDGER:-}" ]; then wc -l < "$AUTONOMY_GRANTS_LEDGER" | tr -d ' ' > "$TMP/grants-at-arm"; else echo 0 > "$TMP/grants-at-arm"; fi
+    exit 0
+fi
 if [ "$1" = "api" ]; then
     case "$2" in
         repos/*/pulls/*)
@@ -191,7 +227,10 @@ STUB
     run bash "$REPO_ROOT/agents/scripts/core/safe-merge.sh" 2001
     [ "$status" -eq 0 ]
     [ "$(jq -r '.approval' "$MERGE_SNAPSHOT_LEDGER")" = "autonomous" ]
-    [ ! -s "$AUTONOMY_GRANTS_LEDGER" ]   # a gated pass is not a skip: no grant row
+    # One `merge` grant, written before the arm; a gated pass is not a skip.
+    [ "$(wc -l < "$AUTONOMY_GRANTS_LEDGER" | tr -d ' ')" = "1" ]
+    [ "$(jq -r '.kind' "$AUTONOMY_GRANTS_LEDGER")" = "merge" ]
+    [ "$(cat "$TMP/grants-at-arm")" = "1" ]
 }
 
 @test "safe-merge: autonomy off leaves the merge row without approval" {
@@ -199,6 +238,16 @@ STUB
     export SMATCHET_AUTONOMY=off SAFE_MERGE_STUB_GATE=PASS
     export SAFE_MERGE_STUB_GATE_OUT=$'GATE_SNAPSHOT cr_override=0 downgraded=\nGATES_PASSED'
     run bash "$REPO_ROOT/agents/scripts/core/safe-merge.sh" 2002
+    [ "$status" -eq 0 ]
+    [ "$(jq -r 'has("approval")' "$MERGE_SNAPSHOT_LEDGER")" = "false" ]
+    [ ! -s "$AUTONOMY_GRANTS_LEDGER" ]
+}
+
+@test "safe-merge: autonomy off clears a stale SNAPSHOT_APPROVAL export" {
+    _stub_gh
+    export SMATCHET_AUTONOMY=off SNAPSHOT_APPROVAL=autonomous SAFE_MERGE_STUB_GATE=PASS
+    export SAFE_MERGE_STUB_GATE_OUT=$'GATE_SNAPSHOT cr_override=0 downgraded=\nGATES_PASSED'
+    run bash "$REPO_ROOT/agents/scripts/core/safe-merge.sh" 2005
     [ "$status" -eq 0 ]
     [ "$(jq -r 'has("approval")' "$MERGE_SNAPSHOT_LEDGER")" = "false" ]
 }
@@ -209,13 +258,14 @@ STUB
     export SAFE_MERGE_STUB_GATE_OUT="GATES_SKIPPED (SKIP_MERGE_GATES=true)"
     run bash "$REPO_ROOT/agents/scripts/core/safe-merge.sh" 2003
     [ "$status" -eq 0 ]
-    [ "$(jq -r '.kind' "$AUTONOMY_GRANTS_LEDGER")" = "merge-gates-skip" ]
-    [ "$(jq -r '.target' "$AUTONOMY_GRANTS_LEDGER")" = "PR #2003" ]
+    [ "$(jq -rs 'map(.kind) | join(",")' "$AUTONOMY_GRANTS_LEDGER")" = "merge,merge-gates-skip" ]
+    [ "$(jq -rs '.[1].target' "$AUTONOMY_GRANTS_LEDGER")" = "PR #2003" ]
+    [ "$(cat "$TMP/grants-at-arm")" = "2" ]   # both rows existed before the arm
     [ "$(jq -r '.gates' "$MERGE_SNAPSHOT_LEDGER")" = "GATES_SKIPPED" ]
     [ "$(jq -r '.approval' "$MERGE_SNAPSHOT_LEDGER")" = "autonomous" ]
 }
 
-@test "safe-merge: an unwritable grants ledger refuses the autonomous skip (nothing armed)" {
+@test "safe-merge: an unwritable grants ledger refuses the autonomous merge (nothing armed)" {
     _stub_gh
     export SMATCHET_AUTONOMY=on SAFE_MERGE_STUB_GATE=PASS
     export SAFE_MERGE_STUB_GATE_OUT="GATES_SKIPPED (SKIP_MERGE_GATES=true)"
@@ -223,6 +273,6 @@ STUB
     export AUTONOMY_GRANTS_LEDGER="$TMP/ro-dir"   # a directory: the append fails
     run bash "$REPO_ROOT/agents/scripts/core/safe-merge.sh" 2004
     [ "$status" -eq 1 ]
-    [[ "$output" == *"could not log the autonomous merge-gates-skip grant"* ]]
+    [[ "$output" == *"could not log the autonomous merge grant"* ]]
     [ ! -f "$TMP/merge-fired" ]
 }

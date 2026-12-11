@@ -18,7 +18,9 @@
 #   3. off                                         (fallback; also on any
 #                                                   unreadable config or an
 #                                                   unknown value)
-# Accepted "on" spellings: on / 1 / true / yes. Everything else is off.
+# Accepted "on" spellings: env on / 1 / true / yes; config only the exact
+# string "on" (the schema enum is on|off — a stray `true` or `"yes"` in the
+# config is off, not on). Everything else is off.
 #
 # Usage:
 #   autonomy-mode.sh status
@@ -26,6 +28,8 @@
 #   autonomy-mode.sh grant <kind> <target> <reason>
 #       appends one row to the grants ledger.
 #       exit 0 logged · 2 usage / unknown kind · 3 mode off · 4 excluded kind
+#   autonomy-mode.sh paths
+#       prints "config=<path>" and "ledger=<path>" (what status / grant use)
 #   autonomy-mode.sh --selftest
 #   . autonomy-mode.sh        # source: defines autonomy_mode / autonomy_grant
 #
@@ -38,7 +42,12 @@
 #
 # Row schema 1 (one compact JSON object per line):
 #   {"ts":"<iso8601Z>","kind":"<kind>","target":"<text>","reason":"<text>",
-#    "session":"<id or empty>","branch":"<git branch or empty>","schema":1}
+#    "session":"<id or empty>","branch":"<git branch or empty>",
+#    "source":"env"|"config","schema":1}
+# `source` says which rung turned the mode on: an `env` grant was enabled by a
+# per-session SMATCHET_AUTONOMY, a `config` grant by the committed switch — so
+# an audit can tell a session-scoped (possibly self-set) grant from the
+# operator default.
 # ----------------------------------------------------------------------------
 
 AUTONOMY_GRANT_KINDS="override-label preship-skip golden pause merge-gates-skip layer-merge plan-lock-override pr-comment issue relayed-approval merge"
@@ -77,6 +86,14 @@ _autonomy_config_file() {
     printf '%s/project.config.json' "$root"
 }
 
+_autonomy_ledger_file() {
+    if [ -n "${AUTONOMY_GRANTS_LEDGER:-}" ]; then printf '%s' "$AUTONOMY_GRANTS_LEDGER"; return 0; fi
+    local root
+    root="$(_autonomy_project_root)"
+    [ -n "$root" ] || root="${CLAUDE_PROJECT_DIR:-$(pwd)}"
+    printf '%s/docs/self-improvement/autonomy-grants.jsonl' "$root"
+}
+
 _autonomy_normalise() {
     case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in
         on|1|true|yes) printf 'on' ;;
@@ -97,10 +114,16 @@ autonomy_mode() {
     val="$("$py" -c 'import json,sys
 try:
     g = json.load(open(sys.argv[1], encoding="utf-8")).get("governance") or {}
-    print(g.get("autonomy", "off"))
+    print("on" if g.get("autonomy") == "on" else "off")
 except Exception:
     print("off")' "$cfg" 2>/dev/null | tr -d '\r')"
-    _autonomy_normalise "$val"
+    [ "$val" = "on" ] && printf 'on' || printf 'off'
+}
+
+# autonomy_source — which rung decided: "env" when SMATCHET_AUTONOMY is set,
+# else "config".
+autonomy_source() {
+    if [ -n "${SMATCHET_AUTONOMY:-}" ]; then printf 'env'; else printf 'config'; fi
 }
 
 _autonomy_in_list() {
@@ -132,24 +155,18 @@ autonomy_grant() {
     fi
     local py ledger branch
     py="$(_autonomy_py)" || { echo "autonomy-mode: no working python; cannot write the grant row" >&2; return 2; }
-    ledger="${AUTONOMY_GRANTS_LEDGER:-}"
-    if [ -z "$ledger" ]; then
-        local root
-        root="$(_autonomy_project_root)"
-        [ -n "$root" ] || root="${CLAUDE_PROJECT_DIR:-$(pwd)}"
-        ledger="$root/docs/self-improvement/autonomy-grants.jsonl"
-    fi
+    ledger="$(_autonomy_ledger_file)"
     mkdir -p "$(dirname "$ledger")" 2>/dev/null || true
     branch="$(git rev-parse --abbrev-ref HEAD 2>/dev/null | tr -d '\r' || true)"
     "$py" -c 'import json,sys,datetime
 row = {
     "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "kind": sys.argv[2], "target": sys.argv[3], "reason": sys.argv[4],
-    "session": sys.argv[5], "branch": sys.argv[6], "schema": 1,
+    "session": sys.argv[5], "branch": sys.argv[6], "source": sys.argv[7], "schema": 1,
 }
 with open(sys.argv[1], "a", encoding="utf-8", newline="\n") as f:
     f.write(json.dumps(row, separators=(",", ":"), ensure_ascii=False) + "\n")' \
-        "$ledger" "$kind" "$target" "$reason" "${CLAUDE_SESSION_ID:-}" "${branch:-}" || {
+        "$ledger" "$kind" "$target" "$reason" "${CLAUDE_SESSION_ID:-}" "${branch:-}" "$(autonomy_source)" || {
         echo "autonomy-mode: failed to append to $ledger" >&2
         return 2
     }
@@ -163,15 +180,19 @@ _autonomy_selftest() {
     printf '{"governance":{"autonomy":"on"}}' > "$tmp/on.json"
     printf '{"governance":{"autonomy":"off"}}' > "$tmp/off.json"
     printf '{"governance":{"autonomy":"maybe"}}' > "$tmp/bad.json"
+    printf '{"governance":{"autonomy":true}}' > "$tmp/bool.json"
     printf 'not json' > "$tmp/broken.json"
 
     [ "$(SMATCHET_AUTONOMY='' PC_CONFIG_FILE="$tmp/on.json" autonomy_mode)" = on ] || { echo "selftest FAIL: config on" >&2; fails=$((fails+1)); }
     [ "$(SMATCHET_AUTONOMY='' PC_CONFIG_FILE="$tmp/bad.json" autonomy_mode)" = off ] || { echo "selftest FAIL: unknown value must be off" >&2; fails=$((fails+1)); }
+    [ "$(SMATCHET_AUTONOMY='' PC_CONFIG_FILE="$tmp/bool.json" autonomy_mode)" = off ] || { echo "selftest FAIL: config true (not \"on\") must be off" >&2; fails=$((fails+1)); }
     [ "$(SMATCHET_AUTONOMY='' PC_CONFIG_FILE="$tmp/broken.json" autonomy_mode)" = off ] || { echo "selftest FAIL: broken config must be off" >&2; fails=$((fails+1)); }
     [ "$(SMATCHET_AUTONOMY='' PC_CONFIG_FILE="$tmp/missing.json" autonomy_mode)" = off ] || { echo "selftest FAIL: missing config must be off" >&2; fails=$((fails+1)); }
     [ "$(SMATCHET_AUTONOMY=off PC_CONFIG_FILE="$tmp/on.json" autonomy_mode)" = off ] || { echo "selftest FAIL: env must beat config" >&2; fails=$((fails+1)); }
     [ "$(SMATCHET_AUTONOMY=1 PC_CONFIG_FILE="$tmp/off.json" autonomy_mode)" = on ] || { echo "selftest FAIL: env 1 must be on" >&2; fails=$((fails+1)); }
 
+    # selftest: asserts-failure — mode off (exit 3) and an excluded kind (exit 4)
+    # must refuse and write nothing.
     SMATCHET_AUTONOMY=off AUTONOMY_GRANTS_LEDGER="$tmp/l.jsonl" autonomy_grant golden x y 2>/dev/null; rc=$?
     [ "$rc" = 3 ] && [ ! -s "$tmp/l.jsonl" ] || { echo "selftest FAIL: off must refuse (rc=$rc)" >&2; fails=$((fails+1)); }
     SMATCHET_AUTONOMY=on AUTONOMY_GRANTS_LEDGER="$tmp/l.jsonl" autonomy_grant force-push x y 2>/dev/null; rc=$?
@@ -190,8 +211,9 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     set -u
     case "${1:-}" in
         status) autonomy_mode; echo; exit 0 ;;
+        paths) printf 'config=%s\nledger=%s\n' "$(_autonomy_config_file)" "$(_autonomy_ledger_file)"; exit 0 ;;
         grant) shift; autonomy_grant "$@"; exit $? ;;
         --selftest) _autonomy_selftest; exit $? ;;
-        *) echo "usage: $(basename "$0") status | grant <kind> <target> <reason> | --selftest" >&2; exit 2 ;;
+        *) echo "usage: $(basename "$0") status | paths | grant <kind> <target> <reason> | --selftest" >&2; exit 2 ;;
     esac
 fi

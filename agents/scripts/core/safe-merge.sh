@@ -444,17 +444,29 @@ gate_verdict() {
 }
 
 # autonomy_mark_merge <pr> <gate_out> — when autonomous mode is on (see
-# autonomy-mode.sh), export SNAPSHOT_APPROVAL=autonomous so the ledger row says
-# no human granted this merge, and log a merge-gates-skip grant when the poll
-# was bypassed. A failed grant write refuses the arm (exit 1): an unlogged
-# autonomous skip would be an audit hole. With the mode off nothing changes —
-# SKIP_MERGE_GATES then stays the user-driven git-janitor path it always was.
+# autonomy-mode.sh), log a `merge` grant (plus a `merge-gates-skip` grant when
+# the poll was bypassed) BEFORE the arm, and export SNAPSHOT_APPROVAL=autonomous
+# so the merge row says no human granted it. The grant row is the durable
+# record: the merge row may be written later by another actor (paste line,
+# watcher, janitor backfill) that knows nothing of the mode. A failed grant
+# write refuses the arm (exit 1): an unlogged autonomous merge is an audit hole.
+# With the mode off, SNAPSHOT_APPROVAL is cleared (a stale export must not stamp
+# a human-approved merge "autonomous") and nothing else changes.
 autonomy_mark_merge() {
-    local pr="$1" gate_out="$2" mode
-    [ -f "$SCRIPT_DIR/autonomy-mode.sh" ] || return 0
-    mode=$(bash "$SCRIPT_DIR/autonomy-mode.sh" status 2>/dev/null | tr -d '\r\n')
-    [ "$mode" = "on" ] || return 0
+    local pr="$1" gate_out="$2" mode=""
+    if [ -f "$SCRIPT_DIR/autonomy-mode.sh" ]; then
+        mode=$(bash "$SCRIPT_DIR/autonomy-mode.sh" status 2>/dev/null | tr -d '\r\n')
+    fi
+    if [ "$mode" != "on" ]; then
+        unset SNAPSHOT_APPROVAL
+        return 0
+    fi
     export SNAPSHOT_APPROVAL=autonomous
+    if ! bash "$SCRIPT_DIR/autonomy-mode.sh" grant merge "PR #$pr" \
+        "gate poll $(gate_verdict "$gate_out") under autonomous mode"; then
+        echo "REFUSED — PR #$pr: could not log the autonomous merge grant; NOT arming." >&2
+        exit 1
+    fi
     if [ "$(gate_verdict "$gate_out")" = "GATES_SKIPPED" ]; then
         if ! bash "$SCRIPT_DIR/autonomy-mode.sh" grant merge-gates-skip "PR #$pr" \
             "SKIP_MERGE_GATES=true under autonomous mode"; then
