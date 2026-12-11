@@ -36,18 +36,18 @@ teardown() {
 
 # ---------- resolution ----------
 
-@test "status: config on → on" {
+@test "status: config on -> on" {
     PC_CONFIG_FILE="$TMP/on.json" run bash "$AM" status
     [ "$status" -eq 0 ]
     [ "$output" = "on" ]
 }
 
-@test "status: key absent → off (the default)" {
+@test "status: key absent -> off (the default)" {
     PC_CONFIG_FILE="$TMP/absent.json" run bash "$AM" status
     [ "$output" = "off" ]
 }
 
-@test "status: unknown value, broken JSON, missing file → off (fail safe)" {
+@test "status: unknown value, broken JSON, missing file -> off (fail safe)" {
     PC_CONFIG_FILE="$TMP/bad.json" run bash "$AM" status
     [ "$output" = "off" ]
     PC_CONFIG_FILE="$TMP/broken.json" run bash "$AM" status
@@ -76,7 +76,7 @@ teardown() {
     [ ! -s "$AUTONOMY_GRANTS_LEDGER" ]
 }
 
-@test "grant: on → exit 0 and one schema-1 JSON row with the fields" {
+@test "grant: on -> exit 0 and one schema-1 JSON row with the fields" {
     CLAUDE_SESSION_ID=sess-1 PC_CONFIG_FILE="$TMP/on.json" \
         run bash "$AM" grant override-label "PR #12 cr-out-of-band" "CodeRabbit rate-limited"
     [ "$status" -eq 0 ]
