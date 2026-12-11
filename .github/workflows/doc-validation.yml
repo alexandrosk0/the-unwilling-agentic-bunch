@@ -3,8 +3,8 @@ name: Doc validation
 # The layer-runnable subset of the doc gates, via scripts/dev/test-docs.sh. In a
 # tree with no consuming product (no Source/), that script runs the steps that
 # read only layer content — anchors, agent contract, portable purity, markdown
-# links, md_lint, agent discovery, gate selftests, out-of-band labels, vexp
-# portability, orphan bats — and prints an explicit SKIP for each step that reads
+# links, md_lint, agent discovery, gate selftests, out-of-band labels,
+# orphan bats — and prints an explicit SKIP for each step that reads
 # product content (plans, presets, work items, ADRs, CI workflows). The split is
 # test-docs.sh's to own, not this file's, so the two cannot drift apart.
 #
