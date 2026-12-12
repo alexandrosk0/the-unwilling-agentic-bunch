@@ -420,6 +420,7 @@ print_snapshot_paste() {
     local red="$4" override="$5" merged_at="${6:-<mergedAt>}" cr_state="${7:-}" cr_env=""
     local verdict="${8:-GATES_PASSED}"
     [ -n "$cr_state" ] && cr_env="SNAPSHOT_CR_STATE=$(_paste_quote "$cr_state") "
+    [ -n "${SNAPSHOT_APPROVAL:-}" ] && cr_env="${cr_env}SNAPSHOT_APPROVAL=$(_paste_quote "$SNAPSHOT_APPROVAL") "
     printf '  %sSNAPSHOT_MERGED_AT=%s bash %s %s %s %s %s %s %s orchestrator-automerge\n' \
         "$cr_env" "$merged_at" "$(_paste_quote "$SCRIPT_DIR/merge-snapshot-append.sh")" "$pr" "$mc" "$head" \
         "$verdict" "$(_paste_quote "$red")" "$(_paste_quote "$override")"
@@ -439,6 +440,48 @@ gate_verdict() {
         printf 'GATES_SKIPPED'
     else
         printf 'GATES_PASSED'
+    fi
+}
+
+# autonomy_mark_merge <pr> <gate_out> — when autonomous mode is on (see
+# autonomy-mode.sh), log a `merge` grant (plus a `merge-gates-skip` grant when
+# the poll was bypassed) BEFORE the arm, and export SNAPSHOT_APPROVAL=autonomous
+# so the merge row says no human granted it. The grant row is the durable
+# record: the merge row may be written later by another actor (paste line,
+# watcher, janitor backfill) that knows nothing of the mode. A failed grant
+# write refuses the arm (exit 1): an unlogged autonomous merge is an audit hole.
+# An unresolvable mode (resolver missing, failing, or printing neither on nor
+# off) refuses the arm. With the mode off, SNAPSHOT_APPROVAL is cleared (a stale export must not stamp
+# a human-approved merge "autonomous") and nothing else changes.
+autonomy_mark_merge() {
+    local pr="$1" gate_out="$2" mode="" rc=0
+    # Fail closed: an unresolvable mode must not arm as "off" (no grant, no
+    # approval stamp) while an operator believes autonomy is on, or vice versa.
+    if [ ! -f "$SCRIPT_DIR/autonomy-mode.sh" ]; then
+        echo "REFUSED — PR #$pr: autonomy-mode.sh missing next to safe-merge.sh; NOT arming." >&2
+        exit 1
+    fi
+    mode=$(bash "$SCRIPT_DIR/autonomy-mode.sh" status 2>/dev/null | tr -d '\r\n') || rc=$?
+    if [ "$rc" -ne 0 ] || { [ "$mode" != "on" ] && [ "$mode" != "off" ]; }; then
+        echo "REFUSED — PR #$pr: could not resolve autonomous mode (rc=$rc, got '$mode'); NOT arming." >&2
+        exit 1
+    fi
+    if [ "$mode" = "off" ]; then
+        unset SNAPSHOT_APPROVAL
+        return 0
+    fi
+    export SNAPSHOT_APPROVAL=autonomous
+    if ! bash "$SCRIPT_DIR/autonomy-mode.sh" grant merge "PR #$pr" \
+        "gate poll $(gate_verdict "$gate_out") under autonomous mode"; then
+        echo "REFUSED — PR #$pr: could not log the autonomous merge grant; NOT arming." >&2
+        exit 1
+    fi
+    if [ "$(gate_verdict "$gate_out")" = "GATES_SKIPPED" ]; then
+        if ! bash "$SCRIPT_DIR/autonomy-mode.sh" grant merge-gates-skip "PR #$pr" \
+            "SKIP_MERGE_GATES=true under autonomous mode"; then
+            echo "REFUSED — PR #$pr: could not log the autonomous merge-gates-skip grant; NOT arming." >&2
+            exit 1
+        fi
     fi
 }
 
@@ -950,6 +993,9 @@ main() {
         exit 0
     fi
     command -v gh >/dev/null 2>&1 || { echo "safe-merge: gh required to arm the merge" >&2; exit 2; }
+    # Autonomous mode (docs/agent-rules/autonomy-mode.md): the merge row records
+    # who granted it, and a skipped poll is logged as a grant BEFORE the arm.
+    autonomy_mark_merge "$pr" "$gate_out"
     # Labels are captured BEFORE the arm: GitHub strips override labels
     # post-merge, so a post-merge read would record a bypassed gate as clean.
     local labels

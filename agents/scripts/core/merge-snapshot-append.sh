@@ -21,6 +21,8 @@
 # 1,400-PR API sweep (cr-gate-greens-with-no-cr-status-on-head). Written ONLY
 # when the caller sets SNAPSHOT_CR_STATE (safe-merge.sh does); rows without it
 # stay schema 2. Additive: readers key on field presence, not the number.
+# Optional "approval":"autonomous"|"user" (SNAPSHOT_APPROVAL) records who granted
+# the merge (docs/agent-rules/autonomy-mode.md); additive, no schema bump.
 #
 # mergeActor tokens — the canonical list (docs/agent-rules/ship-loops.md
 # § Append a merge-time gate-verdict snapshot mirrors it; free text is
@@ -203,6 +205,8 @@ append_merge_snapshot() {
     # schema 2 = requiredContexts added (additive; schema-1 rows stay valid and
     # readers key on field presence, not the schema number); schema 3 = the
     # optional crState (SNAPSHOT_CR_STATE), present only when the caller knows it.
+    # approval (SNAPSHOT_APPROVAL: "autonomous" | "user") is optional and additive
+    # too — it does not bump the schema number (docs/agent-rules/autonomy-mode.md).
     line="$(jq -cn \
         --argjson pr "$pr" \
         --arg mergeCommit "$merge_commit" \
@@ -214,7 +218,9 @@ append_merge_snapshot() {
         --argjson requiredContexts "$req_json" \
         --arg mergeActor "$actor" \
         --arg crState "${SNAPSHOT_CR_STATE:-}" \
+        --arg approval "${SNAPSHOT_APPROVAL:-}" \
         '{pr:$pr, mergeCommit:$mergeCommit, headSha:$headSha, mergedAt:$mergedAt, gates:$gates, redChecks:$redChecks, overrideLabels:$overrideLabels, requiredContexts:$requiredContexts, mergeActor:$mergeActor}
+         + (if $approval == "" then {} else {approval:$approval} end)
          + (if $crState == "" then {schema:2} else {crState:$crState, schema:3} end)')" \
         || { echo "merge-snapshot-append: jq failed to compose snapshot line" >&2; return 1; }
 
@@ -233,7 +239,7 @@ run_selftest() {
     local tmp rc
     tmp="$(mktemp)"
     export MERGE_SNAPSHOT_LEDGER="$tmp"
-    unset SNAPSHOT_CR_STATE   # the schema-2 assertions below need the field absent
+    unset SNAPSHOT_CR_STATE SNAPSHOT_APPROVAL   # the schema-2 assertions below need the fields absent
     local fails=0
 
     # 1. Append works + line is valid JSON with the expected fields.
@@ -269,6 +275,13 @@ run_selftest() {
         echo "selftest FAIL: SNAPSHOT_CR_STATE not recorded as crState/schema 3" >&2; fails=$((fails+1)); fi
     if [ "$(jq -rs '.[0] | has("crState")' "$tmp2")" != "false" ]; then
         echo "selftest FAIL: a row without SNAPSHOT_CR_STATE must carry no crState" >&2; fails=$((fails+1)); fi
+    # 1d. SNAPSHOT_APPROVAL records who granted the merge; absent otherwise.
+    MERGE_SNAPSHOT_LEDGER="$tmp2" SNAPSHOT_APPROVAL="autonomous" \
+        append_merge_snapshot 10 seam4 h4 GATES_PASSED "" "" orchestrator-automerge
+    if [ "$(jq -rs '.[3] | "\(.approval)|\(.schema)"' "$tmp2")" != "autonomous|2" ]; then
+        echo "selftest FAIL: SNAPSHOT_APPROVAL not recorded as approval (schema unchanged)" >&2; fails=$((fails+1)); fi
+    if [ "$(jq -rs '.[0] | has("approval")' "$tmp2")" != "false" ]; then
+        echo "selftest FAIL: a row without SNAPSHOT_APPROVAL must carry no approval" >&2; fails=$((fails+1)); fi
     rm -f "$tmp2"
 
     # 2. Idempotent re-append (same pr+mergeCommit) is a no-op.
