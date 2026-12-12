@@ -13,7 +13,7 @@
 # auditable. A fixed set of actions is never granted (EXCLUDED_KINDS below).
 #
 # Resolution (first match wins; anything else → off):
-#   1. env SMATCHET_AUTONOMY                       (per-session override)
+#   1. env <env_prefix>_AUTONOMY, then SMATCHET_AUTONOMY (per-session override)
 #   2. project.config.json governance.autonomy     (committed operator default)
 #   3. off                                         (fallback; also on any
 #                                                   unreadable config or an
@@ -101,10 +101,37 @@ _autonomy_normalise() {
     esac
 }
 
+# _autonomy_env_prefix — project.env_prefix from the config, else SMATCHET.
+_autonomy_env_prefix() {
+    local py cfg pfx=""
+    cfg="$(_autonomy_config_file)"
+    if py="$(_autonomy_py)" && [ -f "$cfg" ]; then
+        pfx="$("$py" -c 'import json,re,sys
+try:
+    p = (json.load(open(sys.argv[1], encoding="utf-8")).get("project") or {}).get("env_prefix") or ""
+    print(p if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", p) else "")
+except Exception:
+    print("")' "$cfg" 2>/dev/null | tr -d '\r\n')"
+    fi
+    printf '%s' "${pfx:-SMATCHET}"
+}
+
+# _autonomy_env_value — the per-session override, or empty when none is set:
+# <env_prefix>_AUTONOMY first, then SMATCHET_AUTONOMY (the host's prefix,
+# honoured under any prefix so a host-exported override is never ignored).
+_autonomy_env_value() {
+    local name
+    name="$(_autonomy_env_prefix)_AUTONOMY"
+    if [ -n "${!name:-}" ]; then printf '%s' "${!name}"; return 0; fi
+    printf '%s' "${SMATCHET_AUTONOMY:-}"
+}
+
 # autonomy_mode — print "on" or "off".
 autonomy_mode() {
-    if [ -n "${SMATCHET_AUTONOMY:-}" ]; then
-        _autonomy_normalise "$SMATCHET_AUTONOMY"
+    local envv
+    envv="$(_autonomy_env_value)"
+    if [ -n "$envv" ]; then
+        _autonomy_normalise "$envv"
         return 0
     fi
     local py cfg val
@@ -120,10 +147,10 @@ except Exception:
     [ "$val" = "on" ] && printf 'on' || printf 'off'
 }
 
-# autonomy_source — which rung decided: "env" when SMATCHET_AUTONOMY is set,
-# else "config".
+# autonomy_source — which rung decided: "env" when an override is set
+# (<env_prefix>_AUTONOMY or SMATCHET_AUTONOMY), else "config".
 autonomy_source() {
-    if [ -n "${SMATCHET_AUTONOMY:-}" ]; then printf 'env'; else printf 'config'; fi
+    if [ -n "$(_autonomy_env_value)" ]; then printf 'env'; else printf 'config'; fi
 }
 
 _autonomy_in_list() {
@@ -190,6 +217,8 @@ _autonomy_selftest() {
     [ "$(SMATCHET_AUTONOMY='' PC_CONFIG_FILE="$tmp/missing.json" autonomy_mode)" = off ] || { echo "selftest FAIL: missing config must be off" >&2; fails=$((fails+1)); }
     [ "$(SMATCHET_AUTONOMY=off PC_CONFIG_FILE="$tmp/on.json" autonomy_mode)" = off ] || { echo "selftest FAIL: env must beat config" >&2; fails=$((fails+1)); }
     [ "$(SMATCHET_AUTONOMY=1 PC_CONFIG_FILE="$tmp/off.json" autonomy_mode)" = on ] || { echo "selftest FAIL: env 1 must be on" >&2; fails=$((fails+1)); }
+    printf '{"project":{"env_prefix":"ZZT"},"governance":{"autonomy":"on"}}' > "$tmp/pfx.json"
+    [ "$(SMATCHET_AUTONOMY='' ZZT_AUTONOMY=off PC_CONFIG_FILE="$tmp/pfx.json" autonomy_mode)" = off ] || { echo "selftest FAIL: <env_prefix>_AUTONOMY=off must beat config" >&2; fails=$((fails+1)); }
 
     # selftest: asserts-failure — mode off (exit 3) and an excluded kind (exit 4)
     # must refuse and write nothing.

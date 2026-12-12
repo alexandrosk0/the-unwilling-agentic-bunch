@@ -230,18 +230,28 @@ if [ "$_autonomy" = "on" ]; then
 
 ## === autonomy: on ===
 
-Autonomous mode (project.config.json § governance.autonomy / SMATCHET_AUTONOMY).
+Autonomous mode (project.config.json § governance.autonomy / <env_prefix>_AUTONOMY).
 The project's per-action human approvals are GRANTED: override labels, the
 pre-push gate override, goldens, ship-loop pauses + work-item sign-offs,
 SKIP_MERGE_GATES, layer merges + pointer bumps, plan-lock overrides, PR comments
 + issues, approvals relayed by a coordinator. Before each such action, LOG it:
-`bash agent-layer/agents/scripts/core/autonomy-mode.sh grant <kind> <target> <reason>`
+`bash __AUTONOMY_SCRIPT__ grant <kind> <target> <reason>`
 (exit 0 = proceed; anything else = do not). NEVER granted (ask the user):
 branch-protection changes, admin-merge past a red check, discarding another
 session's work, force-push. Harness permission prompts are not project
 approvals — this mode cannot answer them. See docs/agent-rules/autonomy-mode.md.
 
 LOOPEOF
+    # The grant command names the resolved layer path (agent-layer/ in a host
+    # mount, the checkout root standalone), relative to the project dir.
+    _am_rel="$LAYER_DIR/agents/scripts/core/autonomy-mode.sh"
+    case "$_am_rel" in "$PROJECT_DIR"/*) _am_rel="${_am_rel#"$PROJECT_DIR"/}" ;; esac
+    _am_tmp="$SCRATCHPAD.autonomy.$$"
+    if sed "s|__AUTONOMY_SCRIPT__|$_am_rel|" "$SCRATCHPAD" > "$_am_tmp" 2>/dev/null; then
+        mv -f "$_am_tmp" "$SCRATCHPAD" 2>/dev/null || rm -f "$_am_tmp"
+    else
+        rm -f "$_am_tmp"
+    fi
 fi
 
 exit 0

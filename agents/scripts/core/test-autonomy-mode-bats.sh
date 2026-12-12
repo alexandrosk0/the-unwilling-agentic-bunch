@@ -27,11 +27,23 @@ if [ ! -f "$BATS_FILE" ]; then
     exit 1
 fi
 
+if ! command -v grep >/dev/null 2>&1; then
+    echo "test-autonomy-mode-bats: grep not on PATH; cannot count TAP results." >&2
+    echo "Passed: 0  Failed: 1"
+    exit 1
+fi
+
 OUT="$(bats --tap "$BATS_FILE" 2>&1)"
 RC=$?
 echo "$OUT"
-PASSED=$(printf '%s\n' "$OUT" | grep -cE '^ok [0-9]+' || true)
-FAILED=$(printf '%s\n' "$OUT" | grep -cE '^not ok [0-9]+' || true)
+# grep -c exits 1 on zero matches (a valid count) and >1 on error (fail closed).
+PASSED=$(printf '%s\n' "$OUT" | grep -cE '^ok [0-9]+'); PRC=$?
+FAILED=$(printf '%s\n' "$OUT" | grep -cE '^not ok [0-9]+'); FRC=$?
+if [ "$PRC" -gt 1 ] || [ "$FRC" -gt 1 ]; then
+    echo "test-autonomy-mode-bats: FAIL - counting TAP results errored (grep rc=$PRC/$FRC)." >&2
+    echo "Passed: 0  Failed: 1"
+    exit 1
+fi
 echo "Passed: ${PASSED}  Failed: ${FAILED}"
 # Zero-run floor (fail-open shape Z): a bats suite that parses to ZERO tests
 # (vanished file / TAP parse error) leaves PASSED=FAILED=0 and would exit green.

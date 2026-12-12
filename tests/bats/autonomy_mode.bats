@@ -27,7 +27,9 @@ setup() {
     printf 'not json'                            > "$TMP/broken.json"
     export AUTONOMY_GRANTS_LEDGER="$TMP/grants.jsonl"
     # A leaked knob from the caller's shell must not decide any assertion here.
-    unset SMATCHET_AUTONOMY SKIP_MERGE_GATES SNAPSHOT_APPROVAL PC_CONFIG_FILE
+    unset SMATCHET_AUTONOMY AGENTLAYER_AUTONOMY SKIP_MERGE_GATES SNAPSHOT_APPROVAL PC_CONFIG_FILE
+    # The banner hook calls real `p4 info` under the p4 VCS; keep it hermetic.
+    export SMATCHET_AGENT_VCS=git
 }
 
 teardown() {
@@ -158,6 +160,18 @@ teardown() {
     [[ "$output" == *"PASS"* ]]
 }
 
+@test "status: <env_prefix>_AUTONOMY override honours the configured prefix" {
+    printf '{"project":{"env_prefix":"ZZT"},"governance":{"autonomy":"on"}}' > "$TMP/pfx.json"
+    ZZT_AUTONOMY=off PC_CONFIG_FILE="$TMP/pfx.json" run bash "$AM" status
+    [ "$output" = "off" ]
+    ZZT_AUTONOMY=off AUTONOMY_GRANTS_LEDGER="$TMP/g.jsonl" PC_CONFIG_FILE="$TMP/pfx.json" run bash "$AM" grant golden t r
+    [ "$status" -eq 3 ]
+    printf '{"project":{"env_prefix":"ZZT"},"governance":{"autonomy":"off"}}' > "$TMP/pfx-off.json"
+    ZZT_AUTONOMY=on PC_CONFIG_FILE="$TMP/pfx-off.json" run bash "$AM" grant golden t r
+    [ "$status" -eq 0 ]
+    [ "$(jq -r '.source' "$AUTONOMY_GRANTS_LEDGER")" = "env" ]
+}
+
 # ---------- SessionStart banner ----------
 
 _run_banner() {
@@ -171,6 +185,12 @@ _run_banner() {
     _run_banner "$TMP/on.json"
     grep -q '^## === autonomy: on ===' "$TMP/proj/.session-context.md"
     grep -q 'autonomy-mode.sh grant' "$TMP/proj/.session-context.md"
+    # The command names the resolved layer path, not a hard-coded mount.
+    ! grep -q '__AUTONOMY_SCRIPT__' "$TMP/proj/.session-context.md"
+    local cmd
+    cmd="$(grep -oE 'bash [^ ]+/autonomy-mode\.sh grant' "$TMP/proj/.session-context.md" | head -1 | sed -E 's/^bash //; s/ grant$//')"
+    [ -n "$cmd" ]
+    [ -f "$cmd" ]
 }
 
 @test "banner: autonomy off (default) prints nothing about autonomy" {
@@ -274,5 +294,18 @@ STUB
     run bash "$REPO_ROOT/agents/scripts/core/safe-merge.sh" 2004
     [ "$status" -eq 1 ]
     [[ "$output" == *"could not log the autonomous merge grant"* ]]
+    [ ! -f "$TMP/merge-fired" ]
+}
+
+@test "safe-merge: an unresolvable autonomous mode refuses the arm" {
+    _stub_gh
+    mkdir -p "$TMP/sm"
+    cp -R "$REPO_ROOT/agents/scripts/core/." "$TMP/sm/"
+    printf '#!/usr/bin/env bash\nexit 5\n' > "$TMP/sm/autonomy-mode.sh"
+    export SMATCHET_AUTONOMY=on SAFE_MERGE_STUB_GATE=PASS
+    export SAFE_MERGE_STUB_GATE_OUT=$'GATE_SNAPSHOT cr_override=0 downgraded=\nGATES_PASSED'
+    run bash "$TMP/sm/safe-merge.sh" 2006
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"could not resolve autonomous mode"* ]]
     [ ! -f "$TMP/merge-fired" ]
 }

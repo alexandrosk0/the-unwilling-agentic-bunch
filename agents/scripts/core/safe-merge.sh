@@ -450,14 +450,23 @@ gate_verdict() {
 # record: the merge row may be written later by another actor (paste line,
 # watcher, janitor backfill) that knows nothing of the mode. A failed grant
 # write refuses the arm (exit 1): an unlogged autonomous merge is an audit hole.
-# With the mode off, SNAPSHOT_APPROVAL is cleared (a stale export must not stamp
+# An unresolvable mode (resolver missing, failing, or printing neither on nor
+# off) refuses the arm. With the mode off, SNAPSHOT_APPROVAL is cleared (a stale export must not stamp
 # a human-approved merge "autonomous") and nothing else changes.
 autonomy_mark_merge() {
-    local pr="$1" gate_out="$2" mode=""
-    if [ -f "$SCRIPT_DIR/autonomy-mode.sh" ]; then
-        mode=$(bash "$SCRIPT_DIR/autonomy-mode.sh" status 2>/dev/null | tr -d '\r\n')
+    local pr="$1" gate_out="$2" mode="" rc=0
+    # Fail closed: an unresolvable mode must not arm as "off" (no grant, no
+    # approval stamp) while an operator believes autonomy is on, or vice versa.
+    if [ ! -f "$SCRIPT_DIR/autonomy-mode.sh" ]; then
+        echo "REFUSED — PR #$pr: autonomy-mode.sh missing next to safe-merge.sh; NOT arming." >&2
+        exit 1
     fi
-    if [ "$mode" != "on" ]; then
+    mode=$(bash "$SCRIPT_DIR/autonomy-mode.sh" status 2>/dev/null | tr -d '\r\n') || rc=$?
+    if [ "$rc" -ne 0 ] || { [ "$mode" != "on" ] && [ "$mode" != "off" ]; }; then
+        echo "REFUSED — PR #$pr: could not resolve autonomous mode (rc=$rc, got '$mode'); NOT arming." >&2
+        exit 1
+    fi
+    if [ "$mode" = "off" ]; then
         unset SNAPSHOT_APPROVAL
         return 0
     fi
