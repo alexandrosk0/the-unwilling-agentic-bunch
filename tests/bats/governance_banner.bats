@@ -1,0 +1,68 @@
+#!/usr/bin/env bats
+# tests/bats/governance_banner.bats
+# ----------------------------------------------------------------------------
+# Bats coverage for the SessionStart governance banners in
+# agents/scripts/core/clear-session-context.sh: governance.loop_mode and
+# governance.auto_merge resolve env var > project.config.json > fallback.
+# Regression: a `python3` that exists but cannot run (the Windows Store stub)
+# must not pin every mode to its fallback.
+#
+# Requires: bash, bats, a working python.
+# ----------------------------------------------------------------------------
+
+setup() {
+    REPO_ROOT="$(git rev-parse --show-toplevel)"
+    export REPO_ROOT
+    TMP="$(mktemp -d)"
+    export TMP
+    mkdir -p "$TMP/proj"
+    unset SMATCHET_LOOP_MODE SMATCHET_AUTOMERGE SMATCHET_AUTONOMY
+    # The hook calls real `p4 info` under the p4 VCS; keep it hermetic.
+    export SMATCHET_AGENT_VCS=git
+}
+
+teardown() {
+    rm -rf "$TMP"
+}
+
+# _run_hook <config-json> — run the SessionStart hook against a temp project.
+_run_hook() {
+    printf '%s' "$1" > "$TMP/proj/project.config.json"
+    CLAUDE_PROJECT_DIR="$TMP/proj" CLAUDE_SESSION_ID=bats \
+        bash "$REPO_ROOT/agents/scripts/core/clear-session-context.sh" < /dev/null >/dev/null 2>&1 || true
+    [ -f "$TMP/proj/.session-context.md" ]
+}
+
+@test "auto_merge on in config prints the auto-merge banner" {
+    _run_hook '{"governance":{"auto_merge":"on"}}'
+    grep -q '^## === auto-merge: on ===' "$TMP/proj/.session-context.md"
+}
+
+@test "auto_merge absent falls back to off (no banner)" {
+    _run_hook '{"governance":{}}'
+    run grep -q 'auto-merge: on' "$TMP/proj/.session-context.md"
+    [ "$status" -ne 0 ]
+}
+
+@test "no governance block at all falls back to off" {
+    _run_hook '{}'
+    run grep -q 'auto-merge: on' "$TMP/proj/.session-context.md"
+    [ "$status" -ne 0 ]
+    grep -q '^## === loop-mode: in ===' "$TMP/proj/.session-context.md"
+}
+
+@test "SMATCHET_AUTOMERGE=off beats config on" {
+    export SMATCHET_AUTOMERGE=off
+    _run_hook '{"governance":{"auto_merge":"on"}}'
+    run grep -q 'auto-merge: on' "$TMP/proj/.session-context.md"
+    [ "$status" -ne 0 ]
+}
+
+@test "a broken python3 on PATH does not pin config to the fallback" {
+    mkdir -p "$TMP/bin"
+    printf '#!/usr/bin/env bash\necho "Python was not found" >&2\nexit 9009\n' > "$TMP/bin/python3"
+    chmod +x "$TMP/bin/python3"
+    PATH="$TMP/bin:$PATH" _run_hook '{"governance":{"auto_merge":"on","loop_mode":"on"}}'
+    grep -q '^## === auto-merge: on ===' "$TMP/proj/.session-context.md"
+    grep -q '^## === loop-mode: on ===' "$TMP/proj/.session-context.md"
+}

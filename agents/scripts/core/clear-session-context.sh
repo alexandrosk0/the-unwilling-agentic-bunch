@@ -172,7 +172,19 @@ fi
 #   2. project.config.json governance.<mode>  (committed operator default), else
 #   3. the conservative fallback (loop_mode `in` / auto_merge `off`).
 # Mirrors the p4-mode banner above so the orchestrator can't miss the modes at boot.
-_gov() { python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["governance"].get(sys.argv[2],sys.argv[3]))' "$PROJECT_DIR/project.config.json" "$1" "$2" 2>/dev/null || echo "$2"; }
+# The first interpreter that actually runs: on Windows `python3` is often the
+# Microsoft Store stub, which exits non-zero and would silently pin every mode
+# to its fallback.
+_gov_py=""
+for _c in python3 python py; do
+    _p="$(command -v "$_c" 2>/dev/null)" || continue
+    if "$_p" -c "" >/dev/null 2>&1; then _gov_py="$_p"; break; fi
+done
+_gov() {
+    local v=""
+    [ -n "$_gov_py" ] && v="$("$_gov_py" -c 'import json,sys;print((json.load(open(sys.argv[1], encoding="utf-8")).get("governance") or {}).get(sys.argv[2],sys.argv[3]))' "$PROJECT_DIR/project.config.json" "$1" "$2" 2>/dev/null | tr -d '\r\n')"
+    printf '%s' "${v:-$2}"
+}
 _loop_mode="${SMATCHET_LOOP_MODE:-$(_gov loop_mode in)}"
 _auto_merge="${SMATCHET_AUTOMERGE:-$(_gov auto_merge off)}"
 if [ "$_loop_mode" = "on" ]; then
