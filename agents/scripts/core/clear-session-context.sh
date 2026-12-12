@@ -235,7 +235,7 @@ The project's per-action human approvals are GRANTED: override labels, the
 pre-push gate override, goldens, ship-loop pauses + work-item sign-offs,
 SKIP_MERGE_GATES, layer merges + pointer bumps, plan-lock overrides, PR comments
 + issues, approvals relayed by a coordinator. Before each such action, LOG it:
-`bash __AUTONOMY_SCRIPT__ grant <kind> <target> <reason>`
+`bash "__AUTONOMY_SCRIPT__" grant <kind> <target> <reason>`
 (exit 0 = proceed; anything else = do not). NEVER granted (ask the user):
 branch-protection changes, admin-merge past a red check, discarding another
 session's work, force-push. Harness permission prompts are not project
@@ -244,10 +244,14 @@ approvals — this mode cannot answer them. See docs/agent-rules/autonomy-mode.m
 LOOPEOF
     # The grant command names the resolved layer path (agent-layer/ in a host
     # mount, the checkout root standalone), relative to the project dir.
+    # Both sides go through `pwd` so a C:\ vs /c/ spelling (Windows) cannot
+    # defeat the prefix strip; the banner quotes the path for spaces.
+    _am_proj="$(cd "$PROJECT_DIR" 2>/dev/null && pwd)" || _am_proj="$PROJECT_DIR"
     _am_rel="$LAYER_DIR/agents/scripts/core/autonomy-mode.sh"
-    case "$_am_rel" in "$PROJECT_DIR"/*) _am_rel="${_am_rel#"$PROJECT_DIR"/}" ;; esac
+    case "$_am_rel" in "$_am_proj"/*) _am_rel="${_am_rel#"$_am_proj"/}" ;; esac
+    _am_esc="$(printf '%s' "$_am_rel" | sed 's/[\\&|]/\\&/g')"
     _am_tmp="$SCRATCHPAD.autonomy.$$"
-    if sed "s|__AUTONOMY_SCRIPT__|$_am_rel|" "$SCRATCHPAD" > "$_am_tmp" 2>/dev/null; then
+    if sed "s|__AUTONOMY_SCRIPT__|$_am_esc|" "$SCRATCHPAD" > "$_am_tmp" 2>/dev/null; then
         mv -f "$_am_tmp" "$SCRATCHPAD" 2>/dev/null || rm -f "$_am_tmp"
     else
         rm -f "$_am_tmp"

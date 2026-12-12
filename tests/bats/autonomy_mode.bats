@@ -184,11 +184,12 @@ _run_banner() {
 @test "banner: autonomy on prints the autonomy banner" {
     _run_banner "$TMP/on.json"
     grep -q '^## === autonomy: on ===' "$TMP/proj/.session-context.md"
-    grep -q 'autonomy-mode.sh grant' "$TMP/proj/.session-context.md"
+    grep -q 'autonomy-mode.sh" grant' "$TMP/proj/.session-context.md"
     # The command names the resolved layer path, not a hard-coded mount.
-    ! grep -q '__AUTONOMY_SCRIPT__' "$TMP/proj/.session-context.md"
+    run grep -q '__AUTONOMY_SCRIPT__' "$TMP/proj/.session-context.md"
+    [ "$status" -ne 0 ]
     local cmd
-    cmd="$(grep -oE 'bash [^ ]+/autonomy-mode\.sh grant' "$TMP/proj/.session-context.md" | head -1 | sed -E 's/^bash //; s/ grant$//')"
+    cmd="$(grep -oE 'bash "[^"]+/autonomy-mode\.sh" grant' "$TMP/proj/.session-context.md" | head -1 | sed -E 's/^bash "//; s/" grant$//')"
     [ -n "$cmd" ]
     [ -f "$cmd" ]
 }
@@ -196,7 +197,8 @@ _run_banner() {
 @test "banner: autonomy off (default) prints nothing about autonomy" {
     _run_banner "$TMP/absent.json"
     [ -f "$TMP/proj/.session-context.md" ]
-    ! grep -q 'autonomy: on' "$TMP/proj/.session-context.md"
+    run grep -q 'autonomy: on' "$TMP/proj/.session-context.md"
+    [ "$status" -ne 0 ]
 }
 
 # ---------- merge ledger ----------
@@ -238,6 +240,9 @@ STUB
     export PATH="$TMP/bin:$PATH"
     export SAFE_MERGE_TEST_MODE=1 SAFE_MERGE_SNAPSHOT_WAIT_SECONDS=0 SAFE_MERGE_LABELS="" SAFE_MERGE_DIFF_PATHS=""
     export SAFE_MERGE_OBLIGATION_DIR="$TMP/oblig" MERGE_SNAPSHOT_LEDGER="$TMP/snap.jsonl"
+    # No env_prefix: SMATCHET_AUTONOMY is the only override a caller's shell
+    # could leak, and setup() unsets it.
+    export PC_CONFIG_FILE="$TMP/absent.json"
 }
 
 @test "safe-merge: autonomy on records approval=autonomous on the merge row" {
