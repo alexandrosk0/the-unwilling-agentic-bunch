@@ -222,11 +222,11 @@ _autonomy_selftest() {
 
     # selftest: asserts-failure — mode off (exit 3) and an excluded kind (exit 4)
     # must refuse and write nothing.
-    SMATCHET_AUTONOMY=off AUTONOMY_GRANTS_LEDGER="$tmp/l.jsonl" autonomy_grant golden x y 2>/dev/null; rc=$?
+    SMATCHET_AUTONOMY=off PC_CONFIG_FILE="$tmp/off.json" AUTONOMY_GRANTS_LEDGER="$tmp/l.jsonl" autonomy_grant golden x y 2>/dev/null; rc=$?
     [ "$rc" = 3 ] && [ ! -s "$tmp/l.jsonl" ] || { echo "selftest FAIL: off must refuse (rc=$rc)" >&2; fails=$((fails+1)); }
-    SMATCHET_AUTONOMY=on AUTONOMY_GRANTS_LEDGER="$tmp/l.jsonl" autonomy_grant force-push x y 2>/dev/null; rc=$?
+    SMATCHET_AUTONOMY=on PC_CONFIG_FILE="$tmp/off.json" AUTONOMY_GRANTS_LEDGER="$tmp/l.jsonl" autonomy_grant force-push x y 2>/dev/null; rc=$?
     [ "$rc" = 4 ] || { echo "selftest FAIL: excluded must refuse (rc=$rc)" >&2; fails=$((fails+1)); }
-    SMATCHET_AUTONOMY=on AUTONOMY_GRANTS_LEDGER="$tmp/l.jsonl" autonomy_grant golden "tests/golden/a.png" "ci-native bootstrap" 2>/dev/null; rc=$?
+    SMATCHET_AUTONOMY=on PC_CONFIG_FILE="$tmp/off.json" AUTONOMY_GRANTS_LEDGER="$tmp/l.jsonl" autonomy_grant golden "tests/golden/a.png" "ci-native bootstrap" 2>/dev/null; rc=$?
     [ "$rc" = 0 ] && [ "$(wc -l < "$tmp/l.jsonl" | tr -d ' ')" = 1 ] || { echo "selftest FAIL: on must log one row (rc=$rc)" >&2; fails=$((fails+1)); }
 
     rm -rf "$tmp"
