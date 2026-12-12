@@ -123,7 +123,7 @@ Pink-clear UI gap detection, the exe-staleness check and crash / hang capture �
 
 ## Semantic codebase search — use it first
 
-Use **semantic codebase search first** for any "where is X / what calls Y / what does this touch" question (faster + more accurate than `grep` over a multi-MLOC tree); prefer **targeted reads / compact skeletons** for files you inspect but don't edit. Claude Code resolves this to a precedence ladder: **vexp `run_pipeline`** (primary — one call returns graph-ranked context + impact + memory; a PreToolUse hook blocks `Grep`/`Glob` while its daemon is up) → `Grep`/`Glob` for literal sweeps or when the daemon is down; other harnesses substitute equivalents (§ Harness adapter). These are concrete examples — the capability ("nav by meaning before raw text-search") is what matters. (The Sourcetrail `st_query.py` rung is retired — upstream discontinued; its prebuilt symbol DB never existed in a fresh checkout.)
+Use **semantic codebase search first** for any "where is X / what calls Y / what does this touch" question; prefer **targeted reads** for files you inspect but don't edit. Claude Code resolves this to `Grep`/`Glob` plus targeted `Read` (no graph tool is configured); other harnesses substitute equivalents (§ Harness adapter). The capability ("find by meaning before raw text-search") is what matters.
 
 **Semantic-search exceptions**: use **text-search** (not semantic) for **exhaustive literal/symbol inventories** (graph-ranked results aren't exhaustive — run once in the orchestrator, pass `<file>:<line>:<role>` matches inline to agents) and **mechanical renames / cleanup checks** (every occurrence must be found). Semantic search stays primary for **impact / ownership / surrounding-logic** understanding (the default path).
 

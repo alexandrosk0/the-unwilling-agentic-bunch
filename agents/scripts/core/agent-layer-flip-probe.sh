@@ -135,7 +135,6 @@ PROBES=(
     $'plan-doc-table-probe\tsame\tctl\tbash {L}agents/scripts/core/test-plan-doc-table-probe.sh'
     $'pre-push-merged-pr-guard\tsame\tctl\tbash {L}agents/scripts/core/test-pre-push-merged-pr-guard.sh'
     $'agent-contract\tsame\tctl\tbash {L}agents/scripts/core/test-agent-contract.sh'
-    $'portable-agent-vexp\tmatch:agents/project/flip-probe-fixture\\.md\tctl\tbash {L}agents/scripts/core/test-portable-agent-vexp.sh'
     $'subsystem-docs\tsame\tctl\tbash {L}agents/scripts/project/test-subsystem-docs.sh'
     $'plan-staleness\tmatch:- flip-probe-fixture-stale\tctl\tPATH="{STUB}:$PATH" bash {L}agents/scripts/project/test-plan-staleness.sh --warn'
     $'required-context-parity\tsame\tctl\tbash {L}agents/scripts/core/test-required-context-parity.sh'
@@ -177,7 +176,7 @@ PROBES=(
 # tree; the probe stages them (some checks read the index) and removes them after
 # the run. Planted for the today, local and ci runs, never for the control. Paths
 # and the strings some gates scan for are assembled here, never written out whole,
-# so this file cannot trip the doc-anchors, vexp or plan-reference gates itself.
+# so this file cannot trip the doc-anchors or plan-reference gates itself.
 FIX="flip-probe-fixture"
 PLANS="docs/plans"
 
@@ -207,10 +206,6 @@ fixture_audit_doc_status_owed() {
 fixture_doc_anchors() { # a reference to a section no rule doc has
     local f="docs/$FIX.md"
     fx_new "$1" "$f" && printf 'See AGENTS.md %s Flip probe fixture section.\n' '§' > "$1/$f" && printf '%s\n' "$f"
-}
-fixture_portable_agent_vexp() { # a project agent naming a vexp tool
-    local f="agents/project/$FIX.md"
-    fx_new "$1" "$f" && printf 'Call %s%s first.\n' 'mcp__vexp' '__run_pipeline' > "$1/$f" && printf '%s\n' "$f"
 }
 fixture_setup_harness_codex() { # a host project agent the codex generator must emit
     local f="agents/project/$FIX.md"

@@ -7,14 +7,11 @@ This file exists only so Claude Code (which auto-loads `.claude/CLAUDE.md`) pick
 @../AGENTS.md
 
 
-## Codebase navigation — semantic search + grep
+## Codebase navigation — grep
 
-AGENTS.md § Semantic codebase search says *navigate by meaning before raw
-text-search*. On Claude Code the concrete tools are vexp `run_pipeline`
-(graph-ranked context, when its daemon is up) and `Grep`/`Glob`
-(literal/symbol sweeps). The former Sourcetrail `st_query.py` rung is
-retired — upstream discontinued, and its prebuilt symbol DB never existed
-in a fresh checkout.
+AGENTS.md § Semantic codebase search says *find by meaning before raw
+text-search*. On Claude Code the concrete tools are `Grep`/`Glob`
+(literal/symbol sweeps) and targeted `Read`. No graph-ranked search tool is configured.
 
 ### Grep / Glob — literal & exhaustive sweeps
 Use `Grep`/`Glob` for exhaustive literal/symbol inventories and mechanical
