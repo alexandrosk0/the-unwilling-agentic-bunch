@@ -59,9 +59,18 @@ _run_hook() {
 }
 
 @test "a broken python3 on PATH does not pin config to the fallback" {
+    # The working interpreter, resolved before the fake shadows python3; a box
+    # that ships only python3 still gets a runnable `python` next to the fake.
+    local real="" c p
+    for c in python3 python py; do
+        p="$(command -v "$c" 2>/dev/null)" || continue
+        if "$p" -c "" >/dev/null 2>&1; then real="$p"; break; fi
+    done
+    [ -n "$real" ]
     mkdir -p "$TMP/bin"
+    printf '#!/usr/bin/env bash\nexec "%s" "$@"\n' "$real" > "$TMP/bin/python"
     printf '#!/usr/bin/env bash\necho "Python was not found" >&2\nexit 9009\n' > "$TMP/bin/python3"
-    chmod +x "$TMP/bin/python3"
+    chmod +x "$TMP/bin/python" "$TMP/bin/python3"
     PATH="$TMP/bin:$PATH" _run_hook '{"governance":{"auto_merge":"on","loop_mode":"on"}}'
     grep -q '^## === auto-merge: on ===' "$TMP/proj/.session-context.md"
     grep -q '^## === loop-mode: on ===' "$TMP/proj/.session-context.md"
