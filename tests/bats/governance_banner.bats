@@ -75,3 +75,26 @@ _run_hook() {
     grep -q '^## === auto-merge: on ===' "$TMP/proj/.session-context.md"
     grep -q '^## === loop-mode: on ===' "$TMP/proj/.session-context.md"
 }
+
+@test "a value with an embedded newline does not read as on" {
+    _run_hook '{"governance":{"auto_merge":"o\nn"}}'
+    run grep -q 'auto-merge: on' "$TMP/proj/.session-context.md"
+    [ "$status" -ne 0 ]
+}
+
+@test "a Python 2 python ahead of a working Python 3 is skipped" {
+    local real="" c p
+    for c in python3 python py; do
+        p="$(command -v "$c" 2>/dev/null)" || continue
+        if "$p" -c 'import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then real="$p"; break; fi
+    done
+    [ -n "$real" ]
+    mkdir -p "$TMP/bin"
+    printf '#!/usr/bin/env bash\nexit 9009\n' > "$TMP/bin/python3"
+    # A "Python 2": runs, but fails the version probe.
+    printf '#!/usr/bin/env bash\ncase "$*" in *version_info*) exit 1 ;; esac\nexit 0\n' > "$TMP/bin/python"
+    printf '#!/usr/bin/env bash\nexec "%s" "$@"\n' "$real" > "$TMP/bin/py"
+    chmod +x "$TMP/bin/python3" "$TMP/bin/python" "$TMP/bin/py"
+    PATH="$TMP/bin:$PATH" _run_hook '{"governance":{"auto_merge":"on"}}'
+    grep -q '^## === auto-merge: on ===' "$TMP/proj/.session-context.md"
+}
