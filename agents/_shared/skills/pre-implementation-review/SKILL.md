@@ -1,6 +1,9 @@
 ---
 name: pre-implementation-review
-version: 1
+# Planning / review: Opus at high effort (docs/agent-rules/delegation.md § Model tiering).
+model: opus
+effort: high
+version: 2
 description: Gate review of a work item's 1-specification.md + 2-design.md + 3-plan.md as a coherent set, before any implementation. Use when invoked as a review-panel leg for the pre gate, when the user asks for a "pre-implementation review", "review the spec/design/plan", or "gate the item", or before implementing an open work item under docs/work/items/. A clean pass plus the user's sign-off is what unlocks implementation.
 ---
 

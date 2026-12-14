@@ -23,6 +23,7 @@
 #
 # Checks (each cites the rule-doc section it enforces):
 #   1. model-pin       (§ Model pinning)        every agent() call carries model:
+#                                               (a review/judge/plan/synthesis call: opus + effort high)
 #   2. input-size      (§ Input-size pre-flight) every staged file ≤ 1/3 window
 #   3. out-of-workspace(§ In-workspace staging)  no ~/.claude / %TEMP% / abs paths
 #   4. checkpoint-step (§ Checkpoint contract)   prompts write to a repo file
@@ -95,6 +96,21 @@ await pipeline([
 ]);
 EOF
 
+    # Tier fixture: every call pinned, but the review judge runs on sonnet.
+    cat > "$tmp/tier.js" <<'EOF'
+await pipeline([
+  agent({ model: 'sonnet', prompt: 'read Source/Foo.cpp:10 offset 0 limit 50; write build/x/r.md' }),
+  agent({ model: 'sonnet', label: 'judge', prompt: 'read build/x/r.md offset 0 limit 50; write build/x/v.md' }),
+]);
+EOF
+    # Clean review fixture: the review leg pinned opus at high effort.
+    cat > "$tmp/review-ok.js" <<'EOF'
+await pipeline([
+  agent({ model: 'opus', effort: 'high', agentType: 'code-review', prompt: 'read Source/Foo.cpp:10 offset 0 limit 50; write build/x/r.md' }),
+  agent({ model: 'sonnet', label: 'locate', prompt: 'read Source/Bar.cpp:10 offset 0 limit 50; write build/x/l.md' }),
+]);
+EOF
+
     # Assert 1: violating + --strict → non-zero (the gate's whole point).
     out="$(bash "$self" "$tmp/violating.js" --strict 2>&1)" && rc=0 || rc=$?
     if [ "$rc" -eq 0 ]; then
@@ -112,7 +128,19 @@ EOF
         echo "$out"; fail=1
     fi
 
-    if [ "$fail" = "0" ]; then echo "fleet-preflight --selftest: PASS (3/3)"; return 0; fi
+    # Assert 4: a review judge on a cheaper model fails --strict.
+    out="$(bash "$self" "$tmp/tier.js" --strict 2>&1)" && rc=0 || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        echo "FAIL: review judge pinned to sonnet passed --strict — tier check inert"; fail=1
+    fi
+    # Assert 5: an opus/high review leg beside a cheap locator passes --strict.
+    out="$(bash "$self" "$tmp/review-ok.js" --strict 2>&1)" && rc=0 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo "FAIL: opus/high review fan-out failed --strict (rc=${rc}) — false positive"
+        echo "$out"; fail=1
+    fi
+
+    if [ "$fail" = "0" ]; then echo "fleet-preflight --selftest: PASS (5/5)"; return 0; fi
     echo "fleet-preflight --selftest: FAIL"; return 1
 }
 
@@ -178,6 +206,18 @@ model_out="$(awk '
                     snip = substr(callbuf, 1, 70); gsub(/\n/, " ", snip)
                     print "WARN\t" snip
                 }
+                # Planning / review tier (delegation.md § Model tiering): a call
+                # that runs a review/plan agent type, or whose label names a
+                # review, judge, plan, design or synthesis stage, must pin
+                # opus at high effort or above — never a cheaper fan-out tier.
+                if (callbuf ~ /agentType:[ \t\n]*["\047](code-review|security-review|architect|Plan)["\047]/ \
+                    || callbuf ~ /label:[ \t\n]*["\047`][^"\047`]*(review|judge|plan|architect|design|aggregate|synth)/) {
+                    if (callbuf !~ /model:[ \t\n]*["\047]opus/ \
+                        || callbuf !~ /effort:[ \t\n]*["\047](high|xhigh|max)["\047]/) {
+                        snip = substr(callbuf, 1, 70); gsub(/\n/, " ", snip)
+                        print "TIER\t" snip
+                    }
+                }
             }
             i++
         }
@@ -189,6 +229,7 @@ agent_calls=0
 while IFS=$'\t' read -r tag rest; do
     case "$tag" in
         WARN)  warn "agent() call without model: pin — ${rest}" ;;
+        TIER)  warn "review/plan agent() not pinned model: 'opus', effort: 'high' (§ Model pinning) — ${rest}" ;;
         CALLS) agent_calls="$rest" ;;
     esac
 done <<< "$model_out"

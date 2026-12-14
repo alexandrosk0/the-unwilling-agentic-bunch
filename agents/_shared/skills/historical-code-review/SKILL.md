@@ -1,6 +1,9 @@
 ---
 name: historical-code-review
-version: 1
+# Planning / review: Opus at high effort (docs/agent-rules/delegation.md § Model tiering).
+model: opus
+effort: high
+version: 2
 description: Review an OLD PR/commit's code, but only the lines it introduced that are STILL ALIVE and UNTOUCHED at HEAD — so re-reviewing history never re-flags code a newer PR already changed or fixed. Use to audit historical product code for surviving bugs/debt without noise from superseded lines. Pairs the deterministic survivor-extractor (agents/scripts/core/historical-review-survivors.sh) with a code-review pass over only the surviving hunks.
 ---
 

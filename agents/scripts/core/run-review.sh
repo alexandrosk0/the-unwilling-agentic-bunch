@@ -154,6 +154,13 @@ if not rp:
     sys.exit("no 'review-panel' block in project.config.json (the roster; see docs/agent-rules/review-panels.md)")
 for h in sorted(rp["harnesses"]):
     e = rp["harnesses"][h]
+    # Reviews run on Opus (docs/agent-rules/delegation.md § Model tiering): a
+    # Claude leg on any other model is a roster error, never a cheaper panel.
+    if h == "claude":
+        bad = [m["id"] for m in e["models"] if "opus" not in str(m["id"]).lower()]
+        if bad:
+            sys.exit("review-panel roster: claude legs must run Opus (delegation.md § Model tiering); "
+                     "non-Opus id(s): " + ", ".join(bad))
     for m in e["models"]:
         print("\t".join([h, e["flag"], str(e.get("start_dwell_secs", 3)), m["tag"], m["id"]]))
 PYEOF
@@ -233,7 +240,10 @@ get_leg_command() {
     local prompt
     prompt="$(quote_sh "/$SKILL $SUBJ_ARG out=$outfile")"
     case "$harness" in
-        claude)   echo "claude -p --dangerously-skip-permissions $sel $prompt" ;;
+        # --effort high: reviews run at high effort, pinned so a lower
+        # settings/session default never reaches a panel leg (delegation.md
+        # § Model tiering).
+        claude)   echo "claude -p --dangerously-skip-permissions --effort high $sel $prompt" ;;
         # codex is the one harness that shipped without an unattended flag: it
         # asks per command, so a leg stalls waiting for a human. -a never
         # removes the approval gate; -s workspace-write is the narrowest

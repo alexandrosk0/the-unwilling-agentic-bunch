@@ -32,7 +32,10 @@ reviewer writes there — it does not choose its own harness, model, or round.
 
 - **harness** — a short hyphenless lowercase tag for the agent/tool (`claude`, `codex`, `cursor`,
   `opencode`).
-- **model** — a short lowercase tag for the LLM (`opus`, `sonnet`, `sol`, `deepseek`, …).
+- **model** — a short lowercase tag for the LLM (`opus`, `sol`, `deepseek`, …). **Claude legs run
+  Opus at high effort only** ([`delegation.md`](delegation.md) § Model tiering): `run-review.sh`
+  refuses a roster whose `claude` harness lists a non-Opus model id, and passes `--effort high` to
+  every Claude leg. Other harnesses keep their own roster models.
 - **round** — **one number for the whole invocation** (every leg shares it), so a leg that trips
   can't desync the numbering. It's a **required argument** — never inferred from folder state, so
   naming is always explicit. Re-run the same round (optionally restricted to specific legs) to fill

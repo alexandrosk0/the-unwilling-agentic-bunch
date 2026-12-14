@@ -1,6 +1,6 @@
 ---
 name: test-authoring
-description: Turn verification into deterministic, human-free tests. Load when adding, automating or fixing tests; when a plan, PR test-plan or report carries a manual verification step ("open X, click Y, observe Z", "visually verify", "user checks", eye-test); when drafting or auditing a plan's Verification section or bucket A-E test plan; when writing a doctest unit test or editing the test list; when wiring a UI-test-engine (bucket-E) test, CLI probe, scenario, screenshot scan or sanitizer run; or when creating or refreshing a golden image. Holds the judgement (every item maps to a bucket, never manual forever), the verification gate, the unit-rig rules and the copy-paste recipes.
+description: Turn verification into deterministic, human-free tests. Load when adding, automating or fixing tests; when a plan, PR test-plan or report carries a manual verification step ("open X, click Y, observe Z", "visually verify", "user checks", eye-test); when drafting or auditing a plan's Verification section or bucket A-E test plan; when writing a doctest unit test or editing the test list; when wiring a UI-test-engine (bucket-E) test, CLI probe, scenario, screenshot scan or sanitizer run; when confirming test coverage before a change or writing characterization tests (test-first); or when creating or refreshing a golden image. Holds the judgement (every item maps to a bucket, never manual forever), the verification gate, the unit-rig rules and the copy-paste recipes.
 triggers:
   - test-authoring
   - automate testing
@@ -19,7 +19,10 @@ triggers:
   - screenshot-scan
   - sanitizer-test
   - mock-tracker
-version: 3
+  - characterization test
+  - test-first
+  - coverage before change
+version: 4
 ---
 
 <!-- The single home for test automation: judgement + verification gate + unit-rig
@@ -32,7 +35,7 @@ version: 3
 
 Converts every verification step that needs a person ("open X, click Y, observe Z") into a deterministic CLI / scenario / screenshot / sanitizer / UI-test-engine assertion, and keeps unit tests honest. **Automate at every cost** — "truly interactive" is a gap to close (add a CLI probe, a scenario, a UI-engine test), never a permanent excuse.
 
-Run it at three points: at plan time (find the automation path before coding), after the first verification round (cover the residue), and whenever a report hands back a manual step. Project facts — test targets, the explicit test list, shared fixtures, which lanes gate — live in the host project's `docs/guides/testing-surface.md`; read it before scoping test work.
+Run it at four points: **before the first behaviour edit** (confirm coverage, characterize the gaps — § Characterization tests), at plan time (find the automation path before coding), after the first verification round (cover the residue), and whenever a report hands back a manual step. Project facts — test targets, the explicit test list, shared fixtures, which lanes gate — live in the host project's `docs/guides/testing-surface.md`; read it before scoping test work.
 
 ## Judgement
 
@@ -62,6 +65,17 @@ Every plan § Verification item maps to A, B, C, D or E. An item that fits no bu
 - **No commented-out code** — delete a one-off probe; ship a probe worth keeping.
 - **Comment intent, not history** — `// Captures pre-mutation cache size for the regression assertion.`, never `// Added for PR #71.`
 - **Single-purpose CLI test commands** — `debug.lua_log_test` does ONE thing. Split a "test 5 features" mega-command into five commands.
+
+### Characterization tests (test-first)
+
+Mandatory before any behaviour change ([`ship-loops.md`](../../../../docs/agent-rules/ship-loops.md) § Test-first): **the code you are about to change must be covered first.**
+
+1. **Map.** For each function / branch the change touches, find the test that would fail if that behaviour regressed: grep the test tree for the symbol, read the asserting test, and where a coverage report exists check the changed lines' hit counts. A test that only links or calls the file without asserting the touched behaviour does not count.
+2. **Characterize each gap** with a test that pins what the code does **today**, observed, not intended: call the unit with representative inputs, including the edges the change will touch (empty, boundary, error path), and assert the current outputs and side effects. If today's behaviour looks wrong, pin it anyway with a comment naming the suspicion. The fix commit then flips that assertion, so the diff shows the behaviour change.
+3. **Prefer the cheapest seam**: a doctest case on a pure function (§ Unit rig) beats a CLI probe, which beats a scenario. If the code has no seam, extract a pure helper in a refactor-only commit that the build alone verifies (no behaviour change), then characterize the helper.
+4. **Commit tests only, first**, as `test(characterize): <scope>`, green on the unmodified product code, before any behaviour edit. Record `test-first: characterization <sha> — <what it pins>` in the PR body, or `test-first: covered — <test files>` when step 1 found full coverage.
+
+Characterization tests stay after the change ships: they are the regression net for it.
 
 ### Golden-image bootstrap pause
 

@@ -7,12 +7,14 @@
 **Rule**: orchestrator runs each user task end-to-end in **one turn** without pausing for confirmation at each stage. The default sequence:
 
 ```
-diagnose → [seed plan-lock] → fix → build → [code-review pass] → [pre-first-push gate 1–4] → commit → [record verdict — gate item 5] → push → open PR → [gate-check] → squash-merge → git-janitor cleanup → backlog entry
+diagnose → [seed plan-lock] → [test-first] → fix → build → [code-review pass] → [pre-first-push gate 1–4] → commit → [record verdict — gate item 5] → push → open PR → [gate-check] → squash-merge → git-janitor cleanup → backlog entry
 ```
 
 **`[code-review pass]` (mandatory between fix and commit — `process-rules.md` § Code-review before every commit).** A `code-review` agent pass runs on the staged diff BEFORE the commit lands (orchestrator-direct commits review the staged diff; agent-produced branches get the PR-diff review dispatched at `open PR`). Critical/High findings block the commit/merge until fixed or user-waived. **Enforcement (shipped 2026-08-06, was "optional / advisory")**: `scripts/git-hooks/pre-commit` check (B) **hard-blocks** a commit whose staged diff is substantive C++ (strict-zone touch, or `>= REVIEW_LINE_THRESHOLD` changed lines) and carries no `.review-ack` fingerprint of that exact staged content. Run the review, then `bash agents/scripts/core/review-ack.sh --record --staged`; any later staged edit re-arms the gate. Docs/plan/script commits are untouched. Bypass: `SMATCHET_SKIP_REVIEW_GATE=1` (logged, discouraged). The hook gates the *presence* of a review; the review *verdict* is still yours to act on — a recorded ack with unfixed Critical/High findings is a process violation the hook cannot see.
 
 **`[seed plan-lock]` (eager, non-blocking — when a plan-doc exists).** Before editing, file a `refs/locks/<slug>` from the plan's **§Files-to-modify** so the early-warning substrate is present the moment a sibling goes live (closing the race where a solo start files nothing, then contention arrives with no lock). See § Plan-lock seed below. *Seeding* is eager (fire whenever a plan exists); *enforcement* (the deny) stays force-on-contention (≥2 live sessions). Plan-less tasks skip the seed and file on the first Layer-A deny via the one-liner the guard hands them.
+
+**`[test-first]` (mandatory before editing behaviour — § Test-first below).** Confirm existing tests cover the code about to change; if they do not, characterization tests land as the branch's first commit, before the change.
 
 **`[pre-first-push gate]` (mandatory before the FIRST push of a feature branch — `reduce-coderabbit-review-spend` Slice 1).** Before the branch ever reaches GitHub (where CodeRabbit's `auto_review` fires on every push), the implementer MUST have run, locally, the full pre-merge gate set + a subsystem self-review — never deferring locally-knowable findings to CI/CR. The gate is:
 
@@ -100,6 +102,22 @@ The post-ship 4-option `AskUserQuestion` is the **first** user-facing prompt aft
 
 6. **Escalate, don't assume** — defined under § Loop modes below (fires in **both** loop modes): when the loop hits a decision it cannot validate or whose cost is unbounded, it pauses and asks rather than assuming.
 7. **Work-item sign-off gates** — inside an open work item (`docs/work/items/NN-slug/`, see [`docs/agent-rules/work-items.md`](work-items.md)), the loop pauses for **user sign-off** at **exactly two** points: the **pre-implementation review gate** (spec + design + plan reviewed as a set by the panel; *no implementation begins before the pre-implementation review passes and the user signs off*) and the **post-implementation review gate** (the diff reviewed before close). Everything between the gates — drafting artifacts, launching the review panel, addressing findings, implementing the approved plan, committing, pushing — runs autonomously under the normal loop. This exception is scoped to those two sign-off pauses only; it does not widen into "pause whenever inside a work item" (that would erode the do-not-pause checklist above), and it does not suppress exceptions 1–6 — those global pauses still fire inside an item. Sign-off is the gate's *outcome*, not a precondition for it.
+
+## Test-first — characterization before change
+
+**Rule (user standing rule, 2026-12-14): never change behaviour that no test pins.** Before the first edit that changes behaviour in product code (the `coverage.test_first.product_globs` in `project.config.json`), the session:
+
+1. **Maps the change to its tests.** List the functions / branches the change will touch and the existing tests that exercise them (grep the test tree for the symbol; for a host with a coverage report, read the per-file line hits). "Covered" means a test that **fails if the behaviour you are about to change regresses**, not a test that merely links the file.
+2. **Characterizes the gaps first.** Every uncovered behaviour gets a characterization test that pins what the code does **today** (including what looks like a bug: pin it, then change it deliberately in the fix commit and update the assertion there, so the diff shows the behaviour change). Follow the [`test-authoring`](../../agents/_shared/skills/test-authoring/SKILL.md) skill § Characterization tests for how.
+3. **Lands them as the branch's first commit**, tests only (`test(characterize): <scope>`), green against the unmodified product code. The behaviour change follows in later commits. Squash-merge flattens the order on `develop`, so the order is checked on the PR's commits.
+4. **Records the evidence** in the PR body, one line:
+   - `test-first: covered — <existing test file(s)>` — the change was already covered; the named files exist on the base branch;
+   - `test-first: characterization <sha> — <what it pins>` — `<sha>` is the first commit and touches only test paths;
+   - `test-first: n/a — <reason>` — no behaviour change (docs, comments, a pure rename the build verifies, build-system only).
+
+The plan's § Verification names the covering tests (or the characterization slice) before implementation starts; a work item's `3-plan.md` makes characterization its first step ([`work-items.md`](work-items.md) § Test-first).
+
+**Enforcement.** [`check-test-first.sh`](../../agents/scripts/core/check-test-first.sh) validates the PR-body line against git: a `covered` file must exist at the merge-base, and a `characterization` sha must be a commit in `base..head` that touches only `coverage.test_first.test_globs` and precedes every commit touching product code. It runs only when the PR changes product code. **WARN-first** (`coverage.test_first.blocking: false`): a missing or failing line prints a `::warning::` and passes. It graduates to blocking by flipping that flag once it has run clean. It composes with, and does not replace, the host's existing coverage gates (a structural test-delta gate and a numeric floor). Honest limit: like the review verdict, a `covered` line proves the named tests existed before the change, not that they exercise the changed lines. The covering-tests judgement stays the session's, and `code-review` checks it (its checklist asks whether the PR's tests would fail on a regression of the changed behaviour).
 
 ## Debug-mode pause-loop (overrides ship-loop)
 

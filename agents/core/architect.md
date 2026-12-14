@@ -4,6 +4,7 @@ description: Cross-cutting design that spans 2+ subsystems — multi-file refact
 tools: Read, Grep, Glob, Bash
 complexity: high
 model: opus
+effort: high
 read-only: true
 capabilities:
   - semantic-code-search

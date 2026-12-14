@@ -166,7 +166,7 @@ const auditPrompt = (z) =>
   'result — do not invent drift.'
 
 const audits = await parallel(zones.map((z) => () =>
-  agent(auditPrompt(z), { agentType: 'code-review', label: 'audit:' + z.name, phase: 'Audit', schema: ZONE_FINDINGS })
+  agent(auditPrompt(z), { agentType: 'code-review', model: 'opus', effort: 'high', label: 'audit:' + z.name, phase: 'Audit', schema: ZONE_FINDINGS })
 ))
 
 // === Phase 3 — aggregate into one ranked drift report ======================
@@ -185,5 +185,5 @@ const aggregatePrompt =
   'invariants. Be skeptical — drop a finding that is a false positive and say so in the summary.\n\n' +
   'Per-zone punch lists:\n' + JSON.stringify(results)
 
-const report = await agent(aggregatePrompt, { label: 'aggregate', phase: 'Aggregate', schema: REPORT })
+const report = await agent(aggregatePrompt, { label: 'aggregate', phase: 'Aggregate', model: 'opus', effort: 'high', schema: REPORT })
 return report
