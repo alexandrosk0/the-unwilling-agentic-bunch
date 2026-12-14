@@ -11,7 +11,7 @@ Autonomous mode ("dark factory") is an optional, **human-set, revocable** switch
 Resolution order, first match wins. Any unknown value falls back to **off**, and so does an unreadable config.
 
 1. env `<env_prefix>_AUTONOMY` (`on` / `1` / `true` / `yes` = on; anything else = off). Per session.
-2. `project.config.json` § `governance.autonomy` (`"on"` / `"off"`), read from the same file `scripts/dev/project-config.sh` selects: `PC_CONFIG_FILE`, then `<env_prefix>_PROJECT_CONFIG` (a file or a directory), then the project root. The SessionStart banners read that same file. The layer's default is **`off`**; a host may commit `on`.
+2. `project.config.json` § `governance.autonomy` (`"on"` / `"off"`), read from the same file `scripts/dev/project-config.sh` selects: `PC_CONFIG_FILE`, then the config-path override that `scripts/dev/project-config.sh` documents (a file or a directory), then the project root. The SessionStart banners read that same file. The layer's default is **`off`**; a host may commit `on`.
 3. `off`.
 
 `bash agents/scripts/core/autonomy-mode.sh status` prints the resolved value. At SessionStart, `clear-session-context.sh` prints the `## === autonomy: on ===` banner when the mode is on and prints nothing when it is off.
