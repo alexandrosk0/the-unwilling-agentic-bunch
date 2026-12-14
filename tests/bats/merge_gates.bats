@@ -11,6 +11,12 @@
 # ----------------------------------------------------------------------------
 
 setup() {
+    # Autonomous mode must not leak in either direction: a host whose config
+    # turns it on would stamp merges and append grant rows to the REAL ledger.
+    unset AGENTLAYER_AUTONOMY
+    export SMATCHET_AUTONOMY=off
+    AUTONOMY_GRANTS_LEDGER="${BATS_TEST_TMPDIR:-$(mktemp -d)}/autonomy-grants.jsonl"
+    export AUTONOMY_GRANTS_LEDGER
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     export REPO_ROOT
     export FIXTURES_DIR="$REPO_ROOT/tests/fixtures"
