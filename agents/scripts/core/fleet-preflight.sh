@@ -210,8 +210,12 @@ model_out="$(awk '
                 # that runs a review/plan agent type, or whose label names a
                 # review, judge, plan, design or synthesis stage, must pin
                 # opus at high effort or above — never a cheaper fan-out tier.
+                # Label keywords are whole words (bounded by start, quote, -, _,
+                # :, # or space) and case-insensitive, so `Review` / `judge:2`
+                # match while `preview-render` / `synthetic-data` do not.
+                lc = tolower(callbuf)
                 if (callbuf ~ /agentType:[ \t\n]*["\047](code-review|security-review|architect|Plan)["\047]/ \
-                    || callbuf ~ /label:[ \t\n]*["\047`][^"\047`]*(review|judge|plan|architect|design|aggregate|synth)/) {
+                    || lc ~ /label:[ \t\n]*["\047`]([^"\047`]*[-_: #])?(review|judge|plan|architect|design|aggregate|synthesis|synthesize|synth)([-_: #][^"\047`]*)?["\047`$]/) {
                     if (callbuf !~ /model:[ \t\n]*["\047]opus/ \
                         || callbuf !~ /effort:[ \t\n]*["\047](high|xhigh|max)["\047]/) {
                         snip = substr(callbuf, 1, 70); gsub(/\n/, " ", snip)

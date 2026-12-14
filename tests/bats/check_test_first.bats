@@ -22,6 +22,18 @@ setup() {
     git -C "$FIX" checkout -qb feat
 }
 
+# base_cfg <json> — set the rule's config ON THE BASE BRANCH. The checker reads
+# it from the merge-base, so a config edit on the PR branch would not count.
+base_cfg() {
+    git -C "$FIX" checkout -q develop
+    printf '%s' "$1" > "$FIX/project.config.json"
+    git -C "$FIX" commit -qam cfg
+    git -C "$FIX" checkout -q feat
+    git -C "$FIX" merge -q --ff-only develop
+}
+
+BLOCKING='{"coverage":{"test_first":{"product_globs":["src/*"],"test_globs":["tests/*"],"blocking":true}}}'
+
 teardown() { rm -rf "$FIX"; }
 
 # PROJECT_ROOT pinned: the aggregator exports the real one, which would point
@@ -65,8 +77,7 @@ ctf() { (cd "$FIX" && PROJECT_ROOT="$FIX" bash "$SCRIPT" "$@"); }
 }
 
 @test "blocking: a missing line exits 1" {
-    sed -i 's/"blocking":false/"blocking":true/' "$FIX/project.config.json"
-    git -C "$FIX" commit -qam blocking
+    base_cfg "$BLOCKING"
     echo 'int f(){return 2;}' > "$FIX/src/f.cpp"
     git -C "$FIX" commit -qam change
     PR_BODY="## Intent" run ctf --base develop
@@ -75,8 +86,7 @@ ctf() { (cd "$FIX" && PROJECT_ROOT="$FIX" bash "$SCRIPT" "$@"); }
 }
 
 @test "--body file is read; a fenced line does not count" {
-    sed -i 's/"blocking":false/"blocking":true/' "$FIX/project.config.json"
-    git -C "$FIX" commit -qam blocking
+    base_cfg "$BLOCKING"
     echo 'int f(){return 2;}' > "$FIX/src/f.cpp"
     git -C "$FIX" commit -qam change
     printf '```\ntest-first: n/a — fenced\n```\n' > "$FIX/body.md"
@@ -88,9 +98,7 @@ ctf() { (cd "$FIX" && PROJECT_ROOT="$FIX" bash "$SCRIPT" "$@"); }
 }
 
 @test "exclude_globs: a change only under an excluded path needs no line" {
-    printf '{"coverage":{"test_first":{"product_globs":["src/*"],"exclude_globs":["src/vendor/*"],"test_globs":["tests/*"],"blocking":true}}}' \
-        > "$FIX/project.config.json"
-    git -C "$FIX" commit -qam cfg
+    base_cfg '{"coverage":{"test_first":{"product_globs":["src/*"],"exclude_globs":["src/vendor/*"],"test_globs":["tests/*"],"blocking":true}}}'
     mkdir -p "$FIX/src/vendor"
     echo 'int v;' > "$FIX/src/vendor/v.cpp"
     git -C "$FIX" add -A && git -C "$FIX" commit -qm vendor
@@ -108,8 +116,18 @@ ctf() { (cd "$FIX" && PROJECT_ROOT="$FIX" bash "$SCRIPT" "$@"); }
 }
 
 @test "blocking: a base git cannot resolve exits 2 (cannot verify)" {
-    sed -i 's/"blocking":false/"blocking":true/' "$FIX/project.config.json"
-    git -C "$FIX" commit -qam blocking
+    base_cfg "$BLOCKING"
     PR_BODY="" run ctf --base refs/heads/no-such-base
     [ "$status" -eq 2 ]
+}
+
+@test "a PR cannot exempt itself by widening test_globs in its own diff" {
+    base_cfg "$BLOCKING"
+    printf '{"coverage":{"test_first":{"product_globs":["src/*"],"test_globs":["tests/*","src/*"],"blocking":false}}}' \
+        > "$FIX/project.config.json"
+    echo 'int f(){return 2;}' > "$FIX/src/f.cpp"
+    git -C "$FIX" commit -qam "change + self-exemption"
+    PR_BODY="" run ctf --base develop
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"MISSING"* ]]
 }

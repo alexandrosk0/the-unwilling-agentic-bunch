@@ -68,21 +68,6 @@ draft); their sign-off is the shared **pre-implementation review** gate, not per
 re-recorded goldens guard regressions but enshrine birth defects — anchoring to prior
 observed-correct behaviour is the cheap guard against them.
 
-### Test-first
-
-**Implementation starts with coverage, not code** ([`ship-loops.md`](ship-loops.md) § Test-first).
-`3-plan.md`'s first step maps every behaviour the item changes to the existing tests that pin it, and
-lists a **characterization slice** for each gap: tests that pin today's behaviour, landed as the
-branch's first commit (tests only, green against unmodified code) before any product change. The
-pre-implementation review checks that step is present and complete (a plan that edits uncovered
-behaviour without characterizing it first is a finding). The PR body carries the `test-first:` line.
-
-### Planning and review model
-
-Spec, design and plan are written, and every Claude review-panel leg runs, on **Opus at high
-effort** ([`delegation.md`](delegation.md) § Model tiering): a session on another model or a lower
-effort switches before drafting, or delegates the draft to `architect`.
-
 **QA — manual verification, not a stage.** The automated suite gates; QA is the human counterpart,
 and it is **not a step of the loop and gates nothing**: manual-QA results may arrive late or never,
 and nothing that may never arrive can gate a close. At implementation end the agent **generates** the
@@ -101,6 +86,21 @@ review → retro → close; a substantial bug carries the full set. Either way i
 A spec needn't settle every decision — it may **defer specific questions to the design stage**,
 recording them as *open questions* that `2-design.md` resolves. The spec is still complete; those
 are conscious hand-offs to design, not loose ends.
+
+### Test-first
+
+**Implementation starts with coverage, not code** ([`ship-loops.md`](ship-loops.md) § Test-first).
+`3-plan.md`'s first step maps every behaviour the item changes to the existing tests that pin it, and
+lists a **characterization slice** for each gap: tests that pin today's behaviour, landed in a
+commit before any product commit (tests only, green against unmodified code). The
+pre-implementation review checks that step is present and complete (a plan that edits uncovered
+behaviour without characterizing it first is a finding). The PR body carries the `test-first:` line.
+
+### Planning and review model
+
+Spec, design and plan are written, and every Claude review-panel leg runs, on **Opus at high
+effort** ([`delegation.md`](delegation.md) § Model tiering): a session on another model or a lower
+effort switches before drafting, or delegates the draft to `architect`.
 
 ## The cycle
 

@@ -23,6 +23,9 @@
 #      (the Claude Code native model-routing wire; delegation.md § Model tiering).
 #  12. Every agent has a `tools:` frontmatter line; a `read-only: true` agent lists no
 #      Edit tool, and only code-review (the review-artifact writer) lists Write.
+#  13. Top-level `effort:` equals harness-hints.claude-code.effort (a model pin
+#      without an effort pin runs at the session effort), and every planning/review
+#      agent (`architect`, or a name containing `review`) pins opus at effort high+.
 #
 # Bucket A (CLI) per AGENTS.md § Verification automation. Zero manual steps.
 # Auto-enrolled by scripts/dev/test-all.sh via the test-*.sh glob.
@@ -37,12 +40,12 @@
 #            absent directory contributes no agents.
 #
 # Every other check reads layer content only, so a host run and a standalone
-# layer run report the same 12 checks. Any check added later that names a host
+# layer run report the same 13 checks. Any check added later that names a host
 # path MUST be added to this list and must degrade the same way, or be skipped
 # explicitly when the host tree is absent.
 #
 # Modes:
-#   (no args) | --check   run all 12 checks against the tree.
+#   (no args) | --check   run all 13 checks against the tree.
 #   --selftest            dogfood the frontmatter readers and verdicts on fixtures.
 
 set -euo pipefail

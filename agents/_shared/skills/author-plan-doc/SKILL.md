@@ -56,6 +56,7 @@ wiring, split precedents, risk list) live in the template's section guidance.
      the `test-docs.sh` suite; (b) the **`grill-with-docs` stress-test** bullet;
      (c) the **deferral residue-sweep** note under Out-of-scope. Fill them with
      the plan's specifics; never strip them.
+   - **Test-first is mandatory in § Verification** ([`ship-loops.md`](../../../../docs/agent-rules/ship-loops.md) § Test-first): for each behaviour the plan changes, name the existing test that pins it, or the characterization test that lands before any product commit; `N/A — <reason>` only when no behaviour changes.
    - Every Verification item maps to a test bucket (A–E, `test-authoring` skill);
      a step that is interactive today is bucket E with an explicit follow-up.
 5. **Run the pre-seal probes** on § Files to modify and § Implementation handoff

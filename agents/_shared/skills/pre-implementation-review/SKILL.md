@@ -36,6 +36,10 @@ in the header.
    stop. The exact failure modes this gate exists to catch:
 
    - the **plan does not fulfill the spec end-to-end** — a spec requirement no plan step delivers;
+   - the plan **changes behaviour no test pins without characterizing it first** — its first step
+     must map each changed behaviour to an existing test, or list the characterization slice that
+     lands before any product commit ([`ship-loops.md`](../../../../docs/agent-rules/ship-loops.md)
+     § Test-first); a missing or incomplete mapping is a finding;
    - **design or plan drifted** from the spec's intent, or from each other;
    - the plan is **not buildable in its stated order** — a step depends on the output of a later one;
    - a **downstream cascade introduced a contradiction** — an earlier finding's fix updated one
