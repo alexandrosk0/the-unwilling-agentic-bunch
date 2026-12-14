@@ -47,7 +47,8 @@
 setup() {
     # Autonomous mode must not leak in either direction: a host whose config
     # turns it on would stamp merges and append grant rows to the REAL ledger.
-    unset AGENTLAYER_AUTONOMY
+    # Every <prefix>_AUTONOMY override, whatever the enclosing project's prefix.
+    while read -r _v; do unset "$_v"; done < <(compgen -e | grep '_AUTONOMY$' || true)
     export SMATCHET_AUTONOMY=off
     AUTONOMY_GRANTS_LEDGER="${BATS_TEST_TMPDIR:-$(mktemp -d)}/autonomy-grants.jsonl"
     export AUTONOMY_GRANTS_LEDGER
