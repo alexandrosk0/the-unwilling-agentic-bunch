@@ -11,7 +11,7 @@ Autonomous mode ("dark factory") is an optional, **human-set, revocable** switch
 Resolution order, first match wins. Any unknown value falls back to **off**, and so does an unreadable config.
 
 1. env `<env_prefix>_AUTONOMY` (`on` / `1` / `true` / `yes` = on; anything else = off). Per session.
-2. `project.config.json` § `governance.autonomy` (`"on"` / `"off"`). The committed operator default is **`off`**.
+2. `project.config.json` § `governance.autonomy` (`"on"` / `"off"`), read from the same file `scripts/dev/project-config.sh` selects: `PC_CONFIG_FILE`, then the config-path override that `scripts/dev/project-config.sh` documents (a file or a directory), then the project root. The SessionStart banners read that same file. The layer's default is **`off`**; a host may commit `on`.
 3. `off`.
 
 `bash agents/scripts/core/autonomy-mode.sh status` prints the resolved value. At SessionStart, `clear-session-context.sh` prints the `## === autonomy: on ===` banner when the mode is on and prints nothing when it is off.
@@ -35,7 +35,7 @@ bash agents/scripts/core/autonomy-mode.sh grant <kind> <target> <reason>
 |---|---|---|
 | `merge` | Squash-merging a PR whose gate poll passed, with no per-merge prompt. `safe-merge.sh` logs this grant itself before arming and stamps `approval: autonomous` on the merge row it writes. | AI_POLICY.md § Standing auto-merge grant; [`ship-loops.md`](ship-loops.md) § Post-ship turn-end protocol |
 | `override-label` | Applying any `*-out-of-band` label plus its paired disposition label (`cr-disposition:` / `plan-lock-disposition:`). The label rules in [`merge-gates.md`](merge-gates.md) still apply: the stale-override guard, the required dispositions, and no labels on a pointer-bump PR. | [`merge-gates.md`](merge-gates.md) (override labels) |
-| `preship-skip` | `<env_prefix>_SKIP_PRESHIP_GATE=1 git push …` when the local gate misfires. CI still runs the same checks. The host pre-push hook logs this grant itself. | [`ci-local-parity.md`](ci-local-parity.md) |
+| `preship-skip` | `<env_prefix>_SKIP_PRESHIP_GATE=1 git push …` when the local gate misfires. CI still runs the same checks. The host pre-push hook logs this grant itself, naming the pushed refs. It is best-effort: the hook never blocks a push on the ledger, so a missing helper or a failed write leaves no row. | [`ci-local-parity.md`](ci-local-parity.md) |
 | `golden` | Committing goldens from the CI bootstrap job (with `PROVENANCE.tsv`) without the human "approve golden" verdict. Look at every PNG first, and refuse any PNG that shows the bug under test. | [`golden-image-approval.md`](golden-image-approval.md) Recipe step 3 |
 | `pause` | Proceeding through ship-loop exception 5 (visual verdict), exception 6 (escalate / cost, including the cost-ceiling banner) or exception 7 (work-item pre/post sign-off). Pick the most conservative, most reversible option, the same fallback the escalation-transport rule uses, and name it in the turn summary and the reason. | [`ship-loops.md`](ship-loops.md) exceptions 5–7; AI_POLICY.md § Cost control |
 | `merge-gates-skip` | `SKIP_MERGE_GATES=true` through `safe-merge.sh`. The merge row records `GATES_SKIPPED`, and `safe-merge.sh` writes this grant row itself before it arms. It refuses to arm if the row cannot be written. | git-janitor "Skip gates and merge anyway" |

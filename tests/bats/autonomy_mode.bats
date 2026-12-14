@@ -27,7 +27,7 @@ setup() {
     printf 'not json'                            > "$TMP/broken.json"
     export AUTONOMY_GRANTS_LEDGER="$TMP/grants.jsonl"
     # A leaked knob from the caller's shell must not decide any assertion here.
-    unset SMATCHET_AUTONOMY AGENTLAYER_AUTONOMY SKIP_MERGE_GATES SNAPSHOT_APPROVAL PC_CONFIG_FILE
+    unset SMATCHET_AUTONOMY AGENTLAYER_AUTONOMY SKIP_MERGE_GATES SNAPSHOT_APPROVAL PC_CONFIG_FILE SMATCHET_PROJECT_CONFIG
     # The banner hook calls real `p4 info` under the p4 VCS; keep it hermetic.
     export SMATCHET_AGENT_VCS=git
 }
@@ -313,4 +313,28 @@ STUB
     [ "$status" -ne 0 ]
     [[ "$output" == *"could not resolve autonomous mode"* ]]
     [ ! -f "$TMP/merge-fired" ]
+}
+
+@test "status: SMATCHET_PROJECT_CONFIG selects the config (file and directory)" {
+    SMATCHET_PROJECT_CONFIG="$TMP/off.json" run bash "$AM" status
+    [ "$output" = "off" ]
+    SMATCHET_PROJECT_CONFIG="$TMP/on.json" run bash "$AM" status
+    [ "$output" = "on" ]
+    mkdir -p "$TMP/cfgdir"
+    cp "$TMP/on.json" "$TMP/cfgdir/project.config.json"
+    SMATCHET_PROJECT_CONFIG="$TMP/cfgdir" run bash "$AM" status
+    [ "$output" = "on" ]
+    # PC_CONFIG_FILE (rung 0) still outranks it.
+    PC_CONFIG_FILE="$TMP/off.json" SMATCHET_PROJECT_CONFIG="$TMP/on.json" run bash "$AM" status
+    [ "$output" = "off" ]
+}
+
+@test "banner: reads the config SMATCHET_PROJECT_CONFIG selects, not the project dir's" {
+    mkdir -p "$TMP/proj"
+    cp "$TMP/on.json" "$TMP/proj/project.config.json"
+    SMATCHET_PROJECT_CONFIG="$TMP/off.json" CLAUDE_PROJECT_DIR="$TMP/proj" CLAUDE_SESSION_ID=bats \
+        bash "$REPO_ROOT/agents/scripts/core/clear-session-context.sh" < /dev/null >/dev/null 2>&1 || true
+    [ -f "$TMP/proj/.session-context.md" ]
+    run grep -q 'autonomy: on' "$TMP/proj/.session-context.md"
+    [ "$status" -ne 0 ]
 }
