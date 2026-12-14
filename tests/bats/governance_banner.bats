@@ -16,7 +16,7 @@ setup() {
     TMP="$(mktemp -d)"
     export TMP
     mkdir -p "$TMP/proj"
-    unset SMATCHET_LOOP_MODE SMATCHET_AUTOMERGE SMATCHET_AUTONOMY
+    unset SMATCHET_LOOP_MODE SMATCHET_AUTOMERGE SMATCHET_AUTONOMY SMATCHET_PROJECT_CONFIG PC_CONFIG_FILE
     # The hook calls real `p4 info` under the p4 VCS; keep it hermetic.
     export SMATCHET_AGENT_VCS=git
 }

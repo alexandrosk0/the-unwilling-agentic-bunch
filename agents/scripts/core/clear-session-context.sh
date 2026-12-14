@@ -172,6 +172,18 @@ fi
 #   2. project.config.json governance.<mode>  (committed operator default), else
 #   3. the conservative fallback (loop_mode `in` / auto_merge `off`).
 # Mirrors the p4-mode banner above so the orchestrator can't miss the modes at boot.
+# The governance config: the same rungs as scripts/dev/project-config.sh
+# (PC_CONFIG_FILE, then SMATCHET_PROJECT_CONFIG as a file or directory, then the
+# project dir), so every banner below and the grant resolver read ONE file.
+if [ -n "${PC_CONFIG_FILE:-}" ]; then
+    _gov_cfg="$PC_CONFIG_FILE"
+elif [ -n "${SMATCHET_PROJECT_CONFIG:-}" ] && [ -d "$SMATCHET_PROJECT_CONFIG" ]; then
+    _gov_cfg="$SMATCHET_PROJECT_CONFIG/project.config.json"
+elif [ -n "${SMATCHET_PROJECT_CONFIG:-}" ]; then
+    _gov_cfg="$SMATCHET_PROJECT_CONFIG"
+else
+    _gov_cfg="$PROJECT_DIR/project.config.json"
+fi
 # The shared resolver: the first interpreter that actually runs AND is Python 3
 # (on Windows `python3` is often the Store stub, which exits non-zero and would
 # silently pin every mode to its fallback).
@@ -191,7 +203,7 @@ try:
     v = (json.load(open(sys.argv[1], encoding="utf-8")).get("governance") or {}).get(sys.argv[2])
 except Exception:
     v = None
-print(v if isinstance(v, str) and re.fullmatch(r"[a-z]+", v) else sys.argv[3], end="")' "$PROJECT_DIR/project.config.json" "$1" "$2" 2>/dev/null)"
+print(v if isinstance(v, str) and re.fullmatch(r"[a-z]+", v) else sys.argv[3], end="")' "$_gov_cfg" "$1" "$2" 2>/dev/null)"
     v="${v%$'\r'}"
     printf '%s' "${v:-$2}"
 }
@@ -244,7 +256,7 @@ fi
 # off (the default), so a normal session sees no change.
 _autonomy="off"
 if [ -f "$LAYER_DIR/agents/scripts/core/autonomy-mode.sh" ]; then
-    _autonomy="$(PC_CONFIG_FILE="${PC_CONFIG_FILE:-$PROJECT_DIR/project.config.json}" \
+    _autonomy="$(PC_CONFIG_FILE="$_gov_cfg" \
         bash "$LAYER_DIR/agents/scripts/core/autonomy-mode.sh" status 2>/dev/null | tr -d '\r\n' || true)"
 fi
 if [ "$_autonomy" = "on" ]; then

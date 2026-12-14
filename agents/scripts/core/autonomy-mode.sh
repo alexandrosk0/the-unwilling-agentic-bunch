@@ -78,8 +78,20 @@ _autonomy_project_root() {
     printf '%s' "${CLAUDE_PROJECT_DIR:-$layer_root}"
 }
 
+# _autonomy_config_file — the same rungs as scripts/dev/project-config.sh:
+# PC_CONFIG_FILE (exact file), then SMATCHET_PROJECT_CONFIG (file or
+# directory), then <project root>/project.config.json. A caller that selected
+# a config must never have the mode read from a different one.
 _autonomy_config_file() {
     if [ -n "${PC_CONFIG_FILE:-}" ]; then printf '%s' "$PC_CONFIG_FILE"; return 0; fi
+    if [ -n "${SMATCHET_PROJECT_CONFIG:-}" ]; then
+        if [ -d "$SMATCHET_PROJECT_CONFIG" ]; then
+            printf '%s/project.config.json' "$SMATCHET_PROJECT_CONFIG"
+        else
+            printf '%s' "$SMATCHET_PROJECT_CONFIG"
+        fi
+        return 0
+    fi
     local root
     root="$(_autonomy_project_root)"
     [ -n "$root" ] || root="${CLAUDE_PROJECT_DIR:-$(pwd)}"
