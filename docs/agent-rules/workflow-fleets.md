@@ -60,11 +60,11 @@ The `.js` is the single source of truth; this doc excerpts it, never re-copies t
 ```js
 // agents/_shared/workflows/pre-merge-review.js (excerpt)
 const reviews = await parallel([
-  () => agent(reviewPrompt(target), { agentType: 'code-review',     schema: FINDINGS }),
-  () => agent(reviewPrompt(target), { agentType: 'security-review', schema: FINDINGS }),
+  () => agent(reviewPrompt(target), { agentType: 'code-review',     model: 'opus', effort: 'high', schema: FINDINGS }),
+  () => agent(reviewPrompt(target), { agentType: 'security-review', model: 'opus', effort: 'high', schema: FINDINGS }),
 ])                                              // barrier: both read-only → zero collision
 const verdict = await agent(judgePrompt(reviews.filter(Boolean)),
-                            { schema: VERDICT })  // plain agent(): default model, schema-forced
+                            { model: 'opus', effort: 'high', schema: VERDICT })  // review stage: opus/high, schema-forced
 return verdict                                   // ranked, deduped — orchestrator acts via the gated tail
 ```
 
@@ -94,7 +94,7 @@ The rules below were written from **background-fleet** deaths, but this project 
 | Concurrency ceiling | shared-account TPM (§ Concurrency) | runtime cap `min(16, cores−2)` live slots |
 | Kill cost | run-dir wiped, results survive on disk | run-dir wiped, **journal + cached results gone** unless agents also wrote to repo files |
 
-**Cross-applies to both**: § Per-agent scoping, § Model pinning, § Input-size pre-flight. A `Workflow` `agent()` launched from a 1M-context session inherits that model and starves the shared TPM exactly like a bash miner — pin `model: 'sonnet'` on every fan-out agent.
+**Cross-applies to both**: § Per-agent scoping, § Model pinning, § Input-size pre-flight. A `Workflow` `agent()` launched from a 1M-context session inherits that model and starves the shared TPM exactly like a bash miner — pin `model: 'sonnet'` on every survey / miner / locator fan-out agent, and `model: 'opus', effort: 'high'` on every review / judge / plan / synthesis agent (§ Model pinning).
 
 **In-process-only rules** (the bash-fleet § Checkpoint contract / § In-workspace staging / § Salvage runbook do **not** map cleanly — a schema-returning `agent()` has no results file):
 
@@ -119,7 +119,8 @@ A broad-scope prompt with a windowed-read directive (a budget line, `offset/limi
 
 Workflow `agent()` calls inherit the main-loop model by default. If the orchestrator session runs a 1M-context model, N inherited fan-out agents share one tokens-per-minute limit and the whole fleet crawls (failure 2). For fleets:
 
-- **Pin `model: 'sonnet'`** (or smaller) on every survey/miner/locator agent. Reserve the big model for the single synthesis agent, if any.
+- **Pin `model: 'sonnet'`** (or smaller) on every read-only survey / miner / locator agent: work that gathers evidence, not work that judges it.
+- **Planning and review are never tiered down** ([`delegation.md`](delegation.md) § Model tiering): every `agent()` that reviews, judges, plans, designs or synthesises findings (an `agentType` of `code-review` / `security-review` / `architect` / `Plan`, or a review / judge / plan / synthesis stage) pins `model: 'opus', effort: 'high'`. Keep such agents few (one judge, one leg per review lens) so the Opus concurrency cap holds. `fleet-preflight.sh` check 1 WARNs one pinned lower, which fails `--strict`; it recognises the stage by `agentType`, or by a `label` holding one of review / judge / plan / architect / design / aggregate / synth(esis/esize) as a **whole word** (case-insensitive, split on `-` `_` `:` `#` or space). So `review:#12` and `Judge` count, `preview-render` does not, and a cheap miner must not put those words in its label (e.g. `locate-doc-refs`, not `plan-doc-miner`).
 - Never leave `model` unset in a fleet launched from a large-context session.
 
 ## Concurrency — cap against sibling sessions, not cores
@@ -197,7 +198,7 @@ For a **cascade** death specifically (not a clean transcript-intact death), the 
 Before any `Workflow` fleet launch, confirm:
 
 - [ ] Each agent scoped to finish < ~80k tokens; budget lines in every prompt (§ Scoping)
-- [ ] `model` pinned on every fan-out agent (§ Model pinning)
+- [ ] `model` pinned on every fan-out agent; review / judge / plan / synthesis agents on `opus` + `effort: 'high'` (§ Model pinning)
 - [ ] Concurrency ≤ 5 with live siblings (§ Concurrency)
 - [ ] Every input file ≤ ⅓ context window (§ Input-size pre-flight)
 - [ ] All inputs/outputs staged under `build/<fleet-slug>/` (§ In-workspace staging)

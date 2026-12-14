@@ -2,9 +2,10 @@
 //
 // Parallel-barrier `code-review` + `security-review` (both read-only → zero
 // write-set collision, no worktree, no lock) → a judge stage (plain `agent()`,
-// default model, schema-forced) collapsing the two severity-tagged punch-lists
-// into ONE ranked, deduped verdict plus advisory verifier scores. Concurrency 2
-// (under the Opus cap). Touches no files — the code-review leg is told it is not
+// schema-forced) collapsing the two severity-tagged punch-lists into ONE
+// ranked, deduped verdict plus advisory verifier scores. Every stage is pinned
+// opus at high effort (delegation.md § Model tiering). Concurrency 2 (under the
+// Opus cap). Touches no files — the code-review leg is told it is not
 // a gate review, so it skips .review-findings.json and the review ack; the gate
 // review stays a direct code-review spawn. Never reaches the gated ship-loop tail
 // (the orchestrator acts on the verdict). See docs/agent-rules/workflow-fleets.md.
@@ -22,8 +23,8 @@ export const meta = {
   name: 'pre-merge-review',
   description: 'Parallel code-review + security-review of a PR or local diff, synthesized into one ranked deduped pre-merge verdict',
   phases: [
-    { title: 'Review', detail: 'code-review + security-review in parallel (read-only, zero collision)' },
-    { title: 'Judge', detail: 'collapse both punch-lists into one ranked, deduped verdict + verifier scores' },
+    { title: 'Review', detail: 'code-review + security-review in parallel (read-only, zero collision)', model: 'opus' },
+    { title: 'Judge', detail: 'collapse both punch-lists into one ranked, deduped verdict + verifier scores', model: 'opus' },
   ],
 }
 
@@ -153,9 +154,9 @@ const reviewPrompt = (lens) =>
 phase('Review')
 const reviews = await parallel([
   () => agent(reviewPrompt('correctness, the project review checklist and subsystem invariants, and code quality'),
-              { agentType: 'code-review',     label: 'code-review',     phase: 'Review', schema: FINDINGS }),
+              { agentType: 'code-review',     model: 'opus', effort: 'high', label: 'code-review',     phase: 'Review', schema: FINDINGS }),
   () => agent(reviewPrompt('security: input validation, injection, secret leakage, deserialization, sandbox/MCP/CLI/Lua/p4/HTTP/SQLite trust-boundary surfaces'),
-              { agentType: 'security-review', label: 'security-review', phase: 'Review', schema: FINDINGS }),
+              { agentType: 'security-review', model: 'opus', effort: 'high', label: 'security-review', phase: 'Review', schema: FINDINGS }),
 ])
 
 phase('Judge')
@@ -191,5 +192,5 @@ const judgePrompt =
   'code-review punch list:\n' + legText(codeList, 'code-review') + '\n\n' +
   'security-review punch list:\n' + legText(securityList, 'security-review')
 
-const verdict = await agent(judgePrompt, { label: 'judge', phase: 'Judge', schema: VERDICT })
+const verdict = await agent(judgePrompt, { label: 'judge', phase: 'Judge', model: 'opus', effort: 'high', schema: VERDICT })
 return verdict

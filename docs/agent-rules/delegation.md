@@ -107,9 +107,20 @@ Each agent's prompt defines its report body (architect: the plan sections; the r
 
 ## Model tiering
 
-The three agents pin `model: opus` at `effort: high` — design and review are one-shot-or-lose — and are **pinned, not `inherit`**, so a cheaper session never silently downgrades a merge-gating review (pi runs them on its session model unless a `PI_MODEL_OPUS` map is set). No agent pins a cheaper model; a cheaper model is chosen only by an explicit spawn for mechanical work ([`process-rules.md`](process-rules.md) § Mechanical edits).
+**Planning and review always run on Opus at high effort** (user standing rule, 2026-12-14). Design and review are one-shot-or-lose, so they are never tiered down to save cost, and they are **pinned, not inherited**: a cheaper or lower-effort session must not silently downgrade a plan or a merge-gating review.
 
-**Double-key invariant:** the top-level `model:` must equal `harness-hints.claude-code.model` — the former is what Claude Code executes, the latter feeds the pi/codex generators. To retier an agent, edit **both keys together**; `test-agent-contract.sh` enforces the lockstep.
+| Work | How it is pinned |
+|---|---|
+| `architect`, `code-review`, `security-review` agents | top-level `model: opus` + `effort: high` in the frontmatter (what Claude Code executes), mirrored in `harness-hints.claude-code` (what the pi/codex generators read) |
+| Built-in `Plan` subagent, or any ad-hoc planning / review spawn | the spawn passes `model: opus` **and** `effort: high` (prefer `architect` for a cross-subsystem design) |
+| Plan docs ([`author-plan-doc`](../../agents/_shared/skills/author-plan-doc/SKILL.md)), work-item spec / design / plan stages, [`grill-with-docs`](../../agents/_shared/skills/grill-with-docs/SKILL.md) | written by a session running Opus at high effort; a session on another model or a lower effort switches (`/model opus`, `/effort high`) before planning, or delegates the plan to `architect` |
+| Workflow `agent()` calls that review, judge, plan, design or synthesise | `model: 'opus', effort: 'high'` on every such call; [`fleet-preflight.sh`](../../agents/scripts/core/fleet-preflight.sh) flags one pinned lower ([`workflow-fleets.md`](workflow-fleets.md) § Model pinning) |
+| Review-panel Claude legs (`run-review.sh`) | the roster's Claude models are Opus only; the launcher passes `--effort high` to every Claude leg ([`review-panels.md`](review-panels.md)) |
+| Independent-review runs (the `independent-review:` PR-body line) | the reviewing session or agent runs Opus at high effort; a `code-review` spawn already does |
+
+Only work that is neither planning nor review may run cheaper: read-only survey / miner / locator fan-out ([`workflow-fleets.md`](workflow-fleets.md) § Model pinning) and mechanical edits ([`process-rules.md`](process-rules.md) § Mechanical edits). Non-Claude review-panel legs keep their own harness's models; the Opus pin binds the Claude legs. pi runs the agents on its session model unless a `PI_MODEL_OPUS` map is set.
+
+**Double-key invariant:** the top-level `model:` / `effort:` must equal `harness-hints.claude-code.model` / `.effort`, and every planning or review agent (name contains `review`, or `architect`) must be `opus` / `high`. To retier an agent, edit **both keys together**; `test-agent-contract.sh` enforces the lockstep and the floor.
 
 ## Agent versioning
 

@@ -4,6 +4,7 @@ description: Security review of pending changes (branch diff from the merge-base
 tools: Read, Grep, Glob, Bash
 complexity: high
 model: opus
+effort: high
 read-only: true
 capabilities:
   - semantic-code-search

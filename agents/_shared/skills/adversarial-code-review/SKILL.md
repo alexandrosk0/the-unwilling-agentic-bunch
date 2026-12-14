@@ -1,6 +1,9 @@
 ---
 name: adversarial-code-review
-version: 3
+# Planning / review: Opus at high effort (docs/agent-rules/delegation.md § Model tiering).
+model: opus
+effort: high
+version: 4
 description: Adversarial code review of a diff or PR to surface real bugs the author would actually want to fix, with a high bar and no theater. Use when the user asks to "review this", "review the diff", "review my changes", "review this PR", "any bugs in this?", "adversarial review", "tear this apart", "code review", or similar. Also use proactively before opening a PR or after a substantial set of changes. Also the reviewer procedure for a work item's post-implementation review gate (run-review.sh --gate post) — see § Panel leg.
 ---
 

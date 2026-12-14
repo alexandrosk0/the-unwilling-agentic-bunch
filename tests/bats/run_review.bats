@@ -258,3 +258,25 @@ rr() {
     [[ "$output" != *"No file from:"* ]]
     grep -q "stub review" "$FIX/docs/work/items/07-test-item/4-review-1-claude-opus.md"
 }
+
+@test "claude legs run at high effort (delegation.md Model tiering)" {
+    all_stubs
+    run rr --gate pre --subject 07 --round 1 --legs claude --dry-run
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"claude -p --dangerously-skip-permissions --effort high"* ]]
+}
+
+@test "a non-Opus claude leg in the roster is a roster error" {
+    all_stubs
+    python3 - "$FIX/project.config.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+cfg = json.load(open(p))
+cfg["review-panel"]["harnesses"]["claude"]["models"].append({"tag": "sonnet", "id": "sonnet"})
+json.dump(cfg, open(p, "w"))
+PY
+    run rr --gate pre --subject 07 --round 1 --legs claude --dry-run
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"claude legs must run Opus"* ]]
+    [[ "$output" == *"sonnet"* ]]
+}

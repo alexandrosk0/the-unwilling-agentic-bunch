@@ -1,7 +1,10 @@
 ---
 name: author-plan-doc
 description: Author a new plan-doc at docs/plans/active/<slug>.md from a one-line request — copy the template, set the slug to the basename, fill every section (N/A — <reason>, never delete) including Interface contracts, Implementation handoff and Open questions, run the pre-seal probes on Files to modify (files exist, named symbols and build variables resolve, interface targets are linked, split closure, regex budgets probed), include the Perf-review-system-gates section when the diff would touch the project's perf-gated core source tree, keep the three mandatory Verification/Out-of-scope items the template bakes in (doc-validation suite, grill-with-docs stress-test, deferral residue-sweep), then git add + wip(plan) commit immediately (working-tree-only plans are lost on checkout). Use when the user says "write a plan", "draft a plan", "new plan", "plan for X", "plan this", "spec this out", or before delegating a multi-step implementation slice. Calls the architect agent for a design that spans 2+ subsystems. The authoring counterpart to grill-with-docs (the stress-test). Read-write — creates + commits the plan file.
-version: 3
+# Planning / review: Opus at high effort (docs/agent-rules/delegation.md § Model tiering).
+model: opus
+effort: high
+version: 4
 ---
 
 # author-plan-doc
@@ -53,6 +56,7 @@ wiring, split precedents, risk list) live in the template's section guidance.
      the `test-docs.sh` suite; (b) the **`grill-with-docs` stress-test** bullet;
      (c) the **deferral residue-sweep** note under Out-of-scope. Fill them with
      the plan's specifics; never strip them.
+   - **Test-first is mandatory in § Verification** ([`ship-loops.md`](../../../../docs/agent-rules/ship-loops.md) § Test-first): for each behaviour the plan changes, name the existing test that pins it, or the characterization test that lands before any product commit; `N/A — <reason>` only when no behaviour changes.
    - Every Verification item maps to a test bucket (A–E, `test-authoring` skill);
      a step that is interactive today is bucket E with an explicit follow-up.
 5. **Run the pre-seal probes** on § Files to modify and § Implementation handoff

@@ -23,6 +23,9 @@
 #      (the Claude Code native model-routing wire; delegation.md § Model tiering).
 #  12. Every agent has a `tools:` frontmatter line; a `read-only: true` agent lists no
 #      Edit tool, and only code-review (the review-artifact writer) lists Write.
+#  13. Top-level `effort:` equals harness-hints.claude-code.effort (a model pin
+#      without an effort pin runs at the session effort), and every planning/review
+#      agent (`architect`, or a name containing `review`) pins opus at effort high+.
 #
 # Bucket A (CLI) per AGENTS.md § Verification automation. Zero manual steps.
 # Auto-enrolled by scripts/dev/test-all.sh via the test-*.sh glob.
@@ -31,18 +34,18 @@
 # agentic-selftests lane, from a standalone layer checkout. Two inputs are
 # host-side and both degrade without a skip:
 #
-#   [7/12]   .claude/hooks/agent-token-log.py — the host-side adapter copy; the
+#   [7/13]   .claude/hooks/agent-token-log.py — the host-side adapter copy; the
 #            check passes when the copy is absent.
 #   roster   agents/project/*.md — host-tier agents, read from $PROJECT_ROOT; an
 #            absent directory contributes no agents.
 #
 # Every other check reads layer content only, so a host run and a standalone
-# layer run report the same 12 checks. Any check added later that names a host
+# layer run report the same 13 checks. Any check added later that names a host
 # path MUST be added to this list and must degrade the same way, or be skipped
 # explicitly when the host tree is absent.
 #
 # Modes:
-#   (no args) | --check   run all 12 checks against the tree.
+#   (no args) | --check   run all 13 checks against the tree.
 #   --selftest            dogfood the frontmatter readers and verdicts on fixtures.
 
 set -euo pipefail
@@ -165,6 +168,48 @@ model_verdict() {  # <file>
   return 0
 }
 
+# fm_top <file> <key> — a top-level (0-space) frontmatter key's value, or nothing.
+# Frontmatter-scoped: a body line such as `effort: low` in prose never counts.
+fm_top() {  # <file> <key>
+  awk -v k="$2:" '
+    NR == 1 && /^---[[:space:]]*$/ { fm = 1; next }
+    !fm { exit }
+    /^---[[:space:]]*$/ { exit }
+    index($0, k) == 1 { sub(/^[^:]*: */, ""); gsub(/[[:space:]]/, ""); print; exit }
+  ' "$1"
+}
+
+# tier_verdict <file> — print the check-13 reasons, or nothing when compliant.
+# (1) Effort parity: top-level `effort:` (what Claude Code executes) must equal
+#     harness-hints.claude-code.effort (what the codex generator reads); a model
+#     pin without an effort pin runs at the SESSION's effort, silently.
+# (2) Planning/review floor: an agent that plans or reviews (`architect`, or a
+#     name containing `review`) must run opus at high effort or above —
+#     delegation.md § Model tiering (user standing rule, never tiered down).
+tier_verdict() {  # <file>
+  local f="$1" base name top_m top_e hint_e
+  base=$(basename "$f")
+  name=$(fm_top "$f" name)
+  top_m=$(fm_top "$f" model)
+  top_e=$(fm_top "$f" effort)
+  hint_e=$(claude_code_hint "$f" effort)
+  if [[ -n "$top_m" && -z "$top_e" ]]; then
+    printf '%s: pins model '\''%s'\'' but no top-level effort: — runs at the session effort\n' "$base" "$top_m"
+  fi
+  if [[ -n "$hint_e" && "$top_e" != "$hint_e" ]]; then
+    printf '%s: top-level effort '\''%s'\'' != harness-hints effort '\''%s'\''\n' "$base" "${top_e:-<none>}" "$hint_e"
+  fi
+  if [[ "$name" == "architect" || "$name" == *review* ]]; then
+    [[ "$top_m" == "opus" ]] \
+      || printf '%s: planning/review agent must pin model: opus (got '\''%s'\'')\n' "$base" "${top_m:-<none>}"
+    case "$top_e" in
+      high|xhigh|max) : ;;
+      *) printf '%s: planning/review agent must pin effort: high (got '\''%s'\'')\n' "$base" "${top_e:-<none>}" ;;
+    esac
+  fi
+  return 0
+}
+
 # selftest: asserts-failure — every `report` case below must produce a non-empty
 # verdict, so a model_verdict or tools_verdict stubbed to `return 0` fails.
 run_selftest() {
@@ -277,6 +322,17 @@ LEAKFIX
   vcase tools_verdict "$tmpd/credit.md" report "code-review lists Edit (bracket form)"
   printf -- '---\nname: security-review\nread-only: true\ntools:\n  - Read\n  - Write\n---\n' > "$tmpd/srwrite.md"
   vcase tools_verdict "$tmpd/srwrite.md" report "security-review lists Write (list form)"
+  # (k) tier: compliant planning/review agent stays silent; each drift reports.
+  printf -- '---\nname: code-review\nmodel: opus\neffort: high\nharness-hints:\n  claude-code:\n    model: opus\n    effort: high\n---\n' > "$tmpd/tier-ok.md"
+  vcase tier_verdict "$tmpd/tier-ok.md" silent "opus/high review agent"
+  printf -- '---\nname: code-review\nmodel: opus\nharness-hints:\n  claude-code:\n    model: opus\n    effort: high\n---\n' > "$tmpd/tier-noeff.md"
+  vcase tier_verdict "$tmpd/tier-noeff.md" report "effort only in hints (session effort leaks in)"
+  printf -- '---\nname: security-review\nmodel: sonnet\neffort: high\n---\n' > "$tmpd/tier-sonnet.md"
+  vcase tier_verdict "$tmpd/tier-sonnet.md" report "review agent pinned to sonnet"
+  printf -- '---\nname: architect\nmodel: opus\neffort: medium\n---\n' > "$tmpd/tier-med.md"
+  vcase tier_verdict "$tmpd/tier-med.md" report "architect at medium effort"
+  printf -- '---\nname: helper\nmodel: haiku\neffort: low\n---\n\neffort: high\n' > "$tmpd/tier-cheap.md"
+  vcase tier_verdict "$tmpd/tier-cheap.md" silent "non-planning agent may run cheaper (body line ignored)"
   rm -rf "$tmpd"
 
   if [[ $rc -eq 0 ]]; then echo "test-agent-contract --selftest: PASS"; fi
@@ -354,7 +410,7 @@ DESIGN_MD="$(agent_path "$DESIGN_AGENT")"
 # -------------------------------------------------------------------------
 # 1. Every agent has ## Outcome: mandate text.
 # -------------------------------------------------------------------------
-echo "[1/12] ## Outcome: mandate present in every agent prompt"
+echo "[1/13] ## Outcome: mandate present in every agent prompt"
 miss_outcome=()
 for f in "${AGENT_FILES[@]}"; do
   if ! grep -qF "## Outcome:" "$f"; then miss_outcome+=("$(basename "$f")"); fi
@@ -373,7 +429,7 @@ fi
 #    debug-instrument skill.
 # -------------------------------------------------------------------------
 echo
-echo "[2/12] Debug report-shape headings (debug-instrument skill)"
+echo "[2/13] Debug report-shape headings (debug-instrument skill)"
 DD_REQUIRED=("## Hypotheses" "## Evidence" "## Cause" "## Files changed (temp-debug)" "## Cleanup" "## Handoff")
 miss=0
 for h in "${DD_REQUIRED[@]}"; do
@@ -388,7 +444,7 @@ if [[ $miss -eq 0 ]]; then check_pass "debug-instrument 6/6"; else check_fail "d
 # 3. The design agent does NOT contain a git commit self-directive.
 # -------------------------------------------------------------------------
 echo
-echo "[3/12] $DESIGN_AGENT.md emit-only (no self-commit directive)"
+echo "[3/13] $DESIGN_AGENT.md emit-only (no self-commit directive)"
 if [[ -z "$DESIGN_MD" ]]; then
   check_fail "$DESIGN_AGENT.md not found under agents/"
 elif grep -qE '^[^>`]*Commit immediately with ' "$DESIGN_MD"; then
@@ -402,7 +458,7 @@ fi
 #    report ends with.
 # -------------------------------------------------------------------------
 echo
-echo "[4/12] docs/agent-rules/delegation.md § Agent output contract names ## Outcome: / ## Session context append / ## Self-improvement"
+echo "[4/13] docs/agent-rules/delegation.md § Agent output contract names ## Outcome: / ## Session context append / ## Self-improvement"
 contract_sec=$(awk '/^## Agent output contract/{p=1; print; next} p && /^## /{exit} p' docs/agent-rules/delegation.md 2>/dev/null || true)
 contract_miss=0
 if [[ -z "$contract_sec" ]]; then
@@ -426,7 +482,7 @@ fi
 #    (`1. **Goal** — ...`) or literal `## Goal` headings.
 # -------------------------------------------------------------------------
 echo
-echo "[5/12] $DESIGN_AGENT.md emits the plan sections (Goal / Affected components / Interface contracts / Risks / Implementation handoff / Open questions)"
+echo "[5/13] $DESIGN_AGENT.md emits the plan sections (Goal / Affected components / Interface contracts / Risks / Implementation handoff / Open questions)"
 DESIGN_SECTIONS=("Goal" "Affected components" "Interface contracts" "Risks" "Implementation handoff" "Open questions")
 design_miss=0
 for h in "${DESIGN_SECTIONS[@]}"; do
@@ -445,7 +501,7 @@ fi
 # 6. _infer_outcome unit tests pass.
 # -------------------------------------------------------------------------
 echo
-echo "[6/12] agents/_shared/token-tracking/tests/test_infer_outcome.py"
+echo "[6/13] agents/_shared/token-tracking/tests/test_infer_outcome.py"
 if "$PY" agents/_shared/token-tracking/tests/test_infer_outcome.py; then
   check_pass "_infer_outcome unit tests"
 else
@@ -461,7 +517,7 @@ fi
 # `agents/_shared/token-tracking/agent-token-log.py`: edits to the canonical
 # don't propagate and the live SubagentStop hook runs the stale copy.
 echo
-echo "[7/12] agent-token-log.py — canonical vs .claude/hooks/ copy drift"
+echo "[7/13] agent-token-log.py — canonical vs .claude/hooks/ copy drift"
 canonical=agents/_shared/token-tracking/agent-token-log.py
 # .claude/ is the HOST-side adapter dir.
 hook_copy="$PROJECT_ROOT/.claude/hooks/agent-token-log.py"
@@ -478,7 +534,7 @@ fi
 # 8. Every skill carries its own `version:` field for telemetry.
 # -------------------------------------------------------------------------
 echo
-echo "[8/12] Every skill SKILL.md has a frontmatter version: field"
+echo "[8/13] Every skill SKILL.md has a frontmatter version: field"
 skill_unversioned=()
 for skill_md in agents/_shared/skills/*/SKILL.md; do
   [[ -f "$skill_md" ]] || continue
@@ -499,7 +555,7 @@ fi
 #    "reproducer-first contract", so a doc rewrite cannot silently soften it.
 # -------------------------------------------------------------------------
 echo
-echo "[9/12] debug-instrument SKILL.md contains literal 'reproducer-first contract'"
+echo "[9/13] debug-instrument SKILL.md contains literal 'reproducer-first contract'"
 if [[ -f "$DEBUG_SKILL" ]] && grep -qF "reproducer-first contract" "$DEBUG_SKILL"; then
   check_pass "'reproducer-first contract' phrase present"
 else
@@ -512,7 +568,7 @@ fi
 #     heading) counts; a literal trailing heading is deliberately not required.
 # -------------------------------------------------------------------------
 echo
-echo "[10/12] ## Self-improvement contract referenced in every agent prompt"
+echo "[10/13] ## Self-improvement contract referenced in every agent prompt"
 miss_selfimp=()
 for f in "${AGENT_FILES[@]}"; do
   if ! grep -qF "## Self-improvement" "$f"; then miss_selfimp+=("$(basename "$f")"); fi
@@ -531,7 +587,7 @@ fi
 #     must exist and agree — delegation.md § Model tiering.
 # -------------------------------------------------------------------------
 echo
-echo "[11/12] Top-level model: ↔ harness-hints.claude-code.model parity"
+echo "[11/13] Top-level model: ↔ harness-hints.claude-code.model parity"
 model_mismatch=()
 for f in "${AGENT_FILES[@]}"; do
   verdict=$(model_verdict "$f")
@@ -549,7 +605,7 @@ fi
 #     Edit tool; only code-review lists Write (for its review artifact).
 # -------------------------------------------------------------------------
 echo
-echo "[12/12] tools: frontmatter present and within the agent's write scope"
+echo "[12/13] tools: frontmatter present and within the agent's write scope"
 tools_violation=()
 for f in "${AGENT_FILES[@]}"; do
   while IFS= read -r v; do
@@ -561,6 +617,26 @@ if [[ ${#tools_violation[@]} -eq 0 ]]; then
 else
   for m in "${tools_violation[@]}"; do echo "    $m"; done
   check_fail "${#tools_violation[@]} tools: violations"
+fi
+
+# -------------------------------------------------------------------------
+# 13. Effort parity + planning/review Opus-high floor (delegation.md
+#     § Model tiering). Claude Code executes the TOP-LEVEL effort: key; an
+#     effort set only under harness-hints never reaches it.
+# -------------------------------------------------------------------------
+echo
+echo "[13/13] effort: parity and planning/review agents pinned opus/high"
+tier_violation=()
+for f in "${AGENT_FILES[@]}"; do
+  while IFS= read -r v; do
+    [[ -n "$v" ]] && tier_violation+=("$v")
+  done < <(tier_verdict "$f")
+done
+if [[ ${#tier_violation[@]} -eq 0 ]]; then
+  check_pass "${#AGENT_FILES[@]}/${#AGENT_FILES[@]} agents: effort pinned in lockstep; planning/review agents opus/high"
+else
+  for m in "${tier_violation[@]}"; do echo "    $m"; done
+  check_fail "${#tier_violation[@]} effort/tier violations"
 fi
 
 # -------------------------------------------------------------------------

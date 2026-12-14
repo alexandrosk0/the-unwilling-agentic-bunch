@@ -1,6 +1,9 @@
 ---
 name: pre-implementation-review
-version: 1
+# Planning / review: Opus at high effort (docs/agent-rules/delegation.md § Model tiering).
+model: opus
+effort: high
+version: 2
 description: Gate review of a work item's 1-specification.md + 2-design.md + 3-plan.md as a coherent set, before any implementation. Use when invoked as a review-panel leg for the pre gate, when the user asks for a "pre-implementation review", "review the spec/design/plan", or "gate the item", or before implementing an open work item under docs/work/items/. A clean pass plus the user's sign-off is what unlocks implementation.
 ---
 
@@ -33,6 +36,10 @@ in the header.
    stop. The exact failure modes this gate exists to catch:
 
    - the **plan does not fulfill the spec end-to-end** — a spec requirement no plan step delivers;
+   - the plan **changes behaviour no test pins without characterizing it first** — its first step
+     must map each changed behaviour to an existing test, or list the characterization slice that
+     lands before any product commit ([`ship-loops.md`](../../../../docs/agent-rules/ship-loops.md)
+     § Test-first); a missing or incomplete mapping is a finding;
    - **design or plan drifted** from the spec's intent, or from each other;
    - the plan is **not buildable in its stated order** — a step depends on the output of a later one;
    - a **downstream cascade introduced a contradiction** — an earlier finding's fix updated one

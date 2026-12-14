@@ -87,6 +87,21 @@ A spec needn't settle every decision — it may **defer specific questions to th
 recording them as *open questions* that `2-design.md` resolves. The spec is still complete; those
 are conscious hand-offs to design, not loose ends.
 
+### Test-first
+
+**Implementation starts with coverage, not code** ([`ship-loops.md`](ship-loops.md) § Test-first).
+`3-plan.md`'s first step maps every behaviour the item changes to the existing tests that pin it, and
+lists a **characterization slice** for each gap: tests that pin today's behaviour, landed in a
+commit before any product commit (tests only, green against unmodified code). The
+pre-implementation review checks that step is present and complete (a plan that edits uncovered
+behaviour without characterizing it first is a finding). The PR body carries the `test-first:` line.
+
+### Planning and review model
+
+Spec, design and plan are written, and every Claude review-panel leg runs, on **Opus at high
+effort** ([`delegation.md`](delegation.md) § Model tiering): a session on another model or a lower
+effort switches before drafting, or delegates the draft to `architect`.
+
 ## The cycle
 
 1. **Discussion** — the user and the agent align on intent. The agent takes the inputs (the goal, the
