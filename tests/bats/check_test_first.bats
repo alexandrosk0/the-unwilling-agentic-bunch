@@ -98,3 +98,18 @@ ctf() { (cd "$FIX" && PROJECT_ROOT="$FIX" bash "$SCRIPT" "$@"); }
     [ "$status" -eq 0 ]
     [[ "$output" == *"not required"* ]]
 }
+
+@test "WARN-first: a base git cannot resolve annotates and exits 0 (never reds)" {
+    echo 'int f(){return 2;}' > "$FIX/src/f.cpp"
+    git -C "$FIX" commit -qam change
+    PR_BODY="" run ctf --base refs/heads/no-such-base
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"::warning title=test-first::test-first check could not run"* ]]
+}
+
+@test "blocking: a base git cannot resolve exits 2 (cannot verify)" {
+    sed -i 's/"blocking":false/"blocking":true/' "$FIX/project.config.json"
+    git -C "$FIX" commit -qam blocking
+    PR_BODY="" run ctf --base refs/heads/no-such-base
+    [ "$status" -eq 2 ]
+}

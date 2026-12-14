@@ -36,8 +36,9 @@
 #   check-test-first.sh --selftest
 # The PR body comes from --body, else $PR_BODY. --head defaults to HEAD.
 #
-# Exit: 0 = satisfied / not required / WARN-only; 1 = failed while blocking
-#       (or --selftest failure); 2 = usage / git / config error.
+# Exit: 0 = satisfied / not required / WARN-only (a WARN run exits 0 even when
+#       git cannot verify); 1 = failed while blocking (or --selftest failure);
+#       2 = usage / config error, or git cannot verify while blocking.
 #
 # selftest: asserts-failure
 set -euo pipefail
@@ -95,113 +96,123 @@ def is_product(path):
             and not any(fnmatch.fnmatchcase(path, g) for g in exclude_globs)
             and any(fnmatch.fnmatchcase(path, g) for g in product_globs))
 
-try:
+# An environment fault (git cannot resolve a ref, a shallow clone without the
+# merge-base, an unreadable body file) is not evidence about the PR: it exits 2
+# only while blocking; WARN-first, it annotates and passes, so this check can
+# never red a PR before the graduation flips `blocking`.
+def main():
     mb = git("merge-base", base, head).strip()
     head_sha = git("rev-parse", "--verify", head + "^{commit}").strip()
     changed = [p for p in git("diff", "--name-only", "--no-renames", mb, head_sha).splitlines() if p]
-except RuntimeError as e:
-    print("check-test-first: %s" % e, file=sys.stderr)
-    sys.exit(2)
 
-product_changed = [p for p in changed if is_product(p)]
-if not product_changed:
-    print("check-test-first: not required — no product code changed.")
-    sys.exit(0)
-
-def verdict(ok, msg):
-    if ok:
-        print("check-test-first: OK — " + msg)
+    product_changed = [p for p in changed if is_product(p)]
+    if not product_changed:
+        print("check-test-first: not required — no product code changed.")
         sys.exit(0)
-    text = ("test-first: " + msg + " Before changing behaviour, confirm existing tests cover it; "
-            "if not, land characterization tests as the branch's first commit "
-            "(docs/agent-rules/ship-loops.md § Test-first).")
-    if blocking:
-        print("check-test-first: FAIL — " + text, file=sys.stderr)
-        sys.exit(1)
-    # WARN-first: annotate, never red the check.
-    print("::warning title=test-first::" + text)
-    print("check-test-first: WARN (not blocking) — " + msg)
-    sys.exit(0)
 
-body = ""
-if body_file:
+    def verdict(ok, msg):
+        if ok:
+            print("check-test-first: OK — " + msg)
+            sys.exit(0)
+        text = ("test-first: " + msg + " Before changing behaviour, confirm existing tests cover it; "
+                "if not, land characterization tests as the branch's first commit "
+                "(docs/agent-rules/ship-loops.md § Test-first).")
+        if blocking:
+            print("check-test-first: FAIL — " + text, file=sys.stderr)
+            sys.exit(1)
+        # WARN-first: annotate, never red the check.
+        print("::warning title=test-first::" + text)
+        print("check-test-first: WARN (not blocking) — " + msg)
+        sys.exit(0)
+
+    body = ""
+    if body_file:
+        try:
+            with open(body_file, encoding="utf-8") as fh:
+                body = fh.read()
+        except OSError as e:
+            raise RuntimeError("cannot read body %s: %s" % (body_file, e))
+    else:
+        body = os.environ.get("PR_BODY", "") or ""
+
+    # Text GitHub does not render as a plain line cannot carry the evidence: HTML
+    # comments (closed or not) and fenced code blocks. CRLF normalised first.
+    stripped = re.sub(r'(?s)<!--.*?(?:-->|\Z)', '', body.replace('\r\n', '\n'))
+    stripped = re.sub(r'(?ms)^[ \t]*(`{3,}|~{3,}).*?(?:^[ \t]*\1[`~]*[ \t]*$|\Z)', '', stripped)
+    line_re = re.compile(
+        r'(?mi)^\s*(?:[-*+]\s+)?(?:\[[ xX]\]\s+)?[*_`]*test-first[*_`]*\s*:[*_]*\s*'
+        r'(?P<kind>covered|characterization|n/a)\b(?P<rest>.*)$')
+    m = line_re.search(stripped)
+    shown = ", ".join(product_changed[:3]) + (" …" if len(product_changed) > 3 else "")
+    if not m:
+        verdict(False, "MISSING `test-first:` line in the PR body (product code changed: %s). Add "
+                "`test-first: covered — <test files>`, `test-first: characterization <sha> — <what>` "
+                "or `test-first: n/a — <reason>`." % shown)
+    kind = m.group("kind").lower()
+    rest = m.group("rest")
+
+    if kind == "n/a":
+        reason = re.sub(r'^[\s—–:-]+', '', rest).strip()
+        if not reason or reason.startswith("<"):
+            verdict(False, "`test-first: n/a` needs a reason (`n/a — <why no behaviour changes>`).")
+        verdict(True, "n/a — %s" % reason)
+
+    if kind == "covered":
+        # Candidate paths: backticked spans, else comma/whitespace-separated tokens.
+        tokens = re.findall(r'`([^`\n]+)`', rest) or re.split(r'[\s,;]+', rest)
+        paths = [t.strip().strip('.,;:') for t in tokens]
+        paths = [p for p in paths if p and is_test(p)]
+        if not paths:
+            verdict(False, "`test-first: covered` names no test file matching %s." % ", ".join(test_globs))
+        missing = []
+        for p in paths:
+            r = subprocess.run(["git", "cat-file", "-e", "%s:%s" % (mb, p)], capture_output=True)
+            if r.returncode != 0:
+                missing.append(p)
+        if missing:
+            verdict(False, "`test-first: covered` names test(s) that do not exist at the merge-base %s "
+                    "(missing, or added by this PR, so not prior coverage): %s." % (mb[:12], ", ".join(missing)))
+        verdict(True, "covered by %s (present at merge-base %s)." % (", ".join(paths), mb[:12]))
+
+    # characterization <sha>
+    sm = re.match(r'\s+([0-9a-fA-F]{7,40})\b', rest)
+    if not sm:
+        verdict(False, "`test-first: characterization` needs the commit sha: `characterization <sha> — <what it pins>`.")
     try:
-        with open(body_file, encoding="utf-8") as fh:
-            body = fh.read()
-    except OSError as e:
-        print("check-test-first: cannot read body %s: %s" % (body_file, e), file=sys.stderr)
-        sys.exit(2)
-else:
-    body = os.environ.get("PR_BODY", "") or ""
+        sha = git("rev-parse", "--verify", "--quiet", sm.group(1) + "^{commit}").strip()
+    except RuntimeError:
+        verdict(False, "`test-first: characterization %s` does not name a commit." % sm.group(1))
+    range_commits = [c for c in git("rev-list", "%s..%s" % (mb, head_sha)).split() if c]
+    if sha not in range_commits:
+        verdict(False, "characterization commit %s is not on this PR (%s..%s)." % (sha[:12], mb[:12], head_sha[:12]))
+    if len(git("rev-list", "--parents", "-n", "1", sha).split()) > 2:
+        verdict(False, "characterization commit %s is a merge commit; land the tests as a plain commit." % sha[:12])
+    touched = [p for p in git("diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", sha).splitlines() if p]
+    non_test = [p for p in touched if not is_test(p)]
+    if not touched or non_test:
+        verdict(False, "characterization commit %s must touch only test paths; it also touches: %s."
+                % (sha[:12], ", ".join(non_test[:3]) or "(nothing)"))
+    late = []
+    for c in range_commits:
+        files = git("diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-m", c).splitlines()
+        if not any(is_product(p) for p in files if p):
+            continue
+        if c == sha or subprocess.run(["git", "merge-base", "--is-ancestor", sha, c]).returncode != 0:
+            late.append(c[:12])
+    if late:
+        verdict(False, "characterization commit %s does not precede the product change(s) in %s — "
+                "tests must land first." % (sha[:12], ", ".join(late)))
+    verdict(True, "characterization tests %s land before every product change." % sha[:12])
 
-# Text GitHub does not render as a plain line cannot carry the evidence: HTML
-# comments (closed or not) and fenced code blocks. CRLF normalised first.
-stripped = re.sub(r'(?s)<!--.*?(?:-->|\Z)', '', body.replace('\r\n', '\n'))
-stripped = re.sub(r'(?ms)^[ \t]*(`{3,}|~{3,}).*?(?:^[ \t]*\1[`~]*[ \t]*$|\Z)', '', stripped)
-line_re = re.compile(
-    r'(?mi)^\s*(?:[-*+]\s+)?(?:\[[ xX]\]\s+)?[*_`]*test-first[*_`]*\s*:[*_]*\s*'
-    r'(?P<kind>covered|characterization|n/a)\b(?P<rest>.*)$')
-m = line_re.search(stripped)
-shown = ", ".join(product_changed[:3]) + (" …" if len(product_changed) > 3 else "")
-if not m:
-    verdict(False, "MISSING `test-first:` line in the PR body (product code changed: %s). Add "
-            "`test-first: covered — <test files>`, `test-first: characterization <sha> — <what>` "
-            "or `test-first: n/a — <reason>`." % shown)
-kind = m.group("kind").lower()
-rest = m.group("rest")
-
-if kind == "n/a":
-    reason = re.sub(r'^[\s—–:-]+', '', rest).strip()
-    if not reason or reason.startswith("<"):
-        verdict(False, "`test-first: n/a` needs a reason (`n/a — <why no behaviour changes>`).")
-    verdict(True, "n/a — %s" % reason)
-
-if kind == "covered":
-    # Candidate paths: backticked spans, else comma/whitespace-separated tokens.
-    tokens = re.findall(r'`([^`\n]+)`', rest) or re.split(r'[\s,;]+', rest)
-    paths = [t.strip().strip('.,;:') for t in tokens]
-    paths = [p for p in paths if p and is_test(p)]
-    if not paths:
-        verdict(False, "`test-first: covered` names no test file matching %s." % ", ".join(test_globs))
-    missing = []
-    for p in paths:
-        r = subprocess.run(["git", "cat-file", "-e", "%s:%s" % (mb, p)], capture_output=True)
-        if r.returncode != 0:
-            missing.append(p)
-    if missing:
-        verdict(False, "`test-first: covered` names test(s) that do not exist at the merge-base %s "
-                "(added by this PR, so they are not prior coverage): %s." % (mb[:12], ", ".join(missing)))
-    verdict(True, "covered by %s (present at merge-base %s)." % (", ".join(paths), mb[:12]))
-
-# characterization <sha>
-sm = re.match(r'\s+([0-9a-fA-F]{7,40})\b', rest)
-if not sm:
-    verdict(False, "`test-first: characterization` needs the commit sha: `characterization <sha> — <what it pins>`.")
 try:
-    sha = git("rev-parse", "--verify", "--quiet", sm.group(1) + "^{commit}").strip()
-except RuntimeError:
-    verdict(False, "`test-first: characterization %s` does not name a commit." % sm.group(1))
-range_commits = [c for c in git("rev-list", "%s..%s" % (mb, head_sha)).split() if c]
-if sha not in range_commits:
-    verdict(False, "characterization commit %s is not on this PR (%s..%s)." % (sha[:12], mb[:12], head_sha[:12]))
-if len(git("rev-list", "--parents", "-n", "1", sha).split()) > 2:
-    verdict(False, "characterization commit %s is a merge commit; land the tests as a plain commit." % sha[:12])
-touched = [p for p in git("diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", sha).splitlines() if p]
-non_test = [p for p in touched if not is_test(p)]
-if not touched or non_test:
-    verdict(False, "characterization commit %s must touch only test paths; it also touches: %s."
-            % (sha[:12], ", ".join(non_test[:3]) or "(nothing)"))
-late = []
-for c in range_commits:
-    files = git("diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-m", c).splitlines()
-    if not any(is_product(p) for p in files if p):
-        continue
-    if c == sha or subprocess.run(["git", "merge-base", "--is-ancestor", sha, c]).returncode != 0:
-        late.append(c[:12])
-if late:
-    verdict(False, "characterization commit %s does not precede the product change(s) in %s — "
-            "tests must land first." % (sha[:12], ", ".join(late)))
-verdict(True, "characterization tests %s land before every product change." % sha[:12])
+    main()
+except RuntimeError as e:
+    if blocking:
+        print("check-test-first: cannot verify — %s" % e, file=sys.stderr)
+        sys.exit(2)
+    print("::warning title=test-first::test-first check could not run: %s" % e)
+    print("check-test-first: WARN (not blocking) — could not verify: %s" % e)
+    sys.exit(0)
 PY
 }
 
