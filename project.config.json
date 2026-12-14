@@ -79,6 +79,10 @@
     }
   },
 
+  "governance": {
+    "_doc": "Operator governance for sessions working in this repo itself (a host that mounts the layer reads its own governance block). auto_merge 'on' is a STANDING, revocable grant: once the full merge-gates poll passes (agents/scripts/core/safe-merge.sh), the orchestrator squash-merges the PR without the per-PR post-ship merge prompt. The gates still bind; only the asking is removed. Revoke with 'off', or per session with SMATCHET_AUTOMERGE=off. Set 2026-12-12 at the operator's request; GitHub 'Allow auto-merge' was enabled on the repo the same day.",
+    "auto_merge": "on"
+  },
   "merge_gates": {
     "cr_bot_logins": [
       "coderabbitai[bot]",

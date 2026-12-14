@@ -172,7 +172,29 @@ fi
 #   2. project.config.json governance.<mode>  (committed operator default), else
 #   3. the conservative fallback (loop_mode `in` / auto_merge `off`).
 # Mirrors the p4-mode banner above so the orchestrator can't miss the modes at boot.
-_gov() { python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["governance"].get(sys.argv[2],sys.argv[3]))' "$PROJECT_DIR/project.config.json" "$1" "$2" 2>/dev/null || echo "$2"; }
+# The shared resolver: the first interpreter that actually runs AND is Python 3
+# (on Windows `python3` is often the Store stub, which exits non-zero and would
+# silently pin every mode to its fallback).
+_gov_py=""
+if [ -f "$LAYER_DIR/agents/scripts/core/lib/resolve-py.sh" ]; then
+    # shellcheck source=agents/scripts/core/lib/resolve-py.sh
+    . "$LAYER_DIR/agents/scripts/core/lib/resolve-py.sh"
+    _gov_py="$(resolve_py 2>/dev/null)" || _gov_py=""
+fi
+# _gov <key> <default> — governance.<key> when it is a plain lowercase word,
+# else <default>. Python validates the value before printing it, so no
+# whitespace or line-ending stripping can turn a malformed value into "on".
+_gov() {
+    local v=""
+    [ -n "$_gov_py" ] && v="$("$_gov_py" -c 'import json,re,sys
+try:
+    v = (json.load(open(sys.argv[1], encoding="utf-8")).get("governance") or {}).get(sys.argv[2])
+except Exception:
+    v = None
+print(v if isinstance(v, str) and re.fullmatch(r"[a-z]+", v) else sys.argv[3], end="")' "$PROJECT_DIR/project.config.json" "$1" "$2" 2>/dev/null)"
+    v="${v%$'\r'}"
+    printf '%s' "${v:-$2}"
+}
 _loop_mode="${SMATCHET_LOOP_MODE:-$(_gov loop_mode in)}"
 _auto_merge="${SMATCHET_AUTOMERGE:-$(_gov auto_merge off)}"
 if [ "$_loop_mode" = "on" ]; then
