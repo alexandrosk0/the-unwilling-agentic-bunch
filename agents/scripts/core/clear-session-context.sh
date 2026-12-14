@@ -229,4 +229,45 @@ on the standard ship-loop pause exceptions.
 LOOPEOF
 fi
 
+# --- Autonomy banner (docs/agent-rules/autonomy-mode.md) ----------------------
+# Same env > config > off resolution as above, via the one resolver. Silent when
+# off (the default), so a normal session sees no change.
+_autonomy="off"
+if [ -f "$LAYER_DIR/agents/scripts/core/autonomy-mode.sh" ]; then
+    _autonomy="$(PC_CONFIG_FILE="${PC_CONFIG_FILE:-$PROJECT_DIR/project.config.json}" \
+        bash "$LAYER_DIR/agents/scripts/core/autonomy-mode.sh" status 2>/dev/null | tr -d '\r\n' || true)"
+fi
+if [ "$_autonomy" = "on" ]; then
+    cat >> "$SCRATCHPAD" <<'LOOPEOF' || true
+
+## === autonomy: on ===
+
+Autonomous mode (project.config.json § governance.autonomy / <env_prefix>_AUTONOMY).
+The project's per-action human approvals are GRANTED: override labels, the
+pre-push gate override, goldens, ship-loop pauses + work-item sign-offs,
+SKIP_MERGE_GATES, layer merges + pointer bumps, plan-lock overrides, PR comments
++ issues, approvals relayed by a coordinator. Before each such action, LOG it:
+`bash "__AUTONOMY_SCRIPT__" grant <kind> <target> <reason>`
+(exit 0 = proceed; anything else = do not). NEVER granted (ask the user):
+branch-protection changes, admin-merge past a red check, discarding another
+session's work, force-push. Harness permission prompts are not project
+approvals — this mode cannot answer them. See docs/agent-rules/autonomy-mode.md.
+
+LOOPEOF
+    # The grant command names the resolved layer path (agent-layer/ in a host
+    # mount, the checkout root standalone), relative to the project dir.
+    # Both sides go through `pwd` so a C:\ vs /c/ spelling (Windows) cannot
+    # defeat the prefix strip; the banner quotes the path for spaces.
+    _am_proj="$(cd "$PROJECT_DIR" 2>/dev/null && pwd)" || _am_proj="$PROJECT_DIR"
+    _am_rel="$LAYER_DIR/agents/scripts/core/autonomy-mode.sh"
+    case "$_am_rel" in "$_am_proj"/*) _am_rel="${_am_rel#"$_am_proj"/}" ;; esac
+    _am_esc="$(printf '%s' "$_am_rel" | sed 's/[\\&|]/\\&/g')"
+    _am_tmp="$SCRATCHPAD.autonomy.$$"
+    if sed "s|__AUTONOMY_SCRIPT__|$_am_esc|" "$SCRATCHPAD" > "$_am_tmp" 2>/dev/null; then
+        mv -f "$_am_tmp" "$SCRATCHPAD" 2>/dev/null || rm -f "$_am_tmp"
+    else
+        rm -f "$_am_tmp"
+    fi
+fi
+
 exit 0
