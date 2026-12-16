@@ -20,7 +20,7 @@
 #     both the merge-base and the head, i.e. it pre-dates the change and
 #     survives it (a test this PR adds or deletes is not prior coverage);
 #   * `characterization <sha>`: <sha> is a non-merge commit in merge-base..head
-#     that adds or modifies tests, deletes nothing and touches no product
+#     that adds or modifies tests, deletes no test and touches no product
 #     file (non-product files such as a driver script are fine), and is a
 #     strict ancestor of every commit in the range that
 #     touches product code (tests first). A merge commit counts only for what
@@ -203,8 +203,7 @@ def main():
     if kind == "covered":
         # Candidate paths: backticked spans, else comma/whitespace-separated tokens.
         tokens = re.findall(r'`([^`\n]+)`', rest) or re.split(r'[\s,;]+', rest)
-        paths = [re.sub(r'^\./', '', t.strip().strip('.,;:')) if t.strip().startswith('./')
-                 else t.strip().strip('.,;:') for t in tokens]
+        paths = [re.sub(r'^\./', '', t.strip()).strip('.,;:') for t in tokens]
         # A test file, or an in-tree test seam the host declares in
         # covered_seam_globs (e.g. a scenario TU: product code that exists to
         # drive and assert). A seam this PR changes is not prior coverage —
@@ -249,11 +248,12 @@ def main():
     # behaviour change hidden in it (a copy of a scenario minus its path
     # confinement, a repointed registry entry). A new scenario ships as its own
     # PR first and is then cited with `covered`.
-    rejected = [p for st, p in status if st.startswith("D") or (is_product(p))]
+    rejected = [p for st, p in status
+                if is_product(p) or (st.startswith("D") and is_test(p))]
     evidence = [p for st, p in status if st[:1] in ("A", "M") and is_test(p)]
     if rejected or not evidence:
         verdict(False, "characterization commit %s must only add or modify tests (plus non-product files), "
-                "touching no product file and deleting nothing%s." % (sha[:12],
+                "touching no product file and deleting no test%s." % (sha[:12],
                 (": " + ", ".join(rejected[:3])) if rejected else ""))
     late = []
     for c in range_commits:
@@ -372,14 +372,18 @@ run_selftest() {
     expect 1 "a characterization commit that deletes a test fails, even beside an added one" "test-first: characterization $delsha — x"
     head_ref=seam
     expect 1 "a characterization commit that adds a new scenario (product) fails" "test-first: characterization $seamsha — x"
+    # Pin the product-file rule itself, not only the late-ordering backstop
+    # that also rejects this commit.
+    case "$out" in *"touching no product file"*) ;; *) echo "selftest FAIL: product-file rule did not fire: $out" >&2; rc=1 ;; esac
     head_ref=drv
     expect 0 "tests plus a non-product driver script is characterization" "test-first: characterization $drvsha — pins f"
     head_ref=rmdoc
-    expect 1 "a characterization commit that deletes even a non-product file fails" "test-first: characterization $rmsha — x"
+    expect 0 "a characterization commit may delete a non-product file" "test-first: characterization $rmsha — pins f"
     head_ref=noevid
     expect 1 "a characterization commit with no test file (driver only) fails" "test-first: characterization $noevsha — x"
     head_ref=feat
     expect 0 "an existing, unchanged scenario is valid covering evidence" "test-first: covered — src/scen/OldScenario.cpp"
+    expect 0 "a ./-prefixed covering path is accepted" "test-first: covered — ./src/scen/OldScenario.cpp"
     expect 1 "a product file outside covered_seam_globs is not covering evidence" "test-first: covered — src/scen/Registry.cpp"
     head_ref=selfcite
     expect 1 "a scenario the PR itself changes cannot cite itself as coverage" "test-first: covered — src/scen/OldScenario.cpp"
@@ -398,7 +402,7 @@ run_selftest() {
     printf 'nothing' > "$tmp/body.md"
     out="$(cd "$tmp" && _run develop feat "$tmp/body.md" "$tmp/warn.json" 2>&1)" && st=0 || st=$?
     case "$st:$out" in 0:*"::warning title=test-first::"*) ;; *) echo "selftest FAIL: missing line only WARNs when not blocking — rc=$st: $out" >&2; rc=1 ;; esac
-    if [ "$rc" -eq 0 ]; then echo "check-test-first --selftest: PASS (21/21)"; fi
+    if [ "$rc" -eq 0 ]; then echo "check-test-first --selftest: PASS (22/22)"; fi
     return "$rc"
 }
 
