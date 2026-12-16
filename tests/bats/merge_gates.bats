@@ -146,12 +146,24 @@ case "$1" in
                 # entry with no `patch` key is modelled the way the API sends it.
                 #   MERGE_GATES_STUB_PR_FILES_JSON — that array; unset → [] (the PR
                 #   changes nothing this gate reads); "fail" → list error
-                [ "${MERGE_GATES_STUB_PR_FILES_JSON:-}" = fail ] && { echo "gh: stub pr files error" >&2; exit 1; }
                 _filter=""; _prev=""
                 for _a in "$@"; do
                     if [ "$_prev" = "--jq" ]; then _filter="$_a"; break; fi
                     _prev="$_a"
                 done
+                case "$_filter" in
+                    *'.filename | @base64'*)
+                        # The stale-red Plan-lock re-check's changed-file list:
+                        # MERGE_GATES_STUB_PR_DIFF, one true name per line
+                        # (unset/empty -> []; "fail" -> error).
+                        [ "${MERGE_GATES_STUB_PR_DIFF:-}" = fail ] && { echo "gh: stub pr files error" >&2; exit 1; }
+                        if [ -n "${MERGE_GATES_STUB_PR_DIFF:-}" ]; then
+                            printf '%s\n' "$MERGE_GATES_STUB_PR_DIFF" | jq -R . | jq -s 'map({filename: .})'
+                        else
+                            printf '[]'
+                        fi | "${MERGE_GATES_STUB_JQ:-jq}" -r "$_filter"; exit $? ;;
+                esac
+                [ "${MERGE_GATES_STUB_PR_FILES_JSON:-}" = fail ] && { echo "gh: stub pr files error" >&2; exit 1; }
                 printf '%s' "${MERGE_GATES_STUB_PR_FILES_JSON:-[]}" | "${MERGE_GATES_STUB_JQ:-jq}" -r "$_filter"; exit $?
                 ;;
             */contents/docs/plans/*)
@@ -296,7 +308,11 @@ case "$1" in
                 echo "stub-gh: pr diff failure" >&2
                 exit 1
             fi
-            [ -n "${MERGE_GATES_STUB_PR_DIFF:-}" ] && printf '%s\n' "$MERGE_GATES_STUB_PR_DIFF"
+            # Like gh: each name goes through `diff --git a/<n> b/<n>` and gh
+            # keeps what follows the LAST " b/", so a name holding " b/" is cut.
+            if [ -n "${MERGE_GATES_STUB_PR_DIFF:-}" ]; then
+                while IFS= read -r _n; do _h="a/$_n b/$_n"; printf '%s\n' "${_h##* b/}"; done <<< "$MERGE_GATES_STUB_PR_DIFF"
+            fi
             exit 0
         fi
         if [ "$2" = "comment" ]; then
@@ -2289,13 +2305,13 @@ planlock_two_lock_rows() {
     rm -f "$f"
 }
 
-@test "plan-lock slugs: a C-quoted non-ASCII path from 'gh pr diff --name-only' still collides (never refused as stale)" {
-    # gh prints a non-ASCII name git-quoted ("docs/\303\251.md"); read raw it
-    # matched no lock, so the re-check called a live collision stale.
+@test "plan-lock slugs: a non-ASCII changed path still collides in the re-check (never refused as stale)" {
+    # gh pr diff --name-only prints such a name git-quoted ("docs/\303\251.md"),
+    # which matched no lock, so the re-check called a live collision stale.
     local f rows="$BATS_TEST_TMPDIR/lock-rows"
     printf 'claude/a\t%s\taccent-lock\tdocs/\303\251.md\n' "$(date -u +%s)" > "$rows"
     export LTC_ROWS_OVERRIDE="$rows"
-    export MERGE_GATES_STUB_PR_DIFF='"docs/\303\251.md"'
+    export MERGE_GATES_STUB_PR_DIFF=$'docs/\303\251.md'
     export MERGE_GATES_STUB_PLANLOCK_ANNOTATIONS="plan-lock-gate: 1 changed file(s) (docs/x.md) — each overlaps the write set of plan-lock 'accent-lock', held by a different branch."
     f="$(planlock_waived_fixture accent-lock)"
     set_fixture "$f"
@@ -2303,6 +2319,22 @@ planlock_two_lock_rows() {
     [[ "$output" != *"stale red"* ]]
     [ "$status" -eq 0 ]
     [[ "$output" == *"downgraded=Plan-lock gate"* ]]
+    rm -f "$f"
+}
+
+@test "plan-lock slugs: a changed path holding ' b/' still counts in the re-check (its lock needs a disposition)" {
+    # gh pr diff --name-only cuts 'src/a b/x.cpp' to 'x.cpp', so a re-check fed
+    # by it dropped src-lock and honoured a waiver naming only docs-lock.
+    local f rows="$BATS_TEST_TMPDIR/lock-rows" t
+    t="$(date -u +%s)"
+    printf 'claude/a\t%s\tsrc-lock\tsrc/\nclaude/b\t%s\tdocs-lock\tdocs/y.md\n' "$t" "$t" > "$rows"
+    export LTC_ROWS_OVERRIDE="$rows"
+    export MERGE_GATES_STUB_PR_DIFF=$'src/a b/x.cpp\ndocs/y.md'
+    f="$(planlock_waived_fixture docs-lock)"
+    set_fixture "$f"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"no plan-lock-disposition names the colliding lock slug(s): src-lock."* ]]
     rm -f "$f"
 }
 

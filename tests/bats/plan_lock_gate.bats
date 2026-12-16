@@ -306,6 +306,14 @@ run_decide_nul() { # $1 = head ref, $2.. = changed paths
     [ "$status" -eq 1 ]
 }
 
+@test "decide: a 'covered' answer that names no slug fails closed (undetermined), never clean" {
+    run bash -c ". '$LIB' >/dev/null 2>&1; . '$GATE' >/dev/null 2>&1
+        ltc_covering_slugs() { printf '\n'; return 0; }
+        printf 'docs/x.md\n' | plan_lock_gate_decide my-feature"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"undetermined"* ]]
+}
+
 @test "ltc_covering_slugs: every covering lock, sorted and de-duplicated; ltc_covering_slug keeps the first" {
     local t; t="$(date -u +%s)"
     {
