@@ -14,16 +14,15 @@
 #   * the line is required only when the PR changes product code
 #     (project.config.json `coverage.test_first.product_globs`, minus
 #     `exclude_globs` such as vendored code, minus `test_globs`);
-#   * `covered`: every named test path matches `test_globs` and is a FILE at
+#   * `covered`: every named path matches `test_globs` (or the host's
+#     `covered_seam_globs`, e.g. an existing scenario the PR does not change)
+#     and is a FILE at
 #     both the merge-base and the head, i.e. it pre-dates the change and
 #     survives it (a test this PR adds or deletes is not prior coverage);
 #   * `characterization <sha>`: <sha> is a non-merge commit in merge-base..head
-#     that adds or modifies tests and deletes nothing. Besides `test_globs`
-#     files it may touch non-product files (a driver script, a CMake list) and
-#     the host's declared test seams: ADD a new file matching `seam_add_globs`
-#     (e.g. a new scenario TU) and edit `seam_edit_globs` (e.g. the scenario
-#     registry). Editing an EXISTING seam file, or any other product file, is a
-#     product change. The commit must be a strict ancestor of every commit in the range that
+#     that adds or modifies tests, deletes nothing and touches no product
+#     file (non-product files such as a driver script are fine), and is a
+#     strict ancestor of every commit in the range that
 #     touches product code (tests first). A merge commit counts only for what
 #     the merge itself changed, so syncing the branch with the base is not a
 #     product change;
@@ -98,9 +97,9 @@ if not tf:
 def load(tf):
     g = lambda k: [x for x in tf.get(k, []) if isinstance(x, str) and x]
     return (g("product_globs"), g("test_globs"), g("exclude_globs"), tf.get("blocking") is True,
-            g("seam_add_globs"), g("seam_edit_globs"))
+            g("covered_seam_globs"))
 
-product_globs, test_globs, exclude_globs, blocking, seam_add_globs, seam_edit_globs = load(tf)
+product_globs, test_globs, exclude_globs, blocking, covered_seam_globs = load(tf)
 
 def matches(path, globs):
     return any(fnmatch.fnmatchcase(path, g) for g in globs)
@@ -119,7 +118,7 @@ def is_product(path):
 # only while blocking; WARN-first, it annotates and passes, so this check can
 # never red a PR before the graduation flips `blocking`.
 def main():
-    global product_globs, test_globs, exclude_globs, blocking, seam_add_globs, seam_edit_globs
+    global product_globs, test_globs, exclude_globs, blocking, covered_seam_globs
     mb = git("merge-base", base, head).strip()
     head_sha = git("rev-parse", "--verify", head + "^{commit}").strip()
     # The rule's own config comes from the MERGE-BASE when it has one there, so
@@ -137,7 +136,7 @@ def main():
                 base_tf = None
             if base_tf:
                 (product_globs, test_globs, exclude_globs, blocking,
-                 seam_add_globs, seam_edit_globs) = load(base_tf)
+                 covered_seam_globs) = load(base_tf)
     if not product_globs or not test_globs:
         raise RuntimeError("coverage.test_first needs non-empty product_globs and test_globs")
     changed = [p for p in git("diff", "--name-only", "--no-renames", mb, head_sha).splitlines() if p]
@@ -206,10 +205,17 @@ def main():
         tokens = re.findall(r'`([^`\n]+)`', rest) or re.split(r'[\s,;]+', rest)
         paths = [re.sub(r'^\./', '', t.strip().strip('.,;:')) if t.strip().startswith('./')
                  else t.strip().strip('.,;:') for t in tokens]
-        # A test file, or an existing in-tree test seam (e.g. a scenario TU).
-        paths = [p for p in paths if p and (is_test(p) or matches(p, seam_add_globs))]
+        # A test file, or an in-tree test seam the host declares in
+        # covered_seam_globs (e.g. a scenario TU: product code that exists to
+        # drive and assert). A seam this PR changes is not prior coverage —
+        # it is part of the change (a file cannot vouch for itself).
+        paths = [p for p in paths if p and (is_test(p) or matches(p, covered_seam_globs))]
         if not paths:
-            verdict(False, "`test-first: covered` names no test file matching %s." % ", ".join(test_globs + seam_add_globs))
+            verdict(False, "`test-first: covered` names no test file matching %s." % ", ".join(test_globs + covered_seam_globs))
+        self_cited = [p for p in paths if not is_test(p) and p in changed]
+        if self_cited:
+            verdict(False, "`test-first: covered` cites a test seam this PR itself changes, which is part of "
+                    "the change, not prior coverage: %s." % ", ".join(self_cited))
         # A covering test is a FILE that existed before the change and still
         # exists after it — not a directory, not a test this PR adds or deletes.
         bad = [p for p in paths if kind_at(mb, p) != "blob" or kind_at(head_sha, p) != "blob"]
@@ -235,32 +241,19 @@ def main():
     status = [ln.split("\t", 1) for ln in
               git("diff-tree", "--no-commit-id", "--name-status", "--no-renames", "-r", sha).splitlines()
               if "\t" in ln]
-    # What a characterization commit may touch:
-    #   * test paths: added or modified;
-    #   * an in-tree test seam the host declares: a NEW file matching
-    #     seam_add_globs (e.g. a new scenario TU, compiled into the product but
-    #     existing only to drive and assert), and an edit to seam_edit_globs
-    #     (e.g. the one-line scenario registry entry). An EDIT to an existing
-    #     seam file is a product change: existing scenarios carry real,
-    #     reachable behaviour (path confinement, config repair);
-    #   * any non-product file (a driver script, a CMake list, a CI lane);
-    #   * nothing deleted, and no other product file.
-    # It must add or modify at least one test file or new seam.
-    def allowed(st, p):
-        if st.startswith("D"):
-            return False
-        if is_test(p):
-            return True
-        if not is_product(p):
-            return True
-        return ((st.startswith("A") and matches(p, seam_add_globs))
-                or matches(p, seam_edit_globs))
-    rejected = [p for st, p in status if not allowed(st, p)]
-    evidence = [p for st, p in status if st[:1] in ("A", "M")
-                and (is_test(p) or (st.startswith("A") and matches(p, seam_add_globs)))]
+    # A characterization commit adds or modifies tests and deletes nothing. It
+    # may also touch non-product files (a driver script, a test CMake list): a
+    # non-product edit is never ordering-gated anywhere in the PR, so allowing
+    # it here opens nothing. It may NOT touch any product file — not even a
+    # new test seam such as a scenario: git cannot tell a new seam from a
+    # behaviour change hidden in it (a copy of a scenario minus its path
+    # confinement, a repointed registry entry). A new scenario ships as its own
+    # PR first and is then cited with `covered`.
+    rejected = [p for st, p in status if st.startswith("D") or (is_product(p))]
+    evidence = [p for st, p in status if st[:1] in ("A", "M") and is_test(p)]
     if rejected or not evidence:
-        verdict(False, "characterization commit %s must only add or modify tests (or add a new test "
-                "seam), touching no other product file and deleting nothing%s." % (sha[:12],
+        verdict(False, "characterization commit %s must only add or modify tests (plus non-product files), "
+                "touching no product file and deleting nothing%s." % (sha[:12],
                 (": " + ", ".join(rejected[:3])) if rejected else ""))
     late = []
     for c in range_commits:
@@ -273,9 +266,7 @@ def main():
             files = git("diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", c).splitlines()
         if not any(is_product(p) for p in files if p):
             continue
-        if c == sha:
-            continue  # its own seam files were vetted above
-        if subprocess.run(["git", "merge-base", "--is-ancestor", sha, c]).returncode != 0:
+        if c == sha or subprocess.run(["git", "merge-base", "--is-ancestor", sha, c]).returncode != 0:
             late.append(c[:12])
     if late:
         verdict(False, "characterization commit %s does not precede the product change(s) in %s — "
@@ -308,7 +299,7 @@ run_selftest() {
         echo 'int f(){return 1;}' > src/f.cpp
         echo 'old' > tests/old_test.cpp
         mkdir -p src/scen && echo 'old seam' > src/scen/OldScenario.cpp && echo 'reg' > src/scen/Registry.cpp
-        printf '{"coverage":{"test_first":{"product_globs":["src/*"],"test_globs":["tests/*"],"seam_add_globs":["src/scen/*Scenario.cpp"],"seam_edit_globs":["src/scen/Registry.cpp"],"blocking":true}}}' > cfg.json
+        printf '{"coverage":{"test_first":{"product_globs":["src/*"],"test_globs":["tests/*"],"covered_seam_globs":["src/scen/*Scenario.cpp"],"blocking":true}}}' > cfg.json
         git add -A && git commit -qm base
         git checkout -qb feat
         echo 'pin' > tests/f_test.cpp && git add -A && git commit -qm 'test(characterize): f'
@@ -320,12 +311,21 @@ run_selftest() {
         git rm -q tests/old_test.cpp && mkdir -p tests && echo 'weaker' > tests/new_test.cpp && git add -A && git commit -qm 'test: swap the pin'
         echo 'int f(){return 4;}' > src/f.cpp && git add -A && git commit -qm 'fix: f unpinned'
         git checkout -qb seam develop
-        mkdir -p scripts && echo 'drive' > scripts/test-new.sh && echo 'new seam' > src/scen/NewScenario.cpp
-        echo 'reg new' >> src/scen/Registry.cpp && git add -A && git commit -qm 'test(characterize): new scenario'
+        mkdir -p scripts && echo 'drive' > scripts/test-new.sh && echo 'pin' > tests/n_test.cpp
+        echo 'new seam' > src/scen/NewScenario.cpp && git add -A && git commit -qm 'test(characterize): with a new scenario'
         echo 'int f(){return 6;}' > src/f.cpp && git add -A && git commit -qm 'fix: f after seam'
-        git checkout -qb seamedit develop
-        echo 'loosened' >> src/scen/OldScenario.cpp && echo 'pin' > tests/e_test.cpp && git add -A && git commit -qm 'test: edit existing scenario'
-        echo 'int f(){return 7;}' > src/f.cpp && git add -A && git commit -qm 'fix: f after edit'
+        git checkout -qb drv develop
+        mkdir -p scripts && echo 'drive' > scripts/test-d.sh && echo 'pin' > tests/d_test.cpp && git add -A && git commit -qm 'test(characterize): test + driver'
+        echo 'int f(){return 7;}' > src/f.cpp && git add -A && git commit -qm 'fix: f after driver'
+        git checkout -qb rmdoc develop
+        echo 'doc' > notes.md && git add -A && git commit -qm 'docs'
+        git rm -q notes.md && echo 'pin' > tests/r_test.cpp && git add -A && git commit -qm 'test(characterize): pin + drop a doc'
+        echo 'int f(){return 8;}' > src/f.cpp && git add -A && git commit -qm 'fix: f after rm'
+        git checkout -qb noevid develop
+        mkdir -p scripts && echo 'drive' > scripts/test-only.sh && git add -A && git commit -qm 'test: a driver, no test'
+        echo 'int f(){return 9;}' > src/f.cpp && git add -A && git commit -qm 'fix: f with no pin'
+        git checkout -qb selfcite develop
+        echo 'loosened' >> src/scen/OldScenario.cpp && git add -A && git commit -qm 'fix: change the scenario'
         git checkout -qb sync develop
         echo 'doc' > notes.md && git add -A && git commit -qm 'docs: plan'
         git checkout -q develop && echo 'int g(){return 0;}' > src/g.cpp && git add -A && git commit -qm 'develop moves'
@@ -336,7 +336,7 @@ run_selftest() {
     # `set -e` is inert inside a subshell guarded by `||`, so prove every
     # fixture branch got its full history rather than trusting the chain.
     local b n
-    for b in feat:3 late:3 del:3 seam:3 seamedit:3 sync:6; do
+    for b in feat:3 late:3 del:3 seam:3 drv:3 rmdoc:4 noevid:3 selfcite:2 sync:6; do
         n="$(git -C "$tmp" rev-list --count "${b%%:*}" 2>/dev/null || echo 0)"
         [ "$n" -ge "${b##*:}" ] || { echo "check-test-first selftest: fixture branch ${b%%:*} incomplete ($n commits)" >&2; return 2; }
     done
@@ -346,7 +346,9 @@ run_selftest() {
     local delsha; delsha="$(git -C "$tmp" rev-parse del~1)"
     local syncchar; syncchar="$(git -C "$tmp" rev-parse sync~1)"
     local seamsha; seamsha="$(git -C "$tmp" rev-parse seam~1)"
-    local editsha; editsha="$(git -C "$tmp" rev-parse seamedit~1)"
+    local drvsha; drvsha="$(git -C "$tmp" rev-parse drv~1)"
+    local rmsha; rmsha="$(git -C "$tmp" rev-parse rmdoc~1)"
+    local noevsha; noevsha="$(git -C "$tmp" rev-parse noevid~1)"
     local head_ref=feat
 
     expect() {  # <want-rc> <label> <body>
@@ -369,10 +371,18 @@ run_selftest() {
     head_ref=del
     expect 1 "a characterization commit that deletes a test fails, even beside an added one" "test-first: characterization $delsha — x"
     head_ref=seam
-    expect 0 "a NEW seam (scenario) + registry edit + driver script is characterization" "test-first: characterization $seamsha — new scenario"
-    head_ref=seamedit
-    expect 1 "editing an EXISTING seam file is a product change, not characterization" "test-first: characterization $editsha — x"
-    expect 0 "an existing seam file is valid covering evidence" "test-first: covered — src/scen/OldScenario.cpp"
+    expect 1 "a characterization commit that adds a new scenario (product) fails" "test-first: characterization $seamsha — x"
+    head_ref=drv
+    expect 0 "tests plus a non-product driver script is characterization" "test-first: characterization $drvsha — pins f"
+    head_ref=rmdoc
+    expect 1 "a characterization commit that deletes even a non-product file fails" "test-first: characterization $rmsha — x"
+    head_ref=noevid
+    expect 1 "a characterization commit with no test file (driver only) fails" "test-first: characterization $noevsha — x"
+    head_ref=feat
+    expect 0 "an existing, unchanged scenario is valid covering evidence" "test-first: covered — src/scen/OldScenario.cpp"
+    expect 1 "a product file outside covered_seam_globs is not covering evidence" "test-first: covered — src/scen/Registry.cpp"
+    head_ref=selfcite
+    expect 1 "a scenario the PR itself changes cannot cite itself as coverage" "test-first: covered — src/scen/OldScenario.cpp"
     head_ref=sync
     expect 0 "a sync merge from the base before the tests is not a product change" "test-first: characterization $syncchar — pins f"
     head_ref=feat
@@ -388,7 +398,7 @@ run_selftest() {
     printf 'nothing' > "$tmp/body.md"
     out="$(cd "$tmp" && _run develop feat "$tmp/body.md" "$tmp/warn.json" 2>&1)" && st=0 || st=$?
     case "$st:$out" in 0:*"::warning title=test-first::"*) ;; *) echo "selftest FAIL: missing line only WARNs when not blocking — rc=$st: $out" >&2; rc=1 ;; esac
-    if [ "$rc" -eq 0 ]; then echo "check-test-first --selftest: PASS (17/17)"; fi
+    if [ "$rc" -eq 0 ]; then echo "check-test-first --selftest: PASS (21/21)"; fi
     return "$rc"
 }
 
