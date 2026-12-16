@@ -308,7 +308,11 @@ _plan_lock_gate_main() {
   changed="$(mktemp 2>/dev/null)" || { echo "::error::plan-lock-gate: mktemp failed; cannot hold the changed-file list."; exit 1; }
   # shellcheck disable=SC2064  # expand now: $changed is local to this function
   trap "rm -f '$changed'" EXIT
-  if ! git -c core.quotePath=false diff -z --name-only "origin/${base}...HEAD" > "$changed" 2>/dev/null; then
+  # --no-renames: a rename is a write to BOTH paths, so both are judged — with
+  # rename detection on, git lists only the new side and a file moved out of a
+  # locked path passed. The merge gate's re-check matches this by adding each
+  # renamed file's previous_filename.
+  if ! git -c core.quotePath=false diff -z --no-renames --name-only "origin/${base}...HEAD" > "$changed" 2>/dev/null; then
     echo "::error::plan-lock-gate: 'git diff origin/${base}...HEAD' failed."
     exit 1
   fi
