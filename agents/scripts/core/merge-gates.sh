@@ -450,6 +450,8 @@ _mg_planlock_recheck_detail() {
         # shellcheck source=agents/scripts/core/plan-lock-gate.sh
         . "$SCRIPT_DIR/plan-lock-gate.sh" 2>/dev/null || { printf 'unknown (plan-lock-gate.sh unreadable)\nunknown\n'; exit 0; }
         command -v plan_lock_gate_decide >/dev/null 2>&1 || { printf 'unknown (plan_lock_gate_decide missing)\nunknown\n'; exit 0; }
+        # Newline mode: gh prints a non-ASCII name git-C-quoted, and the
+        # decision unquotes such a line (a malformed one is undetermined).
         decided="$(printf '%s\n' "$changed" | plan_lock_gate_decide "$head_ref" 2>/dev/null)" && decide_rc=0 || decide_rc=$?
         if [ "$decide_rc" -ne 0 ]; then
             echo collides

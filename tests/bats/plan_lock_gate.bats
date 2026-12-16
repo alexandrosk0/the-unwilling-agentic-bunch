@@ -70,7 +70,7 @@ run_decide() { # $1 = head ref, $2 = newline-separated changed paths
     # Unlike Layers A/B (advisory, fail-open), the Layer C hard net must red on
     # an unverifiable lock state, not silently pass. Force rc=2 via a stub.
     run bash -c ". '$LIB' >/dev/null 2>&1; . '$GATE' >/dev/null 2>&1
-        ltc_covering_slug() { return 2; }
+        ltc_covering_slugs() { return 2; }
         printf 'Source/Core/src/Sync/Foo.cpp\n' | plan_lock_gate_decide my-feature"
     [ "$status" -eq 1 ]
     [[ "$output" == *"undetermined"* ]]
@@ -159,7 +159,7 @@ three_locks() {
     # The infra line must precede the per-lock lines: with 8+ locks they would
     # push it past GitHub's 10-per-step cap and the red would read as stale.
     run bash -c ". '$LIB' >/dev/null 2>&1; . '$GATE' >/dev/null 2>&1
-        ltc_covering_slug() { case \"\$1\" in u*) return 2 ;; *) printf 'lock-%s' \"\${1%%.*}\"; return 0 ;; esac; }
+        ltc_covering_slugs() { case \"\$1\" in u*) return 2 ;; *) printf 'lock-%s' \"\${1%%.*}\"; return 0 ;; esac; }
         printf '%s\n' a.cpp b.cpp c.cpp d.cpp e.cpp f.cpp g.cpp h.cpp i.cpp u1.cpp | plan_lock_gate_decide my-feature"
     [ "$status" -eq 1 ]
     [ "$(grep -c '^::error' <<<"$output")" -eq 11 ]
@@ -170,7 +170,7 @@ three_locks() {
 
 @test "decide: every undetermined file folds into ONE infrastructure line" {
     run bash -c ". '$LIB' >/dev/null 2>&1; . '$GATE' >/dev/null 2>&1
-        ltc_covering_slug() { return 2; }
+        ltc_covering_slugs() { return 2; }
         for i in \$(seq 1 12); do printf 'f%s.cpp\n' \"\$i\"; done | plan_lock_gate_decide my-feature"
     [ "$status" -eq 1 ]
     [ "$(grep -c '^::error' <<<"$output")" -eq 1 ]
@@ -221,7 +221,7 @@ three_locks() {
     [[ "$output" == *"overlaps the write set"* ]]
     [ "$(grep -ciE "$re" <<<"$output")" -eq 0 ]
     run bash -c ". '$LIB' >/dev/null 2>&1; . '$GATE' >/dev/null 2>&1
-        ltc_covering_slug() { return 2; }
+        ltc_covering_slugs() { return 2; }
         printf 'Source/Core/src/Sync/Foo.cpp\n' | plan_lock_gate_decide my-feature"
     [ "$status" -eq 1 ]
     grep -qiE "$re" <<<"$output"
@@ -293,7 +293,7 @@ run_decide_nul() { # $1 = head ref, $2.. = changed paths
     [[ "$(sed -n 3p <<<"$output")" == *"(docs/plans/INDEX.md) — each overlaps the write set of plan-lock 'zeta-lock', held by"* ]]
     grep -qx '### plan-lock `alpha-lock` (held by a different branch)' "$sum"
     grep -qx '### plan-lock `zeta-lock` (held by a different branch)' "$sum"
-    [ "$(grep -cx '- `docs/plans/INDEX.md`' "$sum")" -eq 2 ]
+    [ "$(grep -cxF -- '- `docs/plans/INDEX.md`' "$sum")" -eq 2 ]
     rm -f "$sum"
     # The readers' parser needs a disposition per slug: naming one is refused.
     local set

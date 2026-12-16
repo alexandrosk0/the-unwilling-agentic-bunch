@@ -2664,7 +2664,7 @@ planlock_n_lock_rows() {
     local f
     export MERGE_GATES_STUB_PR_DIFF="fail"
     MERGE_GATES_STUB_PLANLOCK_ANNOTATIONS="$( ( . "$SCRIPTS_DIR/plan-lock-gate.sh" >/dev/null 2>&1
-        ltc_covering_slug() { return 2; }
+        ltc_covering_slugs() { return 2; }
         for i in $(seq 1 12); do printf 'docs/f%s.md\n' "$i"; done | plan_lock_gate_decide my-feature || true ) \
         | sed 's/^::error::\(plan-lock-gate:\)/\1/')"
     export MERGE_GATES_STUB_PLANLOCK_ANNOTATIONS

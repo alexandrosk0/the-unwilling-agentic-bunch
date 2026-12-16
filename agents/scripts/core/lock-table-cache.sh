@@ -21,7 +21,7 @@
 #                          net). On a sibling's DEATH it over-reports for <=TTL
 #                          (a now-solo agent stays gated on un-seeded paths for a
 #                          bounded window) — self-heals at the next TTL/seed.
-#   - ltc_covering_slug  : exit 2 = UNDETERMINED (table unavailable) so the
+#   - ltc_covering_slug(s): exit 2 = UNDETERMINED (table unavailable) so the
 #                          caller fails OPEN (allow); exit 1 = table available,
 #                          no covering lock (caller may deny under contention);
 #                          exit 0 = covered (slug on stdout).
@@ -30,8 +30,8 @@
 # every real lock is owner=orchestrator, so an owner check is a no-op). See
 # docs/plans/plan-lock-enforcement.md § Approach (identity note).
 #
-# Public functions: ltc_sibling_count, ltc_covering_slug, ltc_lock_rows,
-# ltc_lock_table_json, ltc_invalidate_table, ltc_unresolved_add,
+# Public functions: ltc_sibling_count, ltc_covering_slug, ltc_covering_slugs,
+# ltc_lock_rows, ltc_lock_table_json, ltc_invalidate_table, ltc_unresolved_add,
 # ltc_unresolved_get, ltc_unresolved_repin, ltc_unresolved_drop. `_ltc_*` names
 # are internal.
 #
@@ -257,9 +257,16 @@ ltc_lock_rows() {
 # (bias-to-allow; the stale sweep ages it out). A stale-cutoff (B/C) skips locks
 # older than it; Layer A passes none so its own seed always covers (no
 # self-denial of long-running work — the F3 nuance).
-# exit 0 covered (slug on stdout) | 1 not covered | 2 undetermined (fail-open).
-ltc_covering_slug() {
-  local path="$1" mode="$2" mybr="$3" cutoff="${4:-}" want="${5:-}" rows
+# exit 0 covered | 1 not covered | 2 undetermined (fail-open).
+#   ltc_covering_slug  prints the FIRST covering lock's slug (table order) —
+#                      enough for an allow/deny and a message naming a lock.
+#   ltc_covering_slugs prints EVERY covering lock's slug, one per line, sorted
+#                      (C locale) and de-duplicated. A file two locks cover
+#                      crosses both, so anything that asks for one disposition
+#                      per crossed lock (the Layer C gate) must read this one.
+# Both run the one matcher (_ltc_cover), so they never disagree on coverage.
+_ltc_cover() { # $1 = first|all, then ltc_covering_slug's arguments
+  local want_all="$1" path="$2" mode="$3" mybr="$4" cutoff="${5:-}" want="${6:-}" rows found=""
   rows="$(ltc_lock_rows)" || return 2
   path="$(_ltc_norm_path "$path")"
   [ -n "$path" ] || return 1
@@ -276,15 +283,25 @@ ltc_covering_slug() {
       case "$ep" in ''|*[!0-9]*) : ;; *) [ "$ep" -ge "$cutoff" ] || continue ;; esac
     fi
     lp="$(_ltc_norm_path "$lp")"
-    if [ "$path" = "$lp" ]; then printf '%s' "$slug"; return 0; fi
-    case "$lp" in
-      */) case "$path/" in "$lp"*) printf '%s' "$slug"; return 0 ;; esac ;;
-    esac
+    if [ "$path" = "$lp" ]; then
+      :
+    else
+      case "$lp" in
+        */) case "$path/" in "$lp"*) ;; *) continue ;; esac ;;
+        *) continue ;;
+      esac
+    fi
+    [ "$want_all" = all ] || { printf '%s' "$slug"; return 0; }
+    found="${found}${slug}"$'\n'
   done <<LTC_ROWS
 $rows
 LTC_ROWS
-  return 1
+  [ -n "$found" ] || return 1
+  printf '%s' "$found" | LC_ALL=C sort -u
+  return 0
 }
+ltc_covering_slug()  { _ltc_cover first "$@"; }
+ltc_covering_slugs() { _ltc_cover all "$@"; }
 
 # --- repo-global sibling count (~15s cache) ----------------------------------
 # Distinct live session_ids across EVERY worktree's registry, minus own. NOT a
