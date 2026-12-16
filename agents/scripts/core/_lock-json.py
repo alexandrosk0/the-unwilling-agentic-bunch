@@ -47,8 +47,21 @@ import sys
 # streams only, and this module still tolerates ancient interpreters (the
 # print_function import above), so anything older degrades to the shell-side CR
 # strip in `_ltc_norm_path` (kept as defence in depth).
+#
+# Encoding: lock paths are repo-relative git paths, i.e. UTF-8 bytes, and the
+# bash side matches them byte for byte against `git diff -z` names. The default
+# text encoding is the locale's (the ANSI code page on Windows, e.g. cp1252):
+# a \u-escaped write_set path then came out as \xe9 instead of \303\251 and
+# matched nothing, and a UTF-8 byte cp1252 cannot decode (0x81 in U+00C1)
+# raised inside json.load, which lock-rows swallows, so EVERY lock vanished.
+# So stdin, stdout and the write-set file are UTF-8 whatever the platform, with
+# surrogateescape: a byte that is not valid UTF-8 survives as a lone surrogate
+# (JSON-escaped on output) and is written back out as that same byte.
+_IO_ENCODING = "utf-8"
+_IO_ERRORS = "surrogateescape"
 try:
-    sys.stdout.reconfigure(newline="\n")
+    sys.stdout.reconfigure(encoding=_IO_ENCODING, errors=_IO_ERRORS, newline="\n")
+    sys.stdin.reconfigure(encoding=_IO_ENCODING, errors=_IO_ERRORS)
 except (AttributeError, ValueError, OSError):
     pass
 
@@ -67,7 +80,7 @@ def build_claim():
         print("build-claim: SLUG and WS_FILE env vars required", file=sys.stderr)
         sys.exit(2)
     paths = []
-    with open(ws_path) as f:
+    with open(ws_path, encoding=_IO_ENCODING, errors=_IO_ERRORS) as f:
         for raw in f:
             line = raw.strip()
             if not line or line.startswith("#"):

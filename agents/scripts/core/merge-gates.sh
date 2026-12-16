@@ -431,18 +431,22 @@ _mg_planlock_recheck_detail() {
         # base64-encoded so no byte of it is lost on the way: not from `gh pr
         # diff --name-only`, which parses `diff --git` headers and cuts a name
         # holding " b/" ('src/a b/x.cpp' -> 'x.cpp') and C-quotes a non-ASCII
-        # one, so a crossed lock could drop out of the slug set. Only the new
-        # side of a rename is listed, as in the gate's own `git diff`.
+        # one, so a crossed lock could drop out of the slug set. A RENAMED
+        # file contributes both sides (its previous_filename too), as the
+        # gate's own `git diff --no-renames` does; a copy's untouched source
+        # is not a changed file there, so it is not one here either. One line
+        # per file entry: its name(s), each base64, space-joined (base64 holds
+        # no space), so the cap below counts entries, not names.
         changed="$(gh api "repos/${owner}/${repo}/pulls/${pr}/files?per_page=100" --paginate \
-            --jq '.[] | .filename | @base64' 2>/dev/null)" \
+            --jq '.[] | [.filename, (if .status == "renamed" then (.previous_filename // empty) else empty end)] | map(@base64) | join(" ")' 2>/dev/null)" \
             || { printf 'unknown (PR file list unavailable)\nunknown\n'; exit 0; }
         [ -n "$changed" ] || { printf 'unknown (PR file list empty)\nunknown\n'; exit 0; }
-        # The endpoint ends quietly at 3000 names, so a list that long may be
+        # The endpoint ends quietly at 3000 file entries, so a list that long may be
         # cut: a locked file past it would drop out of a "complete" slug set.
         # Fail closed to unknown (the red run's annotations fill in) instead.
         nnames="$(printf '%s\n' "$changed" | grep -c .)"
         [ "$nnames" -lt 3000 ] \
-            || { printf "unknown (PR file list has %s names, the files API's cap, so it may be truncated)\nunknown\n" "$nnames"; exit 0; }
+            || { printf "unknown (PR file list has %s file entries, the files API's cap, so it may be truncated)\nunknown\n" "$nnames"; exit 0; }
         # The lock table is read through the HOST checkout (locks-show.sh
         # fetches refs/locks/* into the checkout it runs in), resolved the way
         # plan-lock-gate.sh's own entry point resolves it — but from the remote
@@ -468,10 +472,11 @@ _mg_planlock_recheck_detail() {
         # shellcheck disable=SC2064  # expand now; this subshell's own EXIT
         trap "rm -f '$names'" EXIT
         undecodable=0
-        while IFS= read -r enc; do
-            [ -n "$enc" ] || continue
-            printf '%s' "$enc" | base64 -d 2>/dev/null || { undecodable=1; break; }
-            printf '\0'
+        while IFS= read -r entry; do
+            for enc in $entry; do   # split on the joining spaces only (base64: no glob chars)
+                printf '%s' "$enc" | base64 -d 2>/dev/null || { undecodable=1; break 2; }
+                printf '\0'
+            done
         done <<< "$changed" > "$names"
         [ "$undecodable" -eq 0 ] || { printf 'unknown (PR file list undecodable)\nunknown\n'; exit 0; }
         decided="$(plan_lock_gate_decide "$head_ref" "" nul < "$names" 2>/dev/null)" && decide_rc=0 || decide_rc=$?

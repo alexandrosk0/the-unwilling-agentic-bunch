@@ -414,3 +414,66 @@ planlock_repo_teardown() { rm -rf "$PROJ" 2>/dev/null || true; }
     [[ "$output" == *"(docs/with space.md)"* ]]
     planlock_repo_teardown
 }
+
+@test "main: a rename OUT of a locked path reds (the old side is a write to the lock)" {
+    planlock_repo
+    ( cd "$PROJ" && mkdir -p Source/L && echo body > Source/L/a.cpp && git add -A && git commit -qm locked )
+    git -C "$PROJ" update-ref refs/remotes/origin/develop develop
+    printf 'feat/other\t%s\tl-lock\tSource/L/\n' "$(date -u +%s)" > "$ROWS"
+    ( cd "$PROJ" && git checkout -q -b my-feature && mkdir -p Source/free \
+        && git mv Source/L/a.cpp Source/free/a.cpp && git commit -qm move-out )
+    run bash -c "cd '$PROJ' && PLAN_LOCK_BASE_REF=develop PLAN_LOCK_HEAD_REF=my-feature LTC_ROWS_OVERRIDE='$ROWS' bash '$GATE'"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"plan-lock-slugs: 1 [l-lock]"* ]]
+    [[ "$output" == *"(Source/L/a.cpp)"* ]]
+    planlock_repo_teardown
+}
+
+@test "main: a rename INTO a locked path reds" {
+    planlock_repo
+    ( cd "$PROJ" && mkdir -p Source/free && echo body > Source/free/b.cpp && git add -A && git commit -qm free )
+    git -C "$PROJ" update-ref refs/remotes/origin/develop develop
+    printf 'feat/other\t%s\tl-lock\tSource/L/\n' "$(date -u +%s)" > "$ROWS"
+    ( cd "$PROJ" && git checkout -q -b my-feature && mkdir -p Source/L \
+        && git mv Source/free/b.cpp Source/L/b.cpp && git commit -qm move-in )
+    run bash -c "cd '$PROJ' && PLAN_LOCK_BASE_REF=develop PLAN_LOCK_HEAD_REF=my-feature LTC_ROWS_OVERRIDE='$ROWS' bash '$GATE'"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"plan-lock-slugs: 1 [l-lock]"* ]]
+    [[ "$output" == *"(Source/L/b.cpp)"* ]]
+    planlock_repo_teardown
+}
+
+# ---- _lock-json.py encoding: lock paths stay UTF-8 bytes whatever the
+# interpreter's default encoding (Windows: the ANSI code page) ---------------
+
+LOCK_JSON() { printf '%s' "$REPO_ROOT/agents/scripts/core/_lock-json.py"; }
+
+@test "_lock-json lock-rows: a JSON-escaped non-ASCII path is emitted as UTF-8 on a cp1252 stdout" {
+    # build-claim stores write_set paths \u-escaped; on cp1252 they came out
+    # as \xe9, which never matches git's UTF-8 name.
+    local out
+    out="$(printf '[{"branch":"b","slug":"s","started":"2026-01-01T00:00:00Z","write_set":["docs/\\u00e9.md"]}]' \
+        | PYTHONIOENCODING=cp1252 python3 "$(LOCK_JSON)" lock-rows | cut -f4)"
+    [ "$out" = $'docs/\303\251.md' ]
+}
+
+@test "_lock-json lock-rows: raw UTF-8 input a cp1252 decoder rejects still yields its rows" {
+    # U+00C1 is C3 81 in UTF-8; 0x81 is undefined in cp1252, so decoding stdin
+    # with it raised and the whole table came back empty (every lock gone).
+    local out
+    out="$(printf '[{"branch":"b","slug":"s","started":"2026-01-01T00:00:00Z","write_set":["docs/\303\201.md","x.md"]}]' \
+        | PYTHONIOENCODING=cp1252 python3 "$(LOCK_JSON)" lock-rows | cut -f4)"
+    [ "$out" = $'docs/\303\201.md\nx.md' ]
+}
+
+@test "_lock-json build-claim: a UTF-8 write-set file reads under a non-UTF-8 locale, and odd bytes round-trip" {
+    local ws json out
+    ws="$(mktemp)"
+    printf 'docs/\303\251.md\nraw/\377.md\n' > "$ws"
+    json="$(env PYTHONUTF8=0 PYTHONCOERCECLOCALE=0 PYTHONIOENCODING= LC_ALL=POSIX \
+        SLUG=s BRANCH=b WS_FILE="$ws" python3 "$(LOCK_JSON)" build-claim)"
+    rm -f "$ws"
+    out="$(printf '[%s]' "$json" | env PYTHONUTF8=0 PYTHONCOERCECLOCALE=0 PYTHONIOENCODING= LC_ALL=POSIX \
+        python3 "$(LOCK_JSON)" lock-rows | cut -f4)"
+    [ "$out" = $'docs/\303\251.md\nraw/\377.md' ]
+}

@@ -152,16 +152,22 @@ case "$1" in
                     _prev="$_a"
                 done
                 case "$_filter" in
-                    *'.filename | @base64'*)
+                    *@tsv*) ;;   # the plan CI-proof gate's list (below)
+                    *.filename*@base64*)
                         # The stale-red Plan-lock re-check's changed-file list:
                         # MERGE_GATES_STUB_PR_DIFF, one true name per line
-                        # (unset/empty -> []; "fail" -> error).
+                        # (unset/empty -> []; "fail" -> error), plus
+                        # MERGE_GATES_STUB_PR_RENAMES, one "old<TAB>new[<TAB>status]"
+                        # per line, served as {filename: new, previous_filename:
+                        # old, status: status (default "renamed")}.
                         [ "${MERGE_GATES_STUB_PR_DIFF:-}" = fail ] && { echo "gh: stub pr files error" >&2; exit 1; }
-                        if [ -n "${MERGE_GATES_STUB_PR_DIFF:-}" ]; then
-                            printf '%s\n' "$MERGE_GATES_STUB_PR_DIFF" | jq -R . | jq -s 'map({filename: .})'
-                        else
-                            printf '[]'
-                        fi | "${MERGE_GATES_STUB_JQ:-jq}" -r "$_filter"; exit $? ;;
+                        {
+                            [ -z "${MERGE_GATES_STUB_PR_DIFF:-}" ] \
+                                || printf '%s\n' "$MERGE_GATES_STUB_PR_DIFF" | jq -R '{filename: .}'
+                            [ -z "${MERGE_GATES_STUB_PR_RENAMES:-}" ] \
+                                || printf '%s\n' "$MERGE_GATES_STUB_PR_RENAMES" \
+                                    | jq -R 'split("\t") | {status: (.[2] // "renamed"), previous_filename: .[0], filename: .[1]}'
+                        } | jq -s . | "${MERGE_GATES_STUB_JQ:-jq}" -r "$_filter"; exit $? ;;
                 esac
                 [ "${MERGE_GATES_STUB_PR_FILES_JSON:-}" = fail ] && { echo "gh: stub pr files error" >&2; exit 1; }
                 printf '%s' "${MERGE_GATES_STUB_PR_FILES_JSON:-[]}" | "${MERGE_GATES_STUB_JQ:-jq}" -r "$_filter"; exit $?
@@ -2340,6 +2346,49 @@ planlock_two_lock_rows() {
     rm -f "$f"
 }
 
+@test "plan-lock slugs: a rename OUT of a locked path still collides in the re-check (previous_filename counts)" {
+    # The CI gate judges both sides of a rename; the re-check must too, or a
+    # live collision on the old path reads as stale and the lock drops out of
+    # the slug set.
+    local f rows="$BATS_TEST_TMPDIR/lock-rows" t
+    t="$(date -u +%s)"
+    printf 'claude/a\t%s\told-lock\tsrc/locked/\nclaude/b\t%s\tdocs-lock\tdocs/y.md\n' "$t" "$t" > "$rows"
+    export LTC_ROWS_OVERRIDE="$rows"
+    export MERGE_GATES_STUB_PR_DIFF="docs/y.md"
+    export MERGE_GATES_STUB_PR_RENAMES=$'src/locked/a.cpp\tsrc/free/a.cpp'
+    f="$(planlock_waived_fixture docs-lock)"
+    set_fixture "$f"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"no plan-lock-disposition names the colliding lock slug(s): old-lock."* ]]
+    rm -f "$f"
+}
+
+@test "plan-lock re-check: a COPY's source is not a changed file (only a rename's previous_filename counts)" {
+    # git diff --no-renames lists a copy's new path only; the re-check must not
+    # add the untouched source, or it asks for a disposition the gate never did.
+    local rows="$BATS_TEST_TMPDIR/lock-rows"
+    printf 'claude/a\t%s\tsrc-lock\tsrc/locked/\n' "$(date -u +%s)" > "$rows"
+    export LTC_ROWS_OVERRIDE="$rows"
+    export MERGE_GATES_STUB_PR_RENAMES=$'src/locked/a.cpp\tsrc/free/a.cpp\tcopied'
+    run _mg_planlock_recheck_detail org repo 1 my-feature abc123
+    [ "$(sed -n 2p <<<"$output")" = "complete" ]
+}
+
+@test "plan-lock re-check: the 3000 cap counts file ENTRIES, so 2999 entries with renames (3998 names) stay complete" {
+    local rows="$BATS_TEST_TMPDIR/lock-rows"
+    printf 'claude/a\t%s\tsrc-lock\tsrc/\n' "$(date -u +%s)" > "$rows"
+    export LTC_ROWS_OVERRIDE="$rows"
+    MERGE_GATES_STUB_PR_DIFF="$(seq -f 'docs/f%g.md' 1 2000)"
+    MERGE_GATES_STUB_PR_RENAMES="$(seq -f 'old/g%g.md' 1 999 | sed 's#.*#&\tnew/&#')"
+    export MERGE_GATES_STUB_PR_DIFF MERGE_GATES_STUB_PR_RENAMES
+    run _mg_planlock_recheck_detail org repo 1 my-feature abc123
+    [[ "$(sed -n 1p <<<"$output")" != unknown* ]]
+    MERGE_GATES_STUB_PR_RENAMES="$(seq -f 'old/g%g.md' 1 1000 | sed 's#.*#&\tnew/&#')"
+    run _mg_planlock_recheck_detail org repo 1 my-feature abc123
+    [[ "$(sed -n 1p <<<"$output")" == "unknown (PR file list has 3000 file entries"* ]]
+}
+
 @test "plan-lock re-check: a file list at the files API's 3000 cap may be truncated -> unknown, never a short complete set" {
     # pulls/<n>/files stops at 3000 names with no error, so a locked file past
     # it would vanish from the re-check's "complete" slug set.
@@ -2350,7 +2399,7 @@ planlock_two_lock_rows() {
     export MERGE_GATES_STUB_PR_DIFF
     run _mg_planlock_recheck_detail org repo 1 my-feature abc123
     [ "$status" -eq 0 ]
-    [[ "$(sed -n 1p <<<"$output")" == "unknown (PR file list has 3000 names, the files API's cap"* ]]
+    [[ "$(sed -n 1p <<<"$output")" == "unknown (PR file list has 3000 file entries, the files API's cap"* ]]
     [ "$(sed -n 2p <<<"$output")" = "unknown" ]
     MERGE_GATES_STUB_PR_DIFF="$(seq -f 'docs/f%g.md' 1 2999)"
     run _mg_planlock_recheck_detail org repo 1 my-feature abc123
