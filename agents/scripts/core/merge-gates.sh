@@ -427,9 +427,22 @@ _mg_planlock_recheck_detail() {
     local owner="$1" repo="$2" pr="$3" head_ref="$4" head_sha="${5:-}"
     (
         if [ -z "$owner" ] || [ -z "$repo" ] || [ -z "$head_ref" ]; then printf 'unknown (no PR head ref)\nunknown\n'; exit 0; fi
-        changed="$(gh pr diff "$pr" --repo "$owner/$repo" --name-only 2>/dev/null)" \
-            || { printf 'unknown (PR diff unavailable)\nunknown\n'; exit 0; }
-        [ -n "$changed" ] || { printf 'unknown (PR diff empty)\nunknown\n'; exit 0; }
+        # The changed names come from the PR's file list (REST), each one
+        # base64-encoded so no byte of it is lost on the way: not from `gh pr
+        # diff --name-only`, which parses `diff --git` headers and cuts a name
+        # holding " b/" ('src/a b/x.cpp' -> 'x.cpp') and C-quotes a non-ASCII
+        # one, so a crossed lock could drop out of the slug set. Only the new
+        # side of a rename is listed, as in the gate's own `git diff`.
+        changed="$(gh api "repos/${owner}/${repo}/pulls/${pr}/files?per_page=100" --paginate \
+            --jq '.[] | .filename | @base64' 2>/dev/null)" \
+            || { printf 'unknown (PR file list unavailable)\nunknown\n'; exit 0; }
+        [ -n "$changed" ] || { printf 'unknown (PR file list empty)\nunknown\n'; exit 0; }
+        # The endpoint ends quietly at 3000 names, so a list that long may be
+        # cut: a locked file past it would drop out of a "complete" slug set.
+        # Fail closed to unknown (the red run's annotations fill in) instead.
+        nnames="$(printf '%s\n' "$changed" | grep -c .)"
+        [ "$nnames" -lt 3000 ] \
+            || { printf "unknown (PR file list has %s names, the files API's cap, so it may be truncated)\nunknown\n" "$nnames"; exit 0; }
         # The lock table is read through the HOST checkout (locks-show.sh
         # fetches refs/locks/* into the checkout it runs in), resolved the way
         # plan-lock-gate.sh's own entry point resolves it — but from the remote
@@ -450,7 +463,18 @@ _mg_planlock_recheck_detail() {
         # shellcheck source=agents/scripts/core/plan-lock-gate.sh
         . "$SCRIPT_DIR/plan-lock-gate.sh" 2>/dev/null || { printf 'unknown (plan-lock-gate.sh unreadable)\nunknown\n'; exit 0; }
         command -v plan_lock_gate_decide >/dev/null 2>&1 || { printf 'unknown (plan_lock_gate_decide missing)\nunknown\n'; exit 0; }
-        decided="$(printf '%s\n' "$changed" | plan_lock_gate_decide "$head_ref" 2>/dev/null)" && decide_rc=0 || decide_rc=$?
+        # Decode into NUL-separated names and decide on them byte for byte.
+        names="$(mktemp 2>/dev/null)" || { printf 'unknown (no temp file)\nunknown\n'; exit 0; }
+        # shellcheck disable=SC2064  # expand now; this subshell's own EXIT
+        trap "rm -f '$names'" EXIT
+        undecodable=0
+        while IFS= read -r enc; do
+            [ -n "$enc" ] || continue
+            printf '%s' "$enc" | base64 -d 2>/dev/null || { undecodable=1; break; }
+            printf '\0'
+        done <<< "$changed" > "$names"
+        [ "$undecodable" -eq 0 ] || { printf 'unknown (PR file list undecodable)\nunknown\n'; exit 0; }
+        decided="$(plan_lock_gate_decide "$head_ref" "" nul < "$names" 2>/dev/null)" && decide_rc=0 || decide_rc=$?
         if [ "$decide_rc" -ne 0 ]; then
             echo collides
             printf '%s\n' "$decided" | _mg_planlock_gate_slugs recheck

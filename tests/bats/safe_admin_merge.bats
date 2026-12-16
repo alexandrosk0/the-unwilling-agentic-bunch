@@ -45,10 +45,13 @@ if [ "$1" = "pr" ] && [ "$2" = "merge" ]; then
     printf '%s\n' "$*" >> "${MERGE_SENTINEL:?}"
     exit 0
 fi
-# `gh pr diff <pr> --repo <o/r> --name-only` — the stale-red Plan-lock
-# re-check's changed-file list: $SAM_STUB_PR_DIFF (unset → no output).
+# `gh pr diff <pr> --repo <o/r> --name-only`, modelled on gh's header parse.
+# The stale-red Plan-lock re-check reads pulls/<n>/files instead, served below
+# from the same $SAM_STUB_PR_DIFF (unset → no output / []).
 if [ "$1" = "pr" ] && [ "$2" = "diff" ]; then
-    [ -n "${SAM_STUB_PR_DIFF:-}" ] && printf '%s\n' "$SAM_STUB_PR_DIFF"
+    if [ -n "${SAM_STUB_PR_DIFF:-}" ]; then   # gh keeps what follows the last " b/"
+        while IFS= read -r _n; do _h="a/$_n b/$_n"; printf '%s\n' "${_h##* b/}"; done <<< "$SAM_STUB_PR_DIFF"
+    fi
     exit 0
 fi
 # The re-check reads why the red Plan-lock run failed: its run id, then its
@@ -70,6 +73,14 @@ if [ "$1" = "api" ]; then
     done
     case "$2" in
         */pulls/*/files*)
+            case "$_filter" in
+                *'.filename | @base64'*)   # the re-check's list: $SAM_STUB_PR_DIFF, true names
+                    if [ -n "${SAM_STUB_PR_DIFF:-}" ]; then
+                        printf '%s\n' "$SAM_STUB_PR_DIFF" | jq -R . | jq -s 'map({filename: .})'
+                    else
+                        printf '[]'
+                    fi | jq -r "$_filter"; exit $? ;;
+            esac
             [ "${SAM_STUB_PR_FILES_JSON:-}" = fail ] && exit 1
             printf '%s' "${SAM_STUB_PR_FILES_JSON:-[]}" | jq -r "$_filter"; exit $? ;;
         */contents/docs/plans/*)

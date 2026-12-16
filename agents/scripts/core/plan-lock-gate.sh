@@ -72,11 +72,69 @@ _plg_list() {
   printf '%s' "$out"
 }
 
-# Decide on a changed-file list read from stdin (one repo-relative path/line).
-# return 0 = clean, 1 = red. Requires lock-table-cache.sh already sourced
-# (ltc_covering_slug) + LTC_PROJ set. $2, when non-empty, is a Markdown file
-# (the job's $GITHUB_STEP_SUMMARY) that gets the per-file detail; a failed
-# write there never changes the verdict.
+# _plg_md <text> — a path for one Markdown list line: CR/LF shown as \r / \n.
+_plg_md() {
+  local v="${1//$'\r'/\\r}"
+  printf '%s' "${v//$'\n'/\\n}"
+}
+
+# _plg_unquote <line> — undo git's C-quoting of a path, as `git diff
+# --name-only` (and `gh pr diff --name-only`) print a name holding a non-ASCII
+# byte, a control byte, '"' or '\' ("docs/\303\251.md" -> docs/é.md). Read
+# raw, such a name matched no lock and the gate passed it. A line that does not
+# both open and close with '"' is printed as is: git quotes every name holding
+# a '"', so an unquoted line is literal. rc 1 (prints nothing usable) on an
+# escape git never writes, a truncated octal or \000: the caller fails closed.
+# Byte-wise (C locale), so a multi-byte character is never split or merged.
+_plg_unquote() {
+  local LC_ALL=C
+  local s="$1" out="" c o i=0 n
+  case "$s" in \"*\") ;; *) printf '%s' "$s"; return 0 ;; esac
+  s="${s:1:${#s}-2}"
+  n="${#s}"
+  while [ "$i" -lt "$n" ]; do
+    c="${s:i:1}"; i=$((i + 1))
+    if [ "$c" != "\\" ]; then
+      [ "$c" != '"' ] || return 1   # a bare quote inside: not git's quoting
+      out+="$c"; continue
+    fi
+    [ "$i" -lt "$n" ] || return 1
+    c="${s:i:1}"; i=$((i + 1))
+    case "$c" in
+      a) out+=$'\a' ;; b) out+=$'\b' ;; t) out+=$'\t' ;; n) out+=$'\n' ;;
+      v) out+=$'\v' ;; f) out+=$'\f' ;; r) out+=$'\r' ;;
+      '"') out+='"' ;; "\\") out+="\\" ;;
+      [0123])
+        o="$c${s:i:2}"
+        case "$o" in [0123][01234567][01234567]) ;; *) return 1 ;; esac
+        [ "$o" != 000 ] || return 1
+        i=$((i + 2))
+        printf -v c '%b' "\\0$o"
+        out+="$c" ;;
+      *) return 1 ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+# Decide on a changed-file list read from stdin. return 0 = clean, 1 = red.
+# $3 picks the list's shape:
+#   nul        — NUL-terminated names, byte for byte: what both production
+#                callers feed (the CI entry point below, from `git diff -z`;
+#                merge-gates.sh's stale-red re-check, from the PR files API).
+#                Nothing is unquoted, so any name works, spaces, newlines and
+#                non-ASCII bytes included.
+#   (default)  — one name per line, e.g. plain `git diff --name-only` output;
+#                a git C-quoted line is unquoted first (_plg_unquote), and one
+#                that does not unquote cleanly is judged undetermined (fail
+#                closed), never skipped.
+# Requires lock-table-cache.sh already sourced (ltc_covering_slugs) + LTC_PROJ
+# set. $2, when non-empty, is a Markdown file (the job's $GITHUB_STEP_SUMMARY)
+# that gets the per-file detail; a failed write there never changes the verdict.
+#
+# Every lock covering a file is reported (ltc_covering_slugs), not just the
+# first: a file two locks cover crosses both, so each needs its own
+# disposition, and it is listed under each lock's line.
 #
 # Annotation shape: ONE line per lock slug, never one per file. GitHub keeps
 # at most 10 error annotations per step, and the merge actors recover the
@@ -87,26 +145,45 @@ _plg_list() {
 #      after it, so a reader that predates it classifies the red as a
 #      collision (a slug like fix-missing-x must not read as infra) yet takes
 #      no slug from it;
-#   2. one infrastructure line for every file the lock table could not judge
-#      (before the per-lock lines, so the cap cannot drop it);
+#   2. at most two infrastructure lines: one folding every changed-file name
+#      that is not valid git quoting, one folding every file the lock table
+#      could not judge (before the per-lock lines, so the cap cannot drop them);
 #   3. one line per slug, naming its files, ending in the legacy collision
 #      phrase "… overlaps the write set of plan-lock '<slug>', held by a
 #      different branch." (a reader that predates the summary still parses it,
 #      and with 9 or more slugs it counts 10+ gate lines and fails closed).
-plan_lock_gate_decide() { # $1 = head ref (this PR's branch), $2 = optional detail file
-  local head="$1" detail="${2:-}" now cutoff f slug rc infra_rc="" s n line
-  local -a pairs=() infra=() slugs=() files=()
-  if ! command -v ltc_covering_slug >/dev/null 2>&1; then
-    echo "::error::plan-lock-gate: lock-table-cache.sh not sourced (ltc_covering_slug missing)."
+plan_lock_gate_decide() { # $1 = head ref (this PR's branch), $2 = optional detail file, $3 = nul|""
+  local head="$1" detail="${2:-}" delim=$'\n' now cutoff f u covering rc infra_rc="" s n line
+  local -a pairs=() infra=() badname=() hit=() slugs=() files=()
+  [ "${3:-}" != nul ] || delim=''
+  if ! command -v ltc_covering_slugs >/dev/null 2>&1; then
+    echo "::error::plan-lock-gate: lock-table-cache.sh not sourced (ltc_covering_slugs missing)."
     return 1
   fi
   now="$(date -u +%s 2>/dev/null || echo 0)"
   cutoff=$(( now - 14 * 24 * 3600 ))
-  while IFS= read -r f; do
+  while IFS= read -r -d "$delim" f || [ -n "$f" ]; do
     [ -n "$f" ] || continue
-    slug="$(ltc_covering_slug "$f" other "$head" "$cutoff" 2>/dev/null)"; rc=$?
+    if [ -n "$delim" ]; then
+      # The trailing x keeps a name's own trailing newline through $( ).
+      if ! u="$(_plg_unquote "$f" && printf x)"; then
+        badname+=("$f")
+        continue
+      fi
+      f="${u%x}"
+    fi
+    covering="$(ltc_covering_slugs "$f" other "$head" "$cutoff" 2>/dev/null)"; rc=$?
     case "$rc" in
-      0) [ -n "$slug" ] && pairs+=("$slug"$'\t'"$f") ;;  # covered: slug is the colliding lock
+      0) n="${#hit[@]}"
+         while IFS= read -r s; do   # covered: every slug is a colliding lock
+           [ -n "$s" ] || continue
+           pairs+=("$s"$'\t'"$f"); hit+=("$s")
+         done <<< "$covering"
+         # Covered, yet no lock named: nothing a disposition could cite, so
+         # the file is undetermined (fail closed), never clean.
+         if [ "${#hit[@]}" -eq "$n" ]; then
+           infra+=("$f"); [ -n "$infra_rc" ] || infra_rc=0
+         fi ;;
       1) ;;            # table available, no covering lock -> clean
       *)               # 2 (undetermined) / unexpected -> FAIL CLOSED.
         # Layer C is the fail-closed hard net: unlike Layers A/B (advisory,
@@ -116,17 +193,21 @@ plan_lock_gate_decide() { # $1 = head ref (this PR's branch), $2 = optional deta
         ;;
     esac
   done
-  [ "${#pairs[@]}" -gt 0 ] || [ "${#infra[@]}" -gt 0 ] || return 0
+  [ "${#pairs[@]}" -gt 0 ] || [ "${#infra[@]}" -gt 0 ] || [ "${#badname[@]}" -gt 0 ] || return 0
 
   if [ "${#pairs[@]}" -gt 0 ]; then
+    # From the slug list, never the pairs: a path may hold a newline.
     while IFS= read -r s; do slugs+=("$s"); done \
-      < <(printf '%s\n' "${pairs[@]}" | cut -f1 | LC_ALL=C sort -u)
+      < <(printf '%s\n' "${hit[@]}" | LC_ALL=C sort -u)
     line="$(IFS=,; printf '%s' "${slugs[*]}")"
     echo "::error::${PLAN_LOCK_GATE_SLUGS_PREFIX}${#slugs[@]} [$(_plg_esc "$line")] — this PR overlaps the write set of plan-lock(s) held by other branches, listed here. One line per lock follows; each lock needs its own disposition."
   fi
   # The infrastructure line goes right after the summary, ahead of the
   # per-lock lines: with 8+ locks those would push it past the 10-per-step
   # cap, and a dropped infra line turns an infra red into a "stale" collision.
+  if [ "${#badname[@]}" -gt 0 ]; then
+    echo "::error::plan-lock-gate: lock coverage undetermined for ${#badname[@]} changed-file name(s) that are not valid git C-quoting ($(_plg_list "${badname[@]}")); the fail-closed gate refuses to pass on an unverifiable lock state. Re-run this gate; if it keeps failing, the override stays the escape: the 'plan-lock-out-of-band' label PLUS a 'plan-lock-disposition:<reason>' label or PR-body line saying why."
+  fi
   if [ "${#infra[@]}" -gt 0 ]; then
     echo "::error::plan-lock-gate: lock table unavailable/undetermined (rc=${infra_rc}) while evaluating ${#infra[@]} changed file(s) ($(_plg_list "${infra[@]}")); the fail-closed gate refuses to pass on an unverifiable lock state. Fix the refs/locks fetch and re-run this gate. If it keeps failing, the override stays the escape (the merge gate never treats an infrastructure red as stale): the 'plan-lock-out-of-band' label PLUS a 'plan-lock-disposition:<reason>' label or PR-body line saying why."
   fi
@@ -149,14 +230,20 @@ plan_lock_gate_decide() { # $1 = head ref (this PR's branch), $2 = optional deta
         echo "### plan-lock \`$s\` (held by a different branch)"
         echo
         for line in "${pairs[@]}"; do
-          [ "${line%%$'\t'*}" = "$s" ] && printf -- "- \`%s\`\n" "${line#*$'\t'}"
+          [ "${line%%$'\t'*}" = "$s" ] && printf -- "- \`%s\`\n" "$(_plg_md "${line#*$'\t'}")"
         done
         echo
       done
+      if [ "${#badname[@]}" -gt 0 ]; then
+        echo "### Changed-file names that are not valid git C-quoting"
+        echo
+        for f in "${badname[@]}"; do printf -- "- \`%s\`\n" "$(_plg_md "$f")"; done
+        echo
+      fi
       if [ "${#infra[@]}" -gt 0 ]; then
         echo "### Lock table undetermined (rc=${infra_rc}) for"
         echo
-        for f in "${infra[@]}"; do printf -- "- \`%s\`\n" "$f"; done
+        for f in "${infra[@]}"; do printf -- "- \`%s\`\n" "$(_plg_md "$f")"; done
         echo
       fi
     } >> "$detail" 2>/dev/null || true
@@ -214,12 +301,19 @@ _plan_lock_gate_main() {
     echo "::error::plan-lock-gate: origin/${base} does not resolve (shallow checkout or a missing 'git fetch origin ${base}'). Refusing to evaluate an EMPTY changed-set — fix the base fetch and re-run. If it keeps failing, the override stays the escape (the merge gate never treats an infrastructure red as stale): 'plan-lock-out-of-band' PLUS a 'plan-lock-disposition:<reason>' label or PR-body line."
     exit 1
   fi
-  if ! changed="$(git diff --name-only "origin/${base}...HEAD" 2>/dev/null)"; then
+  # NUL-separated names (-z), never quoted, read byte for byte: a name git
+  # would C-quote (a non-ASCII byte, a newline) must reach the lock match as
+  # the path itself, or it matches no lock and the gate passes it. Into a file,
+  # because a shell variable cannot hold the NULs.
+  changed="$(mktemp 2>/dev/null)" || { echo "::error::plan-lock-gate: mktemp failed; cannot hold the changed-file list."; exit 1; }
+  # shellcheck disable=SC2064  # expand now: $changed is local to this function
+  trap "rm -f '$changed'" EXIT
+  if ! git -c core.quotePath=false diff -z --name-only "origin/${base}...HEAD" > "$changed" 2>/dev/null; then
     echo "::error::plan-lock-gate: 'git diff origin/${base}...HEAD' failed."
     exit 1
   fi
 
-  if printf '%s\n' "$changed" | plan_lock_gate_decide "$head" "${GITHUB_STEP_SUMMARY:-}"; then
+  if plan_lock_gate_decide "$head" "${GITHUB_STEP_SUMMARY:-}" nul < "$changed"; then
     echo "plan-lock-gate: no cross-branch plan-lock collision."
     exit 0
   fi

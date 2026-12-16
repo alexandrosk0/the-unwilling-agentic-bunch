@@ -146,12 +146,24 @@ case "$1" in
                 # entry with no `patch` key is modelled the way the API sends it.
                 #   MERGE_GATES_STUB_PR_FILES_JSON — that array; unset → [] (the PR
                 #   changes nothing this gate reads); "fail" → list error
-                [ "${MERGE_GATES_STUB_PR_FILES_JSON:-}" = fail ] && { echo "gh: stub pr files error" >&2; exit 1; }
                 _filter=""; _prev=""
                 for _a in "$@"; do
                     if [ "$_prev" = "--jq" ]; then _filter="$_a"; break; fi
                     _prev="$_a"
                 done
+                case "$_filter" in
+                    *'.filename | @base64'*)
+                        # The stale-red Plan-lock re-check's changed-file list:
+                        # MERGE_GATES_STUB_PR_DIFF, one true name per line
+                        # (unset/empty -> []; "fail" -> error).
+                        [ "${MERGE_GATES_STUB_PR_DIFF:-}" = fail ] && { echo "gh: stub pr files error" >&2; exit 1; }
+                        if [ -n "${MERGE_GATES_STUB_PR_DIFF:-}" ]; then
+                            printf '%s\n' "$MERGE_GATES_STUB_PR_DIFF" | jq -R . | jq -s 'map({filename: .})'
+                        else
+                            printf '[]'
+                        fi | "${MERGE_GATES_STUB_JQ:-jq}" -r "$_filter"; exit $? ;;
+                esac
+                [ "${MERGE_GATES_STUB_PR_FILES_JSON:-}" = fail ] && { echo "gh: stub pr files error" >&2; exit 1; }
                 printf '%s' "${MERGE_GATES_STUB_PR_FILES_JSON:-[]}" | "${MERGE_GATES_STUB_JQ:-jq}" -r "$_filter"; exit $?
                 ;;
             */contents/docs/plans/*)
@@ -288,15 +300,21 @@ case "$1" in
             exit 0
         fi
         if [ "$2" = "diff" ]; then
-            # gh pr diff <pr> --repo <o/r> --name-only — the stale-red Plan-lock
-            # re-check's changed-file list.
+            # gh pr diff <pr> --repo <o/r> --name-only — no longer the stale-red
+            # Plan-lock re-check's source (it reads pulls/<n>/files, served from
+            # the same variable below); modelled faithfully so a regression back
+            # to it fails the ' b/' and non-ASCII re-check cases.
             #   MERGE_GATES_STUB_PR_DIFF — newline-separated paths (unset/empty →
             #                              no output); "fail" → error exit
             if [ "${MERGE_GATES_STUB_PR_DIFF:-}" = "fail" ]; then
                 echo "stub-gh: pr diff failure" >&2
                 exit 1
             fi
-            [ -n "${MERGE_GATES_STUB_PR_DIFF:-}" ] && printf '%s\n' "$MERGE_GATES_STUB_PR_DIFF"
+            # Like gh: each name goes through `diff --git a/<n> b/<n>` and gh
+            # keeps what follows the LAST " b/", so a name holding " b/" is cut.
+            if [ -n "${MERGE_GATES_STUB_PR_DIFF:-}" ]; then
+                while IFS= read -r _n; do _h="a/$_n b/$_n"; printf '%s\n' "${_h##* b/}"; done <<< "$MERGE_GATES_STUB_PR_DIFF"
+            fi
             exit 0
         fi
         if [ "$2" = "comment" ]; then
@@ -2266,6 +2284,79 @@ planlock_two_lock_rows() {
     rm -f "$f"
 }
 
+@test "plan-lock slugs: ONE file under two locks, a disposition naming only one -> waiver REFUSED, the other named" {
+    # A file two locks both cover must report both slugs; reporting only the
+    # first let one disposition waive a crossing of the second.
+    local f rows="$BATS_TEST_TMPDIR/lock-rows" t
+    t="$(date -u +%s)"
+    printf 'claude/a\t%s\tdocs-index\tdocs/plans/INDEX.md\nclaude/b\t%s\tplans-dir\tdocs/plans/\n' "$t" "$t" > "$rows"
+    export LTC_ROWS_OVERRIDE="$rows"
+    export MERGE_GATES_STUB_PR_DIFF="docs/plans/INDEX.md"
+    f="$(planlock_waived_fixture docs-index)"
+    set_fixture "$f"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"no plan-lock-disposition names the colliding lock slug(s): plans-dir."* ]]
+    [[ "$output" == *"colliding now: docs-index plans-dir"* ]]
+    rm -f "$f"
+    f="$(planlock_waived_fixture docs-index $'## Intent\nx\n\n- plan-lock-disposition: plans-dir — coordinated\n')"
+    set_fixture "$f"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"GATES_PASSED"* ]]
+    rm -f "$f"
+}
+
+@test "plan-lock slugs: a non-ASCII changed path still collides in the re-check (never refused as stale)" {
+    # gh pr diff --name-only prints such a name git-quoted ("docs/\303\251.md"),
+    # which matched no lock, so the re-check called a live collision stale.
+    local f rows="$BATS_TEST_TMPDIR/lock-rows"
+    printf 'claude/a\t%s\taccent-lock\tdocs/\303\251.md\n' "$(date -u +%s)" > "$rows"
+    export LTC_ROWS_OVERRIDE="$rows"
+    export MERGE_GATES_STUB_PR_DIFF=$'docs/\303\251.md'
+    export MERGE_GATES_STUB_PLANLOCK_ANNOTATIONS="plan-lock-gate: 1 changed file(s) (docs/x.md) — each overlaps the write set of plan-lock 'accent-lock', held by a different branch."
+    f="$(planlock_waived_fixture accent-lock)"
+    set_fixture "$f"
+    run poll_merge_gates org repo 1
+    [[ "$output" != *"stale red"* ]]
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"downgraded=Plan-lock gate"* ]]
+    rm -f "$f"
+}
+
+@test "plan-lock slugs: a changed path holding ' b/' still counts in the re-check (its lock needs a disposition)" {
+    # gh pr diff --name-only cuts 'src/a b/x.cpp' to 'x.cpp', so a re-check fed
+    # by it dropped src-lock and honoured a waiver naming only docs-lock.
+    local f rows="$BATS_TEST_TMPDIR/lock-rows" t
+    t="$(date -u +%s)"
+    printf 'claude/a\t%s\tsrc-lock\tsrc/\nclaude/b\t%s\tdocs-lock\tdocs/y.md\n' "$t" "$t" > "$rows"
+    export LTC_ROWS_OVERRIDE="$rows"
+    export MERGE_GATES_STUB_PR_DIFF=$'src/a b/x.cpp\ndocs/y.md'
+    f="$(planlock_waived_fixture docs-lock)"
+    set_fixture "$f"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"no plan-lock-disposition names the colliding lock slug(s): src-lock."* ]]
+    rm -f "$f"
+}
+
+@test "plan-lock re-check: a file list at the files API's 3000 cap may be truncated -> unknown, never a short complete set" {
+    # pulls/<n>/files stops at 3000 names with no error, so a locked file past
+    # it would vanish from the re-check's "complete" slug set.
+    local rows="$BATS_TEST_TMPDIR/lock-rows"
+    printf 'claude/a\t%s\tsrc-lock\tsrc/\n' "$(date -u +%s)" > "$rows"
+    export LTC_ROWS_OVERRIDE="$rows"
+    MERGE_GATES_STUB_PR_DIFF="$(seq -f 'docs/f%g.md' 1 3000)"
+    export MERGE_GATES_STUB_PR_DIFF
+    run _mg_planlock_recheck_detail org repo 1 my-feature abc123
+    [ "$status" -eq 0 ]
+    [[ "$(sed -n 1p <<<"$output")" == "unknown (PR file list has 3000 names, the files API's cap"* ]]
+    [ "$(sed -n 2p <<<"$output")" = "unknown" ]
+    MERGE_GATES_STUB_PR_DIFF="$(seq -f 'docs/f%g.md' 1 2999)"
+    run _mg_planlock_recheck_detail org repo 1 my-feature abc123
+    [[ "$(sed -n 1p <<<"$output")" != unknown* ]]
+}
+
 @test "plan-lock slugs: a slug is named only as a whole word (docs-index-v2 does not name docs-index)" {
     local f rows="$BATS_TEST_TMPDIR/lock-rows"
     printf 'claude/a\t%s\tdocs-index\tdocs/plans/INDEX.md\n' "$(date -u +%s)" > "$rows"
@@ -2624,7 +2715,7 @@ planlock_n_lock_rows() {
     local f
     export MERGE_GATES_STUB_PR_DIFF="fail"
     MERGE_GATES_STUB_PLANLOCK_ANNOTATIONS="$( ( . "$SCRIPTS_DIR/plan-lock-gate.sh" >/dev/null 2>&1
-        ltc_covering_slug() { return 2; }
+        ltc_covering_slugs() { return 2; }
         for i in $(seq 1 12); do printf 'docs/f%s.md\n' "$i"; done | plan_lock_gate_decide my-feature || true ) \
         | sed 's/^::error::\(plan-lock-gate:\)/\1/')"
     export MERGE_GATES_STUB_PLANLOCK_ANNOTATIONS
