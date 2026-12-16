@@ -2340,6 +2340,23 @@ planlock_two_lock_rows() {
     rm -f "$f"
 }
 
+@test "plan-lock re-check: a file list at the files API's 3000 cap may be truncated -> unknown, never a short complete set" {
+    # pulls/<n>/files stops at 3000 names with no error, so a locked file past
+    # it would vanish from the re-check's "complete" slug set.
+    local rows="$BATS_TEST_TMPDIR/lock-rows"
+    printf 'claude/a\t%s\tsrc-lock\tsrc/\n' "$(date -u +%s)" > "$rows"
+    export LTC_ROWS_OVERRIDE="$rows"
+    MERGE_GATES_STUB_PR_DIFF="$(seq -f 'docs/f%g.md' 1 3000)"
+    export MERGE_GATES_STUB_PR_DIFF
+    run _mg_planlock_recheck_detail org repo 1 my-feature abc123
+    [ "$status" -eq 0 ]
+    [[ "$(sed -n 1p <<<"$output")" == "unknown (PR file list has 3000 names, the files API's cap"* ]]
+    [ "$(sed -n 2p <<<"$output")" = "unknown" ]
+    MERGE_GATES_STUB_PR_DIFF="$(seq -f 'docs/f%g.md' 1 2999)"
+    run _mg_planlock_recheck_detail org repo 1 my-feature abc123
+    [[ "$(sed -n 1p <<<"$output")" != unknown* ]]
+}
+
 @test "plan-lock slugs: a slug is named only as a whole word (docs-index-v2 does not name docs-index)" {
     local f rows="$BATS_TEST_TMPDIR/lock-rows"
     printf 'claude/a\t%s\tdocs-index\tdocs/plans/INDEX.md\n' "$(date -u +%s)" > "$rows"
