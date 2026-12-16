@@ -22,7 +22,7 @@ triggers:
   - characterization test
   - test-first
   - coverage before change
-version: 4
+version: 5
 ---
 
 <!-- The single home for test automation: judgement + verification gate + unit-rig
@@ -73,7 +73,7 @@ Mandatory before any behaviour change ([`ship-loops.md`](../../../../docs/agent-
 1. **Map.** For each function / branch the change touches, find the test that would fail if that behaviour regressed: grep the test tree for the symbol, read the asserting test, and where a coverage report exists check the changed lines' hit counts. A test that only links or calls the file without asserting the touched behaviour does not count.
 2. **Characterize each gap** with a test that pins what the code does **today**, observed, not intended: call the unit with representative inputs, including the edges the change will touch (empty, boundary, error path), and assert the current outputs and side effects. If today's behaviour looks wrong, pin it anyway with a comment naming the suspicion. The fix commit then flips that assertion, so the diff shows the behaviour change.
 3. **Prefer the cheapest seam**: a doctest case on a pure function (§ Unit rig) beats a CLI probe, which beats a scenario. If the code has no seam, land the seam first as its **own PR**: a behaviour-preserving extraction of a pure helper (`test-first: n/a — behaviour-preserving refactor`), ideally with its characterization tests. Then the behaviour change follows in a second PR. A refactor commit on the same branch would count as a product change made before the tests, and the check rejects that order.
-4. **Commit tests only, before any product commit**, as `test(characterize): <scope>`, green on the unmodified product code. Plan or docs commits may come earlier; no product commit may. Add or modify tests only, and never delete one in this commit. Record `test-first: characterization <sha> — <what it pins>` in the PR body, or `test-first: covered — <test files>` when step 1 found full coverage.
+4. **Commit tests only, before any product commit**, as `test(characterize): <scope>`, green on the unmodified product code. Plan or docs commits may come earlier; no product commit may. Add or modify tests, delete nothing, and touch no product file. Non-product files such as a driver script are fine. A **new scenario is product code** (it compiles into the build), so a characterization that needs one ships the scenario as its own PR first (`test-first: n/a — adds a test scenario`). The behaviour-change PR then records `test-first: covered — <that scenario>`. An existing scenario the PR does not change is valid `covered` evidence when the host lists it in `coverage.test_first.covered_seam_globs`. Record `test-first: characterization <sha> — <what it pins>` in the PR body, or `test-first: covered — <test files>` when step 1 found full coverage.
 
 Characterization tests stay after the change ships: they are the regression net for it.
 
