@@ -2651,6 +2651,22 @@ planlock_n_lock_rows() {
     rm -f "$f"
 }
 
+@test "plan-lock slug helpers: a mixed collision + infra red gives the full slug set and classifies as infra" {
+    local P="plan-lock-gate: plan-lock-slugs: " INF out
+    INF="plan-lock-gate: lock table unavailable/undetermined (rc=2) while evaluating 1 changed file(s) (u.cpp); the fail-closed gate refuses to pass on an unverifiable lock state."
+    export MERGE_GATES_STUB_PLANLOCK_ANNOTATIONS="${P}2 [l-a,l-b] — this PR overlaps the write set of plan-lock(s) held by other branches, listed here.
+${INF}
+plan-lock-gate: 1 changed file(s) (a) — each overlaps the write set of plan-lock 'l-a', held by a different branch.
+plan-lock-gate: 1 changed file(s) (b) — each overlaps the write set of plan-lock 'l-b', held by a different branch."
+    out="$(printf '%s\n' "$MERGE_GATES_STUB_PLANLOCK_ANNOTATIONS" | _mg_planlock_gate_slugs annotations)"
+    [ "$out" = "complete l-a l-b" ]
+    [ "$(_mg_planlock_red_cause org repo abc123)" = "infra" ]
+    # Collision-only, summary first with an infra-word slug: still a collision.
+    export MERGE_GATES_STUB_PLANLOCK_ANNOTATIONS="${P}1 [fix-missing-x] — x
+plan-lock-gate: 1 changed file(s) (a) — each overlaps the write set of plan-lock 'fix-missing-x', held by a different branch."
+    [ "$(_mg_planlock_red_cause org repo abc123)" = "collision" ]
+}
+
 @test "plan-lock slug helpers: the slug summary is trusted only when it checks out" {
     local P="plan-lock-gate: plan-lock-slugs: " L out
     L() { printf "plan-lock-gate: 1 changed file(s) (x) — each overlaps the write set of plan-lock '%s', held by a different branch. Override ..." "$1"; }

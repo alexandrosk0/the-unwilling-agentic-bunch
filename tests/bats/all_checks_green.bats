@@ -310,7 +310,7 @@ pl_gate_ann_jq() {
         | sed -n '1,10s/^::error::\(plan-lock-gate:\)/\1/p' | jq -R . | jq -cs .)"
 }
 
-@test "plan-lock per-slug rule: the #2719 replay — 2 slugs over 10 files, both named -> downgraded" {
+@test "plan-lock per-slug rule: the #2719 replay - 2 slugs over 10 files, both named -> downgraded" {
     # Ten colliding files filled the per-file annotation page and the aggregate
     # refused a waiver that named both locks. The gate's slug summary fixes it.
     local rows="$BATS_TEST_TMPDIR/rows" t files="" i ann

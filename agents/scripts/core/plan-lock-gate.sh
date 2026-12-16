@@ -82,12 +82,17 @@ _plg_list() {
 # at most 10 error annotations per step, and the merge actors recover the
 # colliding slugs from them, so a per-file shape made any PR touching 10+
 # locked files unwaivable (Smatchet #2719). On a collision red, in order:
-#   1. the slug summary (PLAN_LOCK_GATE_SLUGS_PREFIX): every colliding slug;
-#   2. one line per slug, naming its files, ending in the legacy collision
+#   1. the slug summary (PLAN_LOCK_GATE_SLUGS_PREFIX): every colliding slug.
+#      Its prose carries "overlaps the write set of plan-lock" with no quote
+#      after it, so a reader that predates it classifies the red as a
+#      collision (a slug like fix-missing-x must not read as infra) yet takes
+#      no slug from it;
+#   2. one infrastructure line for every file the lock table could not judge
+#      (before the per-lock lines, so the cap cannot drop it);
+#   3. one line per slug, naming its files, ending in the legacy collision
 #      phrase "… overlaps the write set of plan-lock '<slug>', held by a
 #      different branch." (a reader that predates the summary still parses it,
-#      and with more than 9 slugs it counts 10+ gate lines and fails closed);
-#   3. one infrastructure line for every file the lock table could not judge.
+#      and with 9 or more slugs it counts 10+ gate lines and fails closed).
 plan_lock_gate_decide() { # $1 = head ref (this PR's branch), $2 = optional detail file
   local head="$1" detail="${2:-}" now cutoff f slug rc infra_rc="" s n line
   local -a pairs=() infra=() slugs=() files=()
@@ -117,7 +122,15 @@ plan_lock_gate_decide() { # $1 = head ref (this PR's branch), $2 = optional deta
     while IFS= read -r s; do slugs+=("$s"); done \
       < <(printf '%s\n' "${pairs[@]}" | cut -f1 | LC_ALL=C sort -u)
     line="$(IFS=,; printf '%s' "${slugs[*]}")"
-    echo "::error::${PLAN_LOCK_GATE_SLUGS_PREFIX}${#slugs[@]} [$(_plg_esc "$line")] — this PR's changed files overlap the write sets of these plan-locks, held by other branches. One line per lock follows; each lock needs its own disposition."
+    echo "::error::${PLAN_LOCK_GATE_SLUGS_PREFIX}${#slugs[@]} [$(_plg_esc "$line")] — this PR overlaps the write set of plan-lock(s) held by other branches, listed here. One line per lock follows; each lock needs its own disposition."
+  fi
+  # The infrastructure line goes right after the summary, ahead of the
+  # per-lock lines: with 8+ locks those would push it past the 10-per-step
+  # cap, and a dropped infra line turns an infra red into a "stale" collision.
+  if [ "${#infra[@]}" -gt 0 ]; then
+    echo "::error::plan-lock-gate: lock table unavailable/undetermined (rc=${infra_rc}) while evaluating ${#infra[@]} changed file(s) ($(_plg_list "${infra[@]}")); the fail-closed gate refuses to pass on an unverifiable lock state. Fix the refs/locks fetch and re-run this gate. If it keeps failing, the override stays the escape (the merge gate never treats an infrastructure red as stale): the 'plan-lock-out-of-band' label PLUS a 'plan-lock-disposition:<reason>' label or PR-body line saying why."
+  fi
+  if [ "${#pairs[@]}" -gt 0 ]; then
     for s in "${slugs[@]}"; do
       files=()
       for line in "${pairs[@]}"; do
@@ -126,9 +139,6 @@ plan_lock_gate_decide() { # $1 = head ref (this PR's branch), $2 = optional deta
       n="${#files[@]}"
       echo "::error::plan-lock-gate: ${n} changed file(s) ($(_plg_list "${files[@]}")) — each overlaps the write set of plan-lock '$(_plg_esc "$s")', held by a different branch. File or extend a lock (agents/scripts/core/lock-claim-update.sh <slug> <write-set-file>) or coordinate. Override: apply the 'plan-lock-out-of-band' label PLUS a 'plan-lock-disposition:$(_plg_esc "$s")' label or a PR-body line 'plan-lock-disposition: $(_plg_esc "$s") — <why crossing it is safe>' (the slug opens the reason; the label alone is not honoured). If '$(_plg_esc "$s")' is later released or ages past the 14-day cutoff, re-run this gate instead: the merge gate refuses to override a collision red that no longer collides."
     done
-  fi
-  if [ "${#infra[@]}" -gt 0 ]; then
-    echo "::error::plan-lock-gate: lock table unavailable/undetermined (rc=${infra_rc}) while evaluating ${#infra[@]} changed file(s) ($(_plg_list "${infra[@]}")); the fail-closed gate refuses to pass on an unverifiable lock state. Fix the refs/locks fetch and re-run this gate. If it keeps failing, the override stays the escape (the merge gate never treats an infrastructure red as stale): the 'plan-lock-out-of-band' label PLUS a 'plan-lock-disposition:<reason>' label or PR-body line saying why."
   fi
 
   if [ -n "$detail" ]; then
