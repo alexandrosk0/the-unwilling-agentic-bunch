@@ -297,8 +297,9 @@ _ltc_cover() { # $1 = first|all, then ltc_covering_slug's arguments
 $rows
 LTC_ROWS
   [ -n "$found" ] || return 1
-  printf '%s' "$found" | LC_ALL=C sort -u
-  return 0
+  # A failed sort must not read as "covered by nothing named": undetermined.
+  found="$(printf '%s' "$found" | LC_ALL=C sort -u)" && [ -n "$found" ] || return 2
+  printf '%s\n' "$found"
 }
 ltc_covering_slug()  { _ltc_cover first "$@"; }
 ltc_covering_slugs() { _ltc_cover all "$@"; }

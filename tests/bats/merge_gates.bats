@@ -300,8 +300,10 @@ case "$1" in
             exit 0
         fi
         if [ "$2" = "diff" ]; then
-            # gh pr diff <pr> --repo <o/r> --name-only — the stale-red Plan-lock
-            # re-check's changed-file list.
+            # gh pr diff <pr> --repo <o/r> --name-only — no longer the stale-red
+            # Plan-lock re-check's source (it reads pulls/<n>/files, served from
+            # the same variable below); modelled faithfully so a regression back
+            # to it fails the ' b/' and non-ASCII re-check cases.
             #   MERGE_GATES_STUB_PR_DIFF — newline-separated paths (unset/empty →
             #                              no output); "fail" → error exit
             if [ "${MERGE_GATES_STUB_PR_DIFF:-}" = "fail" ]; then

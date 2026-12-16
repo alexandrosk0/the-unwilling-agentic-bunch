@@ -79,7 +79,7 @@ _plg_md() {
 }
 
 # _plg_unquote <line> — undo git's C-quoting of a path, as `git diff
-# --name-only` and `gh pr diff --name-only` print a name holding a non-ASCII
+# --name-only` (and `gh pr diff --name-only`) print a name holding a non-ASCII
 # byte, a control byte, '"' or '\' ("docs/\303\251.md" -> docs/é.md). Read
 # raw, such a name matched no lock and the gate passed it. A line that does not
 # both open and close with '"' is printed as is: git quotes every name holding
@@ -119,13 +119,15 @@ _plg_unquote() {
 
 # Decide on a changed-file list read from stdin. return 0 = clean, 1 = red.
 # $3 picks the list's shape:
-#   nul        — NUL-terminated names, byte for byte (`git diff -z`: the CI
-#                entry point below). Nothing is unquoted, so any name works,
-#                spaces, newlines and non-ASCII bytes included.
-#   (default)  — one name per line (the merge gate's re-check feeds `gh pr
-#                diff --name-only`); a git C-quoted line is unquoted first
-#                (_plg_unquote), and one that does not unquote cleanly is
-#                judged undetermined (fail closed), never skipped.
+#   nul        — NUL-terminated names, byte for byte: what both production
+#                callers feed (the CI entry point below, from `git diff -z`;
+#                merge-gates.sh's stale-red re-check, from the PR files API).
+#                Nothing is unquoted, so any name works, spaces, newlines and
+#                non-ASCII bytes included.
+#   (default)  — one name per line, e.g. plain `git diff --name-only` output;
+#                a git C-quoted line is unquoted first (_plg_unquote), and one
+#                that does not unquote cleanly is judged undetermined (fail
+#                closed), never skipped.
 # Requires lock-table-cache.sh already sourced (ltc_covering_slugs) + LTC_PROJ
 # set. $2, when non-empty, is a Markdown file (the job's $GITHUB_STEP_SUMMARY)
 # that gets the per-file detail; a failed write there never changes the verdict.
@@ -172,10 +174,16 @@ plan_lock_gate_decide() { # $1 = head ref (this PR's branch), $2 = optional deta
     fi
     covering="$(ltc_covering_slugs "$f" other "$head" "$cutoff" 2>/dev/null)"; rc=$?
     case "$rc" in
-      0) while IFS= read -r s; do   # covered: every slug is a colliding lock
+      0) n="${#hit[@]}"
+         while IFS= read -r s; do   # covered: every slug is a colliding lock
            [ -n "$s" ] || continue
            pairs+=("$s"$'\t'"$f"); hit+=("$s")
-         done <<< "$covering" ;;
+         done <<< "$covering"
+         # Covered, yet no lock named: nothing a disposition could cite, so
+         # the file is undetermined (fail closed), never clean.
+         if [ "${#hit[@]}" -eq "$n" ]; then
+           infra+=("$f"); [ -n "$infra_rc" ] || infra_rc=0
+         fi ;;
       1) ;;            # table available, no covering lock -> clean
       *)               # 2 (undetermined) / unexpected -> FAIL CLOSED.
         # Layer C is the fail-closed hard net: unlike Layers A/B (advisory,
