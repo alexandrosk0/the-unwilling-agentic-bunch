@@ -48,9 +48,11 @@
 #     plan-lock waiver also needs the poller's per-slug rule: every lock slug
 #     the red Plan-lock gate run's annotations report must be named by a
 #     disposition, parsed by the poller's own merge-gates.d/20-planlock-slugs.sh
-#     with its annotation cap (planlock_slugs_named). With no lock-table
+#     with its annotation cap (planlock_slugs_named): the gate's slug summary
+#     line gives the set at any annotation count. With no lock-table
 #     checkout here, the annotations are the only slug source, so a set they
-#     cannot give (unreadable, ambiguous, possibly truncated) leaves the waiver
+#     cannot give (unreadable, ambiguous, or no summary and possibly
+#     truncated) leaves the waiver
 #     unapplied and the aggregate red (fail closed). The poller's
 #     stale-override freshness conjunct is NOT ported: the two label-reactive
 #     checks it guards are themselves required contexts, so GitHub still waits on
@@ -171,7 +173,7 @@ _ACG_PLANLOCK_SLUGS="$(dirname "${BASH_SOURCE[0]}")/merge-gates.d/20-planlock-sl
 [ -f "$_ACG_PLANLOCK_SLUGS" ] || die "missing $_ACG_PLANLOCK_SLUGS (the shared plan-lock slug parser)"
 # shellcheck source=agents/scripts/core/merge-gates.d/20-planlock-slugs.sh
 . "$_ACG_PLANLOCK_SLUGS"
-for _acg_fn in _mg_planlock_gate_slugs _mg_planlock_slug_report; do
+for _acg_fn in _mg_planlock_gate_slugs _mg_planlock_summary_slugs _mg_planlock_slug_report; do
     command -v "$_acg_fn" >/dev/null 2>&1 || die "$_ACG_PLANLOCK_SLUGS did not define $_acg_fn"
 done
 unset _acg_fn
@@ -288,7 +290,8 @@ required_contexts_json() {
 # aggregate has no lock-table checkout, so the colliding slugs come from the red
 # Plan-lock gate run's annotations alone (the document's planlock_annotations:
 # the failure-level messages, or null when they could not be read or may be
-# cut off), parsed by the poller's _mg_planlock_gate_slugs with its cap. Each
+# cut off), parsed by the poller's _mg_planlock_gate_slugs: the gate's slug
+# summary line when present, else the per-line slugs under the cap. Each
 # slug must be named by a disposition (_mg_planlock_slug_report). FAIL CLOSED:
 # annotations that are unreadable, ambiguous or possibly truncated leave the
 # set unknown and the waiver does not apply, so the Plan-lock red keeps the

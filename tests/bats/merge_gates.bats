@@ -2534,6 +2534,176 @@ plan-lock-gate: 'b' overlaps the write set of plan-lock 'docs', held by a differ
     [ "$(_mg_planlock_unnamed_slugs '' a-lock)" = "a-lock" ]
 }
 
+# ---- slug summary: the gate prints one line per lock, led by a summary ----
+# planlock_gate_ann <rows> <changed files> — the REAL gate's ::error lines for
+# that lock table, as the annotation API returns them (message only, so the
+# `::error::` prefix is dropped) and cut to GitHub's 10-per-step cap.
+planlock_gate_ann() {
+    ( export LTC_ROWS_OVERRIDE="$1" LTC_PROJ="$REPO_ROOT" SMATCHET_REGISTRY_OS=posix
+      . "$SCRIPTS_DIR/lock-table-cache.sh" >/dev/null 2>&1
+      . "$SCRIPTS_DIR/plan-lock-gate.sh" >/dev/null 2>&1
+      printf '%s\n' "$2" | plan_lock_gate_decide my-feature || true ) \
+        | sed -n '1,10s/^::error::\(plan-lock-gate:\)/\1/p'
+}
+
+# planlock_n_lock_rows <first> <last> — locks lock-<i> over docs/l<i>/ for each
+# i, held by other branches, into $BATS_TEST_TMPDIR/gate-rows; prints changed
+# files touching each lock <per> times (default 1).
+planlock_n_lock_rows() {
+    local i j t; t="$(date -u +%s)"
+    : > "$BATS_TEST_TMPDIR/gate-rows"
+    for i in $(seq "$1" "$2"); do
+        printf 'claude/o%s\t%s\tlock-%s\tdocs/l%s/\n' "$i" "$t" "$i" "$i" >> "$BATS_TEST_TMPDIR/gate-rows"
+        for j in $(seq 1 "${3:-1}"); do printf 'docs/l%s/f%s.md\n' "$i" "$j"; done
+    done
+}
+
+@test "plan-lock slugs: 1 slug over 15 files -> the gate's annotations still give the set; a naming waiver stands" {
+    # The Smatchet #2719 shape: the re-check cannot run, so the annotations are
+    # the source. The gate now prints 2 lines (summary + one per lock), not 15.
+    local f files
+    files="$(planlock_n_lock_rows 10 10 15)"
+    export MERGE_GATES_STUB_PR_DIFF="fail"
+    MERGE_GATES_STUB_PLANLOCK_ANNOTATIONS="$(planlock_gate_ann "$BATS_TEST_TMPDIR/gate-rows" "$files")"
+    export MERGE_GATES_STUB_PLANLOCK_ANNOTATIONS
+    [ "$(grep -c '^plan-lock-gate:' <<<"$MERGE_GATES_STUB_PLANLOCK_ANNOTATIONS")" -eq 2 ]
+    f="$(planlock_waived_fixture lock-10)"
+    set_fixture "$f"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"GATES_PASSED"* ]]
+    [[ "$output" == *"downgraded=Plan-lock gate"* ]]
+    rm -f "$f"
+}
+
+@test "plan-lock slugs: 3 slugs over 12 files -> a waiver naming two is refused and names the third; naming all three stands" {
+    local f files
+    files="$(planlock_n_lock_rows 10 12 4)"
+    export MERGE_GATES_STUB_PR_DIFF="fail"
+    MERGE_GATES_STUB_PLANLOCK_ANNOTATIONS="$(planlock_gate_ann "$BATS_TEST_TMPDIR/gate-rows" "$files")"
+    export MERGE_GATES_STUB_PLANLOCK_ANNOTATIONS
+    f="$(planlock_waived_fixture lock-10 $'## Intent\nx\n\n- plan-lock-disposition: lock-11 — coordinated\n')"
+    set_fixture "$f"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"no plan-lock-disposition names the colliding lock slug(s): lock-12."* ]]
+    rm -f "$f"
+    f="$(planlock_waived_fixture lock-10 $'## Intent\nx\n\n- plan-lock-disposition: lock-11 — coordinated\n- plan-lock-disposition: lock-12 — coordinated\n')"
+    set_fixture "$f"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"GATES_PASSED"* ]]
+    rm -f "$f"
+}
+
+@test "plan-lock slugs: 12 slugs fill the annotation cap, the summary still lists all 12 (the cut lock is still required)" {
+    local f files body="" i
+    files="$(planlock_n_lock_rows 10 21)"
+    export MERGE_GATES_STUB_PR_DIFF="fail"
+    MERGE_GATES_STUB_PLANLOCK_ANNOTATIONS="$(planlock_gate_ann "$BATS_TEST_TMPDIR/gate-rows" "$files")"
+    export MERGE_GATES_STUB_PLANLOCK_ANNOTATIONS
+    [ "$(grep -c '^plan-lock-gate:' <<<"$MERGE_GATES_STUB_PLANLOCK_ANNOTATIONS")" -eq 10 ]
+    # lock-21's own line was cut; only the summary names it.
+    [[ "$(grep -c "plan-lock 'lock-21'" <<<"$MERGE_GATES_STUB_PLANLOCK_ANNOTATIONS")" -eq 0 ]]
+    for i in $(seq 11 20); do body+="- plan-lock-disposition: lock-$i — coordinated"$'\n'; done
+    f="$(planlock_waived_fixture lock-10 $'## Intent\nx\n\n'"$body")"
+    set_fixture "$f"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"names the colliding lock slug(s): lock-21."* ]]
+    rm -f "$f"
+    f="$(planlock_waived_fixture lock-10 $'## Intent\nx\n\n'"$body"$'- plan-lock-disposition: lock-21 — coordinated\n')"
+    set_fixture "$f"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"GATES_PASSED"* ]]
+    rm -f "$f"
+}
+
+@test "plan-lock slugs: an infrastructure red (the gate's folded undetermined line) names no slug; its disposition stands" {
+    local f
+    export MERGE_GATES_STUB_PR_DIFF="fail"
+    MERGE_GATES_STUB_PLANLOCK_ANNOTATIONS="$( ( . "$SCRIPTS_DIR/plan-lock-gate.sh" >/dev/null 2>&1
+        ltc_covering_slug() { return 2; }
+        for i in $(seq 1 12); do printf 'docs/f%s.md\n' "$i"; done | plan_lock_gate_decide my-feature || true ) \
+        | sed 's/^::error::\(plan-lock-gate:\)/\1/')"
+    export MERGE_GATES_STUB_PLANLOCK_ANNOTATIONS
+    [ "$(grep -c '^plan-lock-gate:' <<<"$MERGE_GATES_STUB_PLANLOCK_ANNOTATIONS")" -eq 1 ]
+    f="$(planlock_waived_fixture refs-locks-fetch-broken-in-ci)"
+    set_fixture "$f"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"downgraded=Plan-lock gate"* ]]
+    rm -f "$f"
+}
+
+@test "plan-lock slugs: a stale red whose slug summary names an infra-word slug is still a collision (refused as stale)" {
+    local f rows="$BATS_TEST_TMPDIR/lock-rows"
+    : > "$rows"
+    export LTC_ROWS_OVERRIDE="$rows"
+    export MERGE_GATES_STUB_PR_DIFF="docs/x.md"
+    export MERGE_GATES_STUB_PLANLOCK_ANNOTATIONS="plan-lock-gate: plan-lock-slugs: 1 [missing-tests] — this PR's changed files overlap the write sets of these plan-locks, held by other branches."
+    f="$(planlock_waived_fixture missing-tests)"
+    set_fixture "$f"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"stale red — re-run"* ]]
+    rm -f "$f"
+}
+
+@test "plan-lock slug helpers: a mixed collision + infra red gives the full slug set and classifies as infra" {
+    local P="plan-lock-gate: plan-lock-slugs: " INF out
+    INF="plan-lock-gate: lock table unavailable/undetermined (rc=2) while evaluating 1 changed file(s) (u.cpp); the fail-closed gate refuses to pass on an unverifiable lock state."
+    export MERGE_GATES_STUB_PLANLOCK_ANNOTATIONS="${P}2 [l-a,l-b] — this PR overlaps the write set of plan-lock(s) held by other branches, listed here.
+${INF}
+plan-lock-gate: 1 changed file(s) (a) — each overlaps the write set of plan-lock 'l-a', held by a different branch.
+plan-lock-gate: 1 changed file(s) (b) — each overlaps the write set of plan-lock 'l-b', held by a different branch."
+    out="$(printf '%s\n' "$MERGE_GATES_STUB_PLANLOCK_ANNOTATIONS" | _mg_planlock_gate_slugs annotations)"
+    [ "$out" = "complete l-a l-b" ]
+    [ "$(_mg_planlock_red_cause org repo abc123)" = "infra" ]
+    # Collision-only, summary first with an infra-word slug: still a collision.
+    export MERGE_GATES_STUB_PLANLOCK_ANNOTATIONS="${P}1 [fix-missing-x] — x
+plan-lock-gate: 1 changed file(s) (a) — each overlaps the write set of plan-lock 'fix-missing-x', held by a different branch."
+    [ "$(_mg_planlock_red_cause org repo abc123)" = "collision" ]
+}
+
+@test "plan-lock slug helpers: the slug summary is trusted only when it checks out" {
+    local P="plan-lock-gate: plan-lock-slugs: " L out
+    L() { printf "plan-lock-gate: 1 changed file(s) (x) — each overlaps the write set of plan-lock '%s', held by a different branch. Override ..." "$1"; }
+    # Legacy per-file lines at exactly the cap, no summary: unknown (old runs).
+    out="$(for i in 0 1 2 3 4 5 6 7 8 9; do L a-lock; echo; done | _mg_planlock_gate_slugs annotations)"
+    [[ "$out" == "unknown (10 Plan-lock gate annotations and no slug summary"* ]]
+    # A summary over the cap is the set; per-lock lines may be cut.
+    out="$( { echo "${P}12 [l-a,l-b,l-c,l-d,l-e,l-f,l-g,l-h,l-i,l-j,l-k,l-l] — x"
+        for s in l-a l-b l-c l-d l-e l-f l-g l-h l-i; do L "$s"; echo; done; } | _mg_planlock_gate_slugs annotations)"
+    [ "$out" = "complete l-a l-b l-c l-d l-e l-f l-g l-h l-i l-j l-k l-l" ]
+    # Under the cap, the summary and the per-lock lines must agree exactly.
+    out="$( { echo "${P}2 [l-a,l-b] — x"; L l-a; echo; } | _mg_planlock_gate_slugs annotations)"
+    [[ "$out" == "ambiguous (the Plan-lock gate slug summary [l-a l-b] disagrees"* ]]
+    # A per-lock slug the summary omits, at any count.
+    out="$( { echo "${P}1 [l-a] — x"; L l-a; echo; L l-z; echo; } | _mg_planlock_gate_slugs annotations)"
+    [[ "$out" == "ambiguous (lock l-z has a Plan-lock gate line but is not in the slug summary)" ]]
+    # Malformed summaries: count mismatch, duplicate, bad slug, empty, no
+    # bracket, trailing junk, leading zero count over 4 digits, two summaries.
+    for bad in "2 [l-a] — x" "2 [l-a,l-a] — x" "1 [L_A] — x" "0 [] — x" "1 l-a — x" \
+               "1 [l-a]x" "00001 [l-a]" "1 [l-a,] — x" "one [l-a]"; do
+        out="$(printf '%s\n' "${P}${bad}" | _mg_planlock_gate_slugs annotations)"
+        [[ "$out" == "ambiguous (the Plan-lock gate slug summary is malformed)" ]] || { echo "accepted: $bad -> $out"; return 1; }
+    done
+    out="$(printf '%s\n' "${P}1 [l-a]" "${P}1 [l-a]" | _mg_planlock_gate_slugs annotations)"
+    [[ "$out" == "ambiguous (2 Plan-lock gate slug summaries"* ]]
+    # The summary is recognised only at the start of the message: a path that
+    # spells it out inside a per-lock line is not a summary.
+    out="$(printf '%s\n' "plan-lock-gate: 1 changed file(s) (${P}1 [evil]) — each overlaps the write set of plan-lock 'real', held by a different branch." \
+        | _mg_planlock_gate_slugs annotations)"
+    [ "$out" = "complete real" ]
+    # Re-check mode: the ::error:: prefix is dropped; an infra line makes it partial.
+    out="$(printf '%s\n' "::error::${P}1 [l-a] — x" "::error::$(L l-a)" \
+        "::error::plan-lock-gate: lock table unavailable/undetermined (rc=2) while evaluating 1 changed file(s) (b); the fail-closed gate refuses to pass on an unverifiable lock state." \
+        | _mg_planlock_gate_slugs recheck)"
+    [ "$out" = "partial l-a" ]
+}
+
 @test "a cr-disposition does NOT satisfy the plan-lock disposition trail (trails are per-override)" {
     local f
     f="$(plan_lock_red_fixture '[{"name":"plan-lock-out-of-band"},{"name":"cr-disposition:follow-up-pr"}]')"

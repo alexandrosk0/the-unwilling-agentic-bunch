@@ -34,11 +34,68 @@ set -uo pipefail
 # shellcheck disable=SC2034  # read by merge-gates.sh, which sources this file
 PLAN_LOCK_GATE_INFRA_RE='undetermined|unavailable|does not resolve|failed|missing|not sourced|not inside a git'
 
+# PLAN_LOCK_GATE_SLUGS_PREFIX — the fixed opening of the slug-summary line, the
+# FIRST ::error the gate prints on a collision red:
+#   plan-lock-gate: plan-lock-slugs: <K> [<slug>,<slug>,…] — <prose>
+# It lists every colliding lock slug (sorted, de-duplicated, K of them), so a
+# reader never has to rebuild the set from per-lock lines GitHub may have cut
+# off at its 10-error-annotations-per-step cap. Its byte-for-byte twin is
+# MERGE_GATES_PLANLOCK_SLUGS_PREFIX in merge-gates.d/20-planlock-slugs.sh (the
+# readers' parser); plan_lock_gate.bats pins that the two agree.
+# shellcheck disable=SC2034  # read by plan_lock_gate.bats and the readers' twin
+PLAN_LOCK_GATE_SLUGS_PREFIX='plan-lock-gate: plan-lock-slugs: '
+
+# PLAN_LOCK_GATE_FILES_SHOWN — how many file paths one annotation lists before
+# it says "and N more"; the job summary always lists every file.
+PLAN_LOCK_GATE_FILES_SHOWN="${PLAN_LOCK_GATE_FILES_SHOWN:-20}"
+case "$PLAN_LOCK_GATE_FILES_SHOWN" in ''|*[!0-9]*|0) PLAN_LOCK_GATE_FILES_SHOWN=20 ;; esac
+
+# _plg_esc <text> — escape a value for a workflow-command message (% CR LF), so
+# a path cannot end an annotation early or inject a second one.
+_plg_esc() {
+  local v="${1//%/%25}"
+  v="${v//$'\r'/%0D}"
+  printf '%s' "${v//$'\n'/%0A}"
+}
+
+# _plg_list <file> … — the first PLAN_LOCK_GATE_FILES_SHOWN args, escaped and
+# comma-joined, plus "and N more" when there are more.
+_plg_list() {
+  local out="" i=0 f
+  for f in "$@"; do
+    i=$((i + 1))
+    [ "$i" -le "$PLAN_LOCK_GATE_FILES_SHOWN" ] || break
+    out="${out:+$out, }$(_plg_esc "$f")"
+  done
+  [ "$#" -le "$PLAN_LOCK_GATE_FILES_SHOWN" ] \
+    || out="$out, and $(( $# - PLAN_LOCK_GATE_FILES_SHOWN )) more (the job summary lists every file)"
+  printf '%s' "$out"
+}
+
 # Decide on a changed-file list read from stdin (one repo-relative path/line).
-# return 0 = clean, 1 = collision (one ::error per colliding file). Requires
-# lock-table-cache.sh already sourced (ltc_covering_slug) + LTC_PROJ set.
-plan_lock_gate_decide() { # $1 = head ref (this PR's branch)
-  local head="$1" now cutoff f slug rc hit=0
+# return 0 = clean, 1 = red. Requires lock-table-cache.sh already sourced
+# (ltc_covering_slug) + LTC_PROJ set. $2, when non-empty, is a Markdown file
+# (the job's $GITHUB_STEP_SUMMARY) that gets the per-file detail; a failed
+# write there never changes the verdict.
+#
+# Annotation shape: ONE line per lock slug, never one per file. GitHub keeps
+# at most 10 error annotations per step, and the merge actors recover the
+# colliding slugs from them, so a per-file shape made any PR touching 10+
+# locked files unwaivable (Smatchet #2719). On a collision red, in order:
+#   1. the slug summary (PLAN_LOCK_GATE_SLUGS_PREFIX): every colliding slug.
+#      Its prose carries "overlaps the write set of plan-lock" with no quote
+#      after it, so a reader that predates it classifies the red as a
+#      collision (a slug like fix-missing-x must not read as infra) yet takes
+#      no slug from it;
+#   2. one infrastructure line for every file the lock table could not judge
+#      (before the per-lock lines, so the cap cannot drop it);
+#   3. one line per slug, naming its files, ending in the legacy collision
+#      phrase "… overlaps the write set of plan-lock '<slug>', held by a
+#      different branch." (a reader that predates the summary still parses it,
+#      and with 9 or more slugs it counts 10+ gate lines and fails closed).
+plan_lock_gate_decide() { # $1 = head ref (this PR's branch), $2 = optional detail file
+  local head="$1" detail="${2:-}" now cutoff f slug rc infra_rc="" s n line
+  local -a pairs=() infra=() slugs=() files=()
   if ! command -v ltc_covering_slug >/dev/null 2>&1; then
     echo "::error::plan-lock-gate: lock-table-cache.sh not sourced (ltc_covering_slug missing)."
     return 1
@@ -49,23 +106,62 @@ plan_lock_gate_decide() { # $1 = head ref (this PR's branch)
     [ -n "$f" ] || continue
     slug="$(ltc_covering_slug "$f" other "$head" "$cutoff" 2>/dev/null)"; rc=$?
     case "$rc" in
-      0) ;;            # covered -> slug is the colliding lock (handled below)
-      1) slug="" ;;    # table available, no covering lock -> clean
+      0) [ -n "$slug" ] && pairs+=("$slug"$'\t'"$f") ;;  # covered: slug is the colliding lock
+      1) ;;            # table available, no covering lock -> clean
       *)               # 2 (undetermined) / unexpected -> FAIL CLOSED.
         # Layer C is the fail-closed hard net: unlike Layers A/B (advisory,
         # fail-open), an unverifiable lock state here must red, not silently
         # pass — a net that can't evaluate its input must fail loud.
-        echo "::error file=$f::plan-lock-gate: lock table unavailable/undetermined (rc=$rc) while evaluating '$f'; the fail-closed gate refuses to pass on an unverifiable lock state. Fix the refs/locks fetch and re-run this gate. If it keeps failing, the override stays the escape (the merge gate never treats an infrastructure red as stale): the 'plan-lock-out-of-band' label PLUS a 'plan-lock-disposition:<reason>' label or PR-body line saying why."
-        hit=1
-        continue
+        infra+=("$f"); [ -n "$infra_rc" ] || infra_rc="$rc"
         ;;
     esac
-    if [ -n "$slug" ]; then
-      echo "::error file=$f::plan-lock-gate: '$f' overlaps the write set of plan-lock '$slug', held by a different branch. File or extend a lock (agents/scripts/core/lock-claim-update.sh <slug> <write-set-file>) or coordinate. Override: apply the 'plan-lock-out-of-band' label PLUS a 'plan-lock-disposition:$slug' label or a PR-body line 'plan-lock-disposition: $slug — <why crossing it is safe>' (the slug opens the reason; the label alone is not honoured). If '$slug' is later released or ages past the 14-day cutoff, re-run this gate instead: the merge gate refuses to override a collision red that no longer collides."
-      hit=1
-    fi
   done
-  return "$hit"
+  [ "${#pairs[@]}" -gt 0 ] || [ "${#infra[@]}" -gt 0 ] || return 0
+
+  if [ "${#pairs[@]}" -gt 0 ]; then
+    while IFS= read -r s; do slugs+=("$s"); done \
+      < <(printf '%s\n' "${pairs[@]}" | cut -f1 | LC_ALL=C sort -u)
+    line="$(IFS=,; printf '%s' "${slugs[*]}")"
+    echo "::error::${PLAN_LOCK_GATE_SLUGS_PREFIX}${#slugs[@]} [$(_plg_esc "$line")] — this PR overlaps the write set of plan-lock(s) held by other branches, listed here. One line per lock follows; each lock needs its own disposition."
+  fi
+  # The infrastructure line goes right after the summary, ahead of the
+  # per-lock lines: with 8+ locks those would push it past the 10-per-step
+  # cap, and a dropped infra line turns an infra red into a "stale" collision.
+  if [ "${#infra[@]}" -gt 0 ]; then
+    echo "::error::plan-lock-gate: lock table unavailable/undetermined (rc=${infra_rc}) while evaluating ${#infra[@]} changed file(s) ($(_plg_list "${infra[@]}")); the fail-closed gate refuses to pass on an unverifiable lock state. Fix the refs/locks fetch and re-run this gate. If it keeps failing, the override stays the escape (the merge gate never treats an infrastructure red as stale): the 'plan-lock-out-of-band' label PLUS a 'plan-lock-disposition:<reason>' label or PR-body line saying why."
+  fi
+  if [ "${#pairs[@]}" -gt 0 ]; then
+    for s in "${slugs[@]}"; do
+      files=()
+      for line in "${pairs[@]}"; do
+        [ "${line%%$'\t'*}" = "$s" ] && files+=("${line#*$'\t'}")
+      done
+      n="${#files[@]}"
+      echo "::error::plan-lock-gate: ${n} changed file(s) ($(_plg_list "${files[@]}")) — each overlaps the write set of plan-lock '$(_plg_esc "$s")', held by a different branch. File or extend a lock (agents/scripts/core/lock-claim-update.sh <slug> <write-set-file>) or coordinate. Override: apply the 'plan-lock-out-of-band' label PLUS a 'plan-lock-disposition:$(_plg_esc "$s")' label or a PR-body line 'plan-lock-disposition: $(_plg_esc "$s") — <why crossing it is safe>' (the slug opens the reason; the label alone is not honoured). If '$(_plg_esc "$s")' is later released or ages past the 14-day cutoff, re-run this gate instead: the merge gate refuses to override a collision red that no longer collides."
+    done
+  fi
+
+  if [ -n "$detail" ]; then
+    {
+      echo "## Plan-lock gate"
+      echo
+      for s in ${slugs[@]+"${slugs[@]}"}; do  # (empty-array-safe under set -u on bash < 4.4)
+        echo "### plan-lock \`$s\` (held by a different branch)"
+        echo
+        for line in "${pairs[@]}"; do
+          [ "${line%%$'\t'*}" = "$s" ] && printf -- "- \`%s\`\n" "${line#*$'\t'}"
+        done
+        echo
+      done
+      if [ "${#infra[@]}" -gt 0 ]; then
+        echo "### Lock table undetermined (rc=${infra_rc}) for"
+        echo
+        for f in "${infra[@]}"; do printf -- "- \`%s\`\n" "$f"; done
+        echo
+      fi
+    } >> "$detail" 2>/dev/null || true
+  fi
+  return 1
 }
 
 _plan_lock_gate_main() {
@@ -123,7 +219,7 @@ _plan_lock_gate_main() {
     exit 1
   fi
 
-  if printf '%s\n' "$changed" | plan_lock_gate_decide "$head"; then
+  if printf '%s\n' "$changed" | plan_lock_gate_decide "$head" "${GITHUB_STEP_SUMMARY:-}"; then
     echo "plan-lock-gate: no cross-branch plan-lock collision."
     exit 0
   fi

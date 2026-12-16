@@ -76,6 +76,138 @@ run_decide() { # $1 = head ref, $2 = newline-separated changed paths
     [[ "$output" == *"undetermined"* ]]
 }
 
+# A lock table of three cross-branch locks, one directory each.
+three_locks() {
+    local t; t="$(date -u +%s)"
+    {
+        printf 'feat/a\t%s\talpha-lock\tSource/A/\n' "$t"
+        printf 'feat/b\t%s\tbeta-lock\tSource/B/\n' "$t"
+        printf 'feat/c\t%s\tgamma-lock\tSource/C/\n' "$t"
+    } > "$ROWS"
+}
+
+@test "decide: one slug over 15 files -> a slug summary + ONE per-lock line, never one per file" {
+    # GitHub keeps 10 error annotations per step; a per-file shape made a 10+
+    # file red unwaivable (Smatchet #2719). Two lines, whatever the file count.
+    local files="" i
+    for i in $(seq 1 15); do files+="Source/Core/src/Persistence/F$i.cpp"$'\n'; done
+    run run_decide my-feature "$files"
+    [ "$status" -eq 1 ]
+    [ "$(grep -c '^::error' <<<"$output")" -eq 2 ]
+    [ "$(sed -n 1p <<<"$output")" = "::error::plan-lock-gate: plan-lock-slugs: 1 [otherslug] — this PR overlaps the write set of plan-lock(s) held by other branches, listed here. One line per lock follows; each lock needs its own disposition." ]
+    line2="$(sed -n 2p <<<"$output")"
+    [[ "$line2" == "::error::plan-lock-gate: 15 changed file(s) (Source/Core/src/Persistence/F1.cpp, "* ]]
+    [[ "$line2" == *"F15.cpp) — each overlaps the write set of plan-lock 'otherslug', held by a different branch. File or extend"* ]]
+    [[ "$line2" == *"'plan-lock-disposition:otherslug' label or a PR-body line 'plan-lock-disposition: otherslug — <why crossing it is safe>'"* ]]
+}
+
+@test "decide: 3 slugs over 12 files -> summary lists all three sorted, then one line per lock" {
+    three_locks
+    local files="" d i
+    for d in C A B; do for i in 1 2 3 4; do files+="Source/$d/f$i.cpp"$'\n'; done; done
+    run run_decide my-feature "$files"
+    [ "$status" -eq 1 ]
+    [ "$(grep -c '^::error' <<<"$output")" -eq 4 ]
+    [[ "$(sed -n 1p <<<"$output")" == "::error::plan-lock-gate: plan-lock-slugs: 3 [alpha-lock,beta-lock,gamma-lock] — "* ]]
+    [[ "$(sed -n 2p <<<"$output")" == *"4 changed file(s) (Source/A/f1.cpp, Source/A/f2.cpp, Source/A/f3.cpp, Source/A/f4.cpp) — each overlaps the write set of plan-lock 'alpha-lock'"* ]]
+    [[ "$(sed -n 3p <<<"$output")" == *"plan-lock 'beta-lock', held by"* ]]
+    [[ "$(sed -n 4p <<<"$output")" == *"plan-lock 'gamma-lock', held by"* ]]
+}
+
+@test "decide: a long file list is capped per annotation; the job summary lists every file" {
+    local files="" i sum
+    for i in $(seq 1 7); do files+="Source/Core/src/Persistence/F$i.cpp"$'\n'; done
+    sum="$(mktemp)"
+    run bash -c ". '$LIB' >/dev/null 2>&1; . '$GATE' >/dev/null 2>&1
+        PLAN_LOCK_GATE_FILES_SHOWN=3
+        printf '%s' '$files' | plan_lock_gate_decide my-feature '$sum'"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"7 changed file(s) (Source/Core/src/Persistence/F1.cpp, Source/Core/src/Persistence/F2.cpp, Source/Core/src/Persistence/F3.cpp, and 4 more (the job summary lists every file)) — each overlaps"* ]]
+    grep -qx '### plan-lock `otherslug` (held by a different branch)' "$sum"
+    [ "$(grep -c '^- `Source/Core/src/Persistence/F[0-9]*.cpp`$' "$sum")" -eq 7 ]
+    rm -f "$sum"
+}
+
+@test "decide: a path's % / CR / LF is escaped, so it cannot end or inject an annotation" {
+    run run_decide my-feature "Source/Core/src/Persistence/a%0Ab.cpp"
+    [ "$status" -eq 1 ]
+    [ "$(grep -c '^::error' <<<"$output")" -eq 2 ]
+    [[ "$output" == *"(Source/Core/src/Persistence/a%250Ab.cpp)"* ]]
+    run run_decide my-feature $'Source/Core/src/Persistence/c\rd.cpp'
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"(Source/Core/src/Persistence/c%0Dd.cpp)"* ]]
+    [[ "$output" != *$'\r'* ]]
+    # LF cannot arrive inside a stdin line, so pin the escaper itself.
+    [ "$(. "$GATE" >/dev/null 2>&1; _plg_esc $'x\ny\rz%')" = "x%0Ay%0Dz%25" ]
+}
+
+@test "decide: the summary reads as a collision to a pre-summary reader, yet yields it no slug" {
+    # An older merge actor classifies a red by "overlaps the write set of
+    # plan-lock" before its infra regex, and takes slugs only after the phrase
+    # with a quote. The summary must hit the first and never the second, or a
+    # slug like fix-missing-x makes an old reader call a collision red infra.
+    printf 'feat/other\t%s\tfix-missing-x\tSource/X/\n' "$(date -u +%s)" > "$ROWS"
+    run run_decide my-feature "Source/X/a.cpp"
+    [ "$status" -eq 1 ]
+    local sum; sum="$(sed -n 1p <<<"$output")"
+    [[ "$sum" == *"plan-lock-slugs: 1 [fix-missing-x]"* ]]
+    [[ "$sum" == *"overlaps the write set of plan-lock"* ]]
+    [[ "$sum" != *"overlaps the write set of plan-lock '"* ]]
+}
+
+@test "decide: a mixed red prints summary, then the infra line, then the per-lock lines" {
+    # The infra line must precede the per-lock lines: with 8+ locks they would
+    # push it past GitHub's 10-per-step cap and the red would read as stale.
+    run bash -c ". '$LIB' >/dev/null 2>&1; . '$GATE' >/dev/null 2>&1
+        ltc_covering_slug() { case \"\$1\" in u*) return 2 ;; *) printf 'lock-%s' \"\${1%%.*}\"; return 0 ;; esac; }
+        printf '%s\n' a.cpp b.cpp c.cpp d.cpp e.cpp f.cpp g.cpp h.cpp i.cpp u1.cpp | plan_lock_gate_decide my-feature"
+    [ "$status" -eq 1 ]
+    [ "$(grep -c '^::error' <<<"$output")" -eq 11 ]
+    [[ "$(sed -n 1p <<<"$output")" == "::error::plan-lock-gate: plan-lock-slugs: 9 ["* ]]
+    [[ "$(sed -n 2p <<<"$output")" == "::error::plan-lock-gate: lock table unavailable/undetermined (rc=2) while evaluating 1 changed file(s) (u1.cpp);"* ]]
+    [[ "$(sed -n 3p <<<"$output")" == *"plan-lock 'lock-a', held by"* ]]
+}
+
+@test "decide: every undetermined file folds into ONE infrastructure line" {
+    run bash -c ". '$LIB' >/dev/null 2>&1; . '$GATE' >/dev/null 2>&1
+        ltc_covering_slug() { return 2; }
+        for i in \$(seq 1 12); do printf 'f%s.cpp\n' \"\$i\"; done | plan_lock_gate_decide my-feature"
+    [ "$status" -eq 1 ]
+    [ "$(grep -c '^::error' <<<"$output")" -eq 1 ]
+    [[ "$output" == "::error::plan-lock-gate: lock table unavailable/undetermined (rc=2) while evaluating 12 changed file(s) (f1.cpp, "* ]]
+    [[ "$output" == *"unverifiable lock state"* ]]
+    [[ "$output" != *"plan-lock-slugs"* ]]
+}
+
+@test "PLAN_LOCK_GATE_SLUGS_PREFIX: the gate and the readers' parser agree byte for byte" {
+    local a b
+    a="$(. "$GATE" >/dev/null 2>&1; printf '%s' "$PLAN_LOCK_GATE_SLUGS_PREFIX")"
+    b="$(. "$REPO_ROOT/agents/scripts/core/merge-gates.d/20-planlock-slugs.sh"; printf '%s' "$MERGE_GATES_PLANLOCK_SLUGS_PREFIX")"
+    [ -n "$a" ]
+    [ "$a" = "$b" ]
+}
+
+@test "round trip: the readers' parser recovers every slug from the gate's own output, even cut to 10 annotations" {
+    # 12 locks -> 13 gate lines; GitHub would keep the first 10. The re-check
+    # sees them all; the annotation reader sees 10 and trusts the summary.
+    local i t files="" out
+    t="$(date -u +%s)"
+    : > "$ROWS"
+    for i in $(seq 10 21); do
+        printf 'feat/o%s\t%s\tlock-%s\tSource/L%s/\n' "$i" "$t" "$i" "$i" >> "$ROWS"
+        files+="Source/L$i/x.cpp"$'\n'
+    done
+    run run_decide my-feature "$files"
+    [ "$status" -eq 1 ]
+    [ "$(grep -c '^::error' <<<"$output")" -eq 13 ]
+    local want="lock-10 lock-11 lock-12 lock-13 lock-14 lock-15 lock-16 lock-17 lock-18 lock-19 lock-20 lock-21"
+    out="$(. "$REPO_ROOT/agents/scripts/core/merge-gates.d/20-planlock-slugs.sh"; printf '%s\n' "$output" | _mg_planlock_gate_slugs recheck)"
+    [ "$out" = "complete $want" ]
+    out="$(. "$REPO_ROOT/agents/scripts/core/merge-gates.d/20-planlock-slugs.sh"
+        printf '%s\n' "$output" | head -n 10 | sed 's/^::error::\(plan-lock-gate:\)/\1/' | _mg_planlock_gate_slugs annotations)"
+    [ "$out" = "complete $want" ]
+}
+
 @test "PLAN_LOCK_GATE_INFRA_RE: the collision message never matches it; the undetermined one does" {
     # merge-gates.sh classifies a red run as a (stale-able) collision or an
     # infra failure from these messages. A collision line that picked up an
