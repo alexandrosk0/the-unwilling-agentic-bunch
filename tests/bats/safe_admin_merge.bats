@@ -74,7 +74,8 @@ if [ "$1" = "api" ]; then
     case "$2" in
         */pulls/*/files*)
             case "$_filter" in
-                *'.filename | @base64'*)   # the re-check's list: $SAM_STUB_PR_DIFF, true names
+                *@tsv*) ;;   # the plan CI-proof gate's list (below)
+                *.filename*@base64*)   # the re-check's list: $SAM_STUB_PR_DIFF, true names
                     if [ -n "${SAM_STUB_PR_DIFF:-}" ]; then
                         printf '%s\n' "$SAM_STUB_PR_DIFF" | jq -R . | jq -s 'map({filename: .})'
                     else

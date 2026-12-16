@@ -152,16 +152,21 @@ case "$1" in
                     _prev="$_a"
                 done
                 case "$_filter" in
-                    *'.filename | @base64'*)
+                    *@tsv*) ;;   # the plan CI-proof gate's list (below)
+                    *.filename*@base64*)
                         # The stale-red Plan-lock re-check's changed-file list:
                         # MERGE_GATES_STUB_PR_DIFF, one true name per line
-                        # (unset/empty -> []; "fail" -> error).
+                        # (unset/empty -> []; "fail" -> error), plus
+                        # MERGE_GATES_STUB_PR_RENAMES, one "old<TAB>new" per
+                        # line, served as {filename: new, previous_filename: old}.
                         [ "${MERGE_GATES_STUB_PR_DIFF:-}" = fail ] && { echo "gh: stub pr files error" >&2; exit 1; }
-                        if [ -n "${MERGE_GATES_STUB_PR_DIFF:-}" ]; then
-                            printf '%s\n' "$MERGE_GATES_STUB_PR_DIFF" | jq -R . | jq -s 'map({filename: .})'
-                        else
-                            printf '[]'
-                        fi | "${MERGE_GATES_STUB_JQ:-jq}" -r "$_filter"; exit $? ;;
+                        {
+                            [ -z "${MERGE_GATES_STUB_PR_DIFF:-}" ] \
+                                || printf '%s\n' "$MERGE_GATES_STUB_PR_DIFF" | jq -R '{filename: .}'
+                            [ -z "${MERGE_GATES_STUB_PR_RENAMES:-}" ] \
+                                || printf '%s\n' "$MERGE_GATES_STUB_PR_RENAMES" \
+                                    | jq -R 'split("\t") | {status: "renamed", previous_filename: .[0], filename: .[1]}'
+                        } | jq -s . | "${MERGE_GATES_STUB_JQ:-jq}" -r "$_filter"; exit $? ;;
                 esac
                 [ "${MERGE_GATES_STUB_PR_FILES_JSON:-}" = fail ] && { echo "gh: stub pr files error" >&2; exit 1; }
                 printf '%s' "${MERGE_GATES_STUB_PR_FILES_JSON:-[]}" | "${MERGE_GATES_STUB_JQ:-jq}" -r "$_filter"; exit $?
@@ -2337,6 +2342,24 @@ planlock_two_lock_rows() {
     run poll_merge_gates org repo 1
     [ "$status" -eq 1 ]
     [[ "$output" == *"no plan-lock-disposition names the colliding lock slug(s): src-lock."* ]]
+    rm -f "$f"
+}
+
+@test "plan-lock slugs: a rename OUT of a locked path still collides in the re-check (previous_filename counts)" {
+    # The CI gate judges both sides of a rename; the re-check must too, or a
+    # live collision on the old path reads as stale and the lock drops out of
+    # the slug set.
+    local f rows="$BATS_TEST_TMPDIR/lock-rows" t
+    t="$(date -u +%s)"
+    printf 'claude/a\t%s\told-lock\tsrc/locked/\nclaude/b\t%s\tdocs-lock\tdocs/y.md\n' "$t" "$t" > "$rows"
+    export LTC_ROWS_OVERRIDE="$rows"
+    export MERGE_GATES_STUB_PR_DIFF="docs/y.md"
+    export MERGE_GATES_STUB_PR_RENAMES=$'src/locked/a.cpp\tsrc/free/a.cpp'
+    f="$(planlock_waived_fixture docs-lock)"
+    set_fixture "$f"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"no plan-lock-disposition names the colliding lock slug(s): old-lock."* ]]
     rm -f "$f"
 }
 
