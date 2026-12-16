@@ -76,6 +76,26 @@ run_decide() { # $1 = head ref, $2 = newline-separated changed paths
     [[ "$output" == *"undetermined"* ]]
 }
 
+@test "decide: annotation shape — one ::error per colliding file (characterization)" {
+    # Pins today's shape: every colliding file is its own ::error annotation.
+    # GitHub keeps at most 10 error annotations per step, so 12 files under one
+    # lock print 12 lines and the readers cannot trust the slug list.
+    local files="" i
+    for i in $(seq 1 12); do files+="Source/Core/src/Persistence/F$i.cpp"$'\n'; done
+    run run_decide my-feature "$files"
+    [ "$status" -eq 1 ]
+    [ "$(grep -c '^::error' <<<"$output")" -eq 12 ]
+    [ "$(grep -c "overlaps the write set of plan-lock 'otherslug'" <<<"$output")" -eq 12 ]
+}
+
+@test "decide: annotation shape — one ::error per undetermined file (characterization)" {
+    run bash -c ". '$LIB' >/dev/null 2>&1; . '$GATE' >/dev/null 2>&1
+        ltc_covering_slug() { return 2; }
+        printf 'a.cpp\nb.cpp\nc.cpp\n' | plan_lock_gate_decide my-feature"
+    [ "$status" -eq 1 ]
+    [ "$(grep -c '^::error file=' <<<"$output")" -eq 3 ]
+}
+
 @test "PLAN_LOCK_GATE_INFRA_RE: the collision message never matches it; the undetermined one does" {
     # merge-gates.sh classifies a red run as a (stale-able) collision or an
     # infra failure from these messages. A collision line that picked up an
