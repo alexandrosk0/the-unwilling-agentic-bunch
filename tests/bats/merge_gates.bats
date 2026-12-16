@@ -2266,6 +2266,46 @@ planlock_two_lock_rows() {
     rm -f "$f"
 }
 
+@test "plan-lock slugs: ONE file under two locks, a disposition naming only one -> waiver REFUSED, the other named" {
+    # A file two locks both cover must report both slugs; reporting only the
+    # first let one disposition waive a crossing of the second.
+    local f rows="$BATS_TEST_TMPDIR/lock-rows" t
+    t="$(date -u +%s)"
+    printf 'claude/a\t%s\tdocs-index\tdocs/plans/INDEX.md\nclaude/b\t%s\tplans-dir\tdocs/plans/\n' "$t" "$t" > "$rows"
+    export LTC_ROWS_OVERRIDE="$rows"
+    export MERGE_GATES_STUB_PR_DIFF="docs/plans/INDEX.md"
+    f="$(planlock_waived_fixture docs-index)"
+    set_fixture "$f"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"no plan-lock-disposition names the colliding lock slug(s): plans-dir."* ]]
+    [[ "$output" == *"colliding now: docs-index plans-dir"* ]]
+    rm -f "$f"
+    f="$(planlock_waived_fixture docs-index $'## Intent\nx\n\n- plan-lock-disposition: plans-dir — coordinated\n')"
+    set_fixture "$f"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"GATES_PASSED"* ]]
+    rm -f "$f"
+}
+
+@test "plan-lock slugs: a C-quoted non-ASCII path from 'gh pr diff --name-only' still collides (never refused as stale)" {
+    # gh prints a non-ASCII name git-quoted ("docs/\303\251.md"); read raw it
+    # matched no lock, so the re-check called a live collision stale.
+    local f rows="$BATS_TEST_TMPDIR/lock-rows"
+    printf 'claude/a\t%s\taccent-lock\tdocs/\303\251.md\n' "$(date -u +%s)" > "$rows"
+    export LTC_ROWS_OVERRIDE="$rows"
+    export MERGE_GATES_STUB_PR_DIFF='"docs/\303\251.md"'
+    export MERGE_GATES_STUB_PLANLOCK_ANNOTATIONS="plan-lock-gate: 1 changed file(s) (docs/x.md) — each overlaps the write set of plan-lock 'accent-lock', held by a different branch."
+    f="$(planlock_waived_fixture accent-lock)"
+    set_fixture "$f"
+    run poll_merge_gates org repo 1
+    [[ "$output" != *"stale red"* ]]
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"downgraded=Plan-lock gate"* ]]
+    rm -f "$f"
+}
+
 @test "plan-lock slugs: a slug is named only as a whole word (docs-index-v2 does not name docs-index)" {
     local f rows="$BATS_TEST_TMPDIR/lock-rows"
     printf 'claude/a\t%s\tdocs-index\tdocs/plans/INDEX.md\n' "$(date -u +%s)" > "$rows"

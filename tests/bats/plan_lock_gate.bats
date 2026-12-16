@@ -227,6 +227,104 @@ three_locks() {
     grep -qiE "$re" <<<"$output"
 }
 
+# ---- path bytes + multi-lock coverage -------------------------------------
+
+# stdin = NUL-separated changed files (the CI entry point's own feed).
+run_decide_nul() { # $1 = head ref, $2.. = changed paths
+    local head="$1"; shift
+    ( . "$LIB" >/dev/null 2>&1; . "$GATE" >/dev/null 2>&1
+      printf '%s\0' "$@" | plan_lock_gate_decide "$head" "" nul )
+}
+
+@test "decide (nul): a non-ASCII path, a path with a space, and one with a newline under a lock all red" {
+    local t; t="$(date -u +%s)"
+    {
+        printf 'feat/other\t%s\taccent-lock\tdocs/\303\251.md\n' "$t"
+        printf 'feat/other\t%s\tspace-lock\tdocs/with space.md\n' "$t"
+        printf 'feat/other\t%s\tnl-lock\tdocs/nl/\n' "$t"
+    } > "$ROWS"
+    run run_decide_nul my-feature $'docs/\303\251.md'
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"plan-lock-slugs: 1 [accent-lock]"* ]]
+    [[ "$output" == *$'(docs/\303\251.md)'* ]]
+    run run_decide_nul my-feature "docs/with space.md"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"plan-lock-slugs: 1 [space-lock]"* ]]
+    run run_decide_nul my-feature $'docs/nl/a\nb.md' "docs/free.md"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"plan-lock-slugs: 1 [nl-lock]"* ]]
+    [[ "$output" == *"(docs/nl/a%0Ab.md)"* ]]
+    [ "$(grep -c '^::error' <<<"$output")" -eq 2 ]
+}
+
+@test "decide (newline): a git C-quoted line is unquoted before matching; a malformed one fails closed" {
+    printf 'feat/other\t%s\taccent-lock\tdocs/\303\251.md\n' "$(date -u +%s)" > "$ROWS"
+    run run_decide my-feature '"docs/\303\251.md"'
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"plan-lock-slugs: 1 [accent-lock]"* ]]
+    [[ "$output" == *$'(docs/\303\251.md)'* ]]
+    run run_decide my-feature '"docs/tab\there \"q\" back\\slash.md"'
+    [ "$status" -eq 0 ]
+    # Escapes that are not git's (or a truncated octal) never pass silently.
+    run run_decide my-feature '"docs/bad\q.md"'
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"undetermined"* ]]
+    run run_decide my-feature '"docs/\30"'
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"undetermined"* ]]
+    [ "$(. "$GATE" >/dev/null 2>&1; _plg_unquote '"a\tb\\\"c\303\251"')" = $'a\tb\\"c\303\251' ]
+    [ "$(. "$GATE" >/dev/null 2>&1; _plg_unquote 'plain "x".md')" = 'plain "x".md' ]
+}
+
+@test "decide: a file covered by TWO locks reports both slugs (summary, per-lock lines, job summary)" {
+    local t sum; t="$(date -u +%s)"
+    {
+        printf 'feat/b\t%s\tzeta-lock\tdocs/plans/\n' "$t"
+        printf 'feat/a\t%s\talpha-lock\tdocs/plans/INDEX.md\n' "$t"
+        printf 'feat/a\t%s\talpha-lock\tdocs/\n' "$t"
+    } > "$ROWS"
+    sum="$(mktemp)"
+    run bash -c ". '$LIB' >/dev/null 2>&1; . '$GATE' >/dev/null 2>&1
+        printf 'docs/plans/INDEX.md\n' | plan_lock_gate_decide my-feature '$sum'"
+    [ "$status" -eq 1 ]
+    [ "$(grep -c '^::error' <<<"$output")" -eq 3 ]
+    [[ "$(sed -n 1p <<<"$output")" == "::error::plan-lock-gate: plan-lock-slugs: 2 [alpha-lock,zeta-lock] — "* ]]
+    [[ "$(sed -n 2p <<<"$output")" == *"(docs/plans/INDEX.md) — each overlaps the write set of plan-lock 'alpha-lock', held by"* ]]
+    [[ "$(sed -n 3p <<<"$output")" == *"(docs/plans/INDEX.md) — each overlaps the write set of plan-lock 'zeta-lock', held by"* ]]
+    grep -qx '### plan-lock `alpha-lock` (held by a different branch)' "$sum"
+    grep -qx '### plan-lock `zeta-lock` (held by a different branch)' "$sum"
+    [ "$(grep -cx '- `docs/plans/INDEX.md`' "$sum")" -eq 2 ]
+    rm -f "$sum"
+    # The readers' parser needs a disposition per slug: naming one is refused.
+    local set
+    set="$(. "$REPO_ROOT/agents/scripts/core/merge-gates.d/20-planlock-slugs.sh"; printf '%s\n' "$output" | _mg_planlock_gate_slugs recheck)"
+    [ "$set" = "complete alpha-lock zeta-lock" ]
+    run bash -c ". '$REPO_ROOT/agents/scripts/core/merge-gates.d/20-planlock-slugs.sh'; _mg_planlock_slug_report '$set' 'alpha-lock'"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"colliding lock slug(s): zeta-lock."* ]]
+    run bash -c ". '$REPO_ROOT/agents/scripts/core/merge-gates.d/20-planlock-slugs.sh'; _mg_planlock_slug_report '$set' 'alpha-lock zeta-lock'"
+    [ "$status" -eq 1 ]
+}
+
+@test "ltc_covering_slugs: every covering lock, sorted and de-duplicated; ltc_covering_slug keeps the first" {
+    local t; t="$(date -u +%s)"
+    {
+        printf 'feat/b\t%s\tzeta\tdocs/plans/\n' "$t"
+        printf 'feat/a\t%s\talpha\tdocs/plans/INDEX.md\n' "$t"
+        printf 'feat/a\t%s\talpha\tdocs/\n' "$t"
+        printf 'my-feature\t%s\tmine\tdocs/\n' "$t"
+    } > "$ROWS"
+    run bash -c ". '$LIB' >/dev/null 2>&1; ltc_covering_slugs docs/plans/INDEX.md other my-feature"
+    [ "$status" -eq 0 ]
+    [ "$output" = $'alpha\nzeta' ]
+    run bash -c ". '$LIB' >/dev/null 2>&1; ltc_covering_slug docs/plans/INDEX.md other my-feature"
+    [ "$status" -eq 0 ]
+    [ "$output" = "zeta" ]
+    run bash -c ". '$LIB' >/dev/null 2>&1; ltc_covering_slugs src/x.cpp other my-feature"
+    [ "$status" -eq 1 ]
+    [ -z "$output" ]
+}
+
 # ---- fail-CLOSED base + three-dot symmetry (against a throwaway git fixture) --
 
 planlock_repo() {
@@ -285,5 +383,26 @@ planlock_repo_teardown() { rm -rf "$PROJ" 2>/dev/null || true; }
     run bash -c "cd '$PROJ' && PLAN_LOCK_BASE_REF=develop PLAN_LOCK_HEAD_REF=my-feature LTC_ROWS_OVERRIDE='$ROWS' bash '$GATE'"
     [ "$status" -eq 1 ]
     [[ "$output" == *"otherslug"* ]]
+    planlock_repo_teardown
+}
+
+@test "main: a non-ASCII / space / newline path in the real diff still reds (no C-quoted miss)" {
+    planlock_repo
+    git -C "$PROJ" update-ref refs/remotes/origin/develop develop
+    local t; t="$(date -u +%s)"
+    {
+        printf 'feat/other\t%s\taccent-lock\tdocs/\303\251.md\n' "$t"
+        printf 'feat/other\t%s\tspace-lock\tdocs/with space.md\n' "$t"
+        printf 'feat/other\t%s\tnl-lock\tdocs/nl/\n' "$t"
+    } > "$ROWS"
+    ( cd "$PROJ" && git -c core.quotePath=true checkout -q -b my-feature && mkdir -p docs/nl \
+        && echo y > $'docs/\303\251.md' && echo y > "docs/with space.md" && echo y > $'docs/nl/a\nb.md' \
+        && git add -A && git commit -qm paths )
+    run bash -c "cd '$PROJ' && git config core.quotePath true && PLAN_LOCK_BASE_REF=develop PLAN_LOCK_HEAD_REF=my-feature LTC_ROWS_OVERRIDE='$ROWS' bash '$GATE'"
+    [ "$status" -eq 1 ]
+    [[ "$(sed -n 1p <<<"$output")" == "::error::plan-lock-gate: plan-lock-slugs: 3 [accent-lock,nl-lock,space-lock] — "* ]]
+    [[ "$output" == *$'(docs/\303\251.md)'* ]]
+    [[ "$output" == *"(docs/nl/a%0Ab.md)"* ]]
+    [[ "$output" == *"(docs/with space.md)"* ]]
     planlock_repo_teardown
 }
