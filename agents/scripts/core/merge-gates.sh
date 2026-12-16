@@ -368,7 +368,8 @@ _mg_planlock_annotations() {
 # the run or its annotations cannot be read. Only a collision red can go
 # stale; an infra red persists across re-runs, so the override stays its escape.
 # Only the gate's OWN ::error lines classify (failure level, message starting
-# `plan-lock-gate:`), one line at a time, collision phrase first: a runner or
+# `plan-lock-gate:`), one line at a time, collision lines (the slug summary and
+# the collision phrase) first: a runner or
 # checkout warning, or a path / slug in a collision line that happens to
 # contain "failed" or "missing", must not turn a collision into infra.
 _mg_planlock_red_cause() {
@@ -380,7 +381,10 @@ _mg_planlock_red_cause() {
     local line cause=unknown
     while IFS= read -r line; do
         case "$line" in plan-lock-gate:*) ;; *) continue ;; esac
-        if [[ "$line" == *"overlaps the write set of plan-lock"* ]]; then
+        # The slug summary lists slugs, and a slug may spell an infra word
+        # (`fix-missing-x`), so it classifies as a collision before the regex.
+        if [[ "$line" == "$MERGE_GATES_PLANLOCK_SLUGS_PREFIX"* ]] \
+            || [[ "$line" == *"overlaps the write set of plan-lock"* ]]; then
             cause=collision
         elif printf '%s\n' "$line" | grep -qiE "$infra_re"; then
             echo infra
@@ -474,8 +478,10 @@ _mg_planlock_recheck_detail() {
 # infrastructure red stays a disposition saying why). A re-check that RAN and
 # judged a gate line ambiguous is a finding about the current lock table, not a
 # missing input, so it is never resolved from the annotations: the set stays
-# unknown. Annotations that are unreadable, ambiguous or possibly truncated
-# leave the set unknown too. Every unknown refuses the waiver: fail closed.
+# unknown. The annotations' slug summary (the gate's first line) gives the set
+# whatever the annotation count; without one, annotations at the per-step cap
+# may be truncated. Annotations that are unreadable, ambiguous or possibly
+# truncated leave the set unknown too. Every unknown refuses the waiver: fail closed.
 _MG_PLANLOCK_ANN_UNREADABLE="the re-check could not judge every changed file and the red run's annotations are unreadable"
 _mg_planlock_colliding_slugs() {
     local owner="$1" repo="$2" sha="$3" recheck="${4:-unknown}" msgs ann

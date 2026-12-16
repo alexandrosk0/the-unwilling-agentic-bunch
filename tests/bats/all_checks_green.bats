@@ -297,6 +297,57 @@ PL_ANN_INFRA='.planlock_annotations = ["plan-lock-gate: origin/develop does not 
     [[ "$output" == *"may be truncated"* ]]
 }
 
+# pl_gate_ann_jq <rows> <changed files> — a jq edit setting planlock_annotations
+# to the REAL gate's lines for that lock table (messages only, the first 10
+# as GitHub keeps them).
+pl_gate_ann_jq() {
+    local root; root="$(git rev-parse --show-toplevel)"
+    printf '.planlock_annotations = %s' "$(
+        ( export LTC_ROWS_OVERRIDE="$1" LTC_PROJ="$root" SMATCHET_REGISTRY_OS=posix
+          . "$root/agents/scripts/core/lock-table-cache.sh" >/dev/null 2>&1
+          . "$root/agents/scripts/core/plan-lock-gate.sh" >/dev/null 2>&1
+          printf '%s\n' "$2" | plan_lock_gate_decide my-feature || true ) \
+        | sed -n '1,10s/^::error::\(plan-lock-gate:\)/\1/p' | jq -R . | jq -cs .)"
+}
+
+@test "plan-lock per-slug rule: the #2719 replay — 2 slugs over 10 files, both named -> downgraded" {
+    # Ten colliding files filled the per-file annotation page and the aggregate
+    # refused a waiver that named both locks. The gate's slug summary fixes it.
+    local rows="$BATS_TEST_TMPDIR/rows" t files="" i ann
+    t="$(date -u +%s)"
+    printf 'claude/a\t%s\tatt-w3-s1-tracker-upload\tSource/Up/\nclaude/b\t%s\tinput-ux-w3-tpl-s3-templates\tSource/Tpl/\n' "$t" "$t" > "$rows"
+    for i in 1 2 3 4 5 6; do files+="Source/Up/f$i.cpp"$'\n'; done
+    for i in 1 2 3 4; do files+="Source/Tpl/f$i.cpp"$'\n'; done
+    ann="$(pl_gate_ann_jq "$rows" "$files")"
+    replay final "$GREEN_EDIT | setrun(\"Plan-lock gate\"; \"failure\") | .labels = [\"plan-lock-out-of-band\", \"plan-lock-disposition:att-w3-s1-tracker-upload\"] | .body = \"plan-lock-disposition: input-ux-w3-tpl-s3-templates — coordinated\" | $ann"
+    run bash "$ACG" --fixture "$SNAP"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"DOWNGRADED  Plan-lock gate (failure)"* ]]
+    replay final "$GREEN_EDIT | setrun(\"Plan-lock gate\"; \"failure\") | .labels = [\"plan-lock-out-of-band\", \"plan-lock-disposition:att-w3-s1-tracker-upload\"] | $ann"
+    run bash "$ACG" --fixture "$SNAP"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"slug(s): input-ux-w3-tpl-s3-templates."* ]]
+}
+
+@test "plan-lock per-slug rule: 12 slugs past the annotation cap -> the summary still requires every slug" {
+    local rows="$BATS_TEST_TMPDIR/rows" t files="" i ann labels='"plan-lock-out-of-band"'
+    t="$(date -u +%s)"
+    : > "$rows"
+    for i in $(seq 10 21); do
+        printf 'claude/o%s\t%s\tlock-%s\tdocs/l%s/\n' "$i" "$t" "$i" "$i" >> "$rows"
+        files+="docs/l$i/x.md"$'\n'
+    done
+    ann="$(pl_gate_ann_jq "$rows" "$files")"
+    for i in $(seq 10 20); do labels+=", \"plan-lock-disposition:lock-$i\""; done
+    replay final "$GREEN_EDIT | setrun(\"Plan-lock gate\"; \"failure\") | .labels = [$labels] | $ann"
+    run bash "$ACG" --fixture "$SNAP"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"slug(s): lock-21."* ]]
+    replay final "$GREEN_EDIT | setrun(\"Plan-lock gate\"; \"failure\") | .labels = [$labels, \"plan-lock-disposition:lock-21\"] | $ann"
+    run bash "$ACG" --fixture "$SNAP"
+    [ "$status" -eq 0 ]
+}
+
 @test "a missing shared plan-lock slug parser fails closed (exit 2)" {
     local d="$BATS_TEST_TMPDIR/core"
     mkdir -p "$d/merge-gates.d"
