@@ -2386,7 +2386,7 @@ planlock_two_lock_rows() {
     [[ "$(sed -n 1p <<<"$output")" != unknown* ]]
     MERGE_GATES_STUB_PR_RENAMES="$(seq -f 'old/g%g.md' 1 1000 | sed 's#.*#&\tnew/&#')"
     run _mg_planlock_recheck_detail org repo 1 my-feature abc123
-    [[ "$(sed -n 1p <<<"$output")" == "unknown (PR file list has 3000 "* ]]
+    [[ "$(sed -n 1p <<<"$output")" == "unknown (PR file list has 3000 file entries"* ]]
 }
 
 @test "plan-lock re-check: a file list at the files API's 3000 cap may be truncated -> unknown, never a short complete set" {
@@ -2399,7 +2399,7 @@ planlock_two_lock_rows() {
     export MERGE_GATES_STUB_PR_DIFF
     run _mg_planlock_recheck_detail org repo 1 my-feature abc123
     [ "$status" -eq 0 ]
-    [[ "$(sed -n 1p <<<"$output")" == "unknown (PR file list has 3000 names, the files API's cap"* ]]
+    [[ "$(sed -n 1p <<<"$output")" == "unknown (PR file list has 3000 file entries, the files API's cap"* ]]
     [ "$(sed -n 2p <<<"$output")" = "unknown" ]
     MERGE_GATES_STUB_PR_DIFF="$(seq -f 'docs/f%g.md' 1 2999)"
     run _mg_planlock_recheck_detail org repo 1 my-feature abc123
