@@ -6,8 +6,9 @@
 # Sourced by the merge-gates.sh entry point (via the explicit load list) AFTER
 # it has defined SCRIPT_DIR. Behaviour-preserving relocation of the former
 # top-level block: the meant-to-block allow-list constant, the prompt-shim
-# lazy-source, and the standalone gh_pr_ready_idempotent function. No logic
-# change — this is a pure split of the monolith (mirrors lint-rules.d/00-common.sh).
+# lazy-source, and the standalone gh_pr_ready_idempotent function (mirrors
+# lint-rules.d/00-common.sh). Also the head workflow-run helpers the poll loop
+# shares between its exit-7 and exit-8 probes.
 # ----------------------------------------------------------------------------
 
 # ----------------------------------------------------------------------------
@@ -47,6 +48,25 @@ if [ -f "$SCRIPT_DIR/merge-gates-prompt.sh" ]; then
     # shellcheck source=agents/scripts/core/merge-gates-prompt.sh
     source "$SCRIPT_DIR/merge-gates-prompt.sh"
 fi
+
+# ----------------------------------------------------------------------------
+# _mg_head_runs <owner> <repo> <head sha> — the head's workflow runs, first page,
+# one "id<TAB>status<TAB>conclusion<TAB>name" line per run. Non-zero on a probe
+# failure.
+# _mg_active_run_count <those lines> — how many are queued or running, i.e. can
+# still create check runs on the head.
+# ----------------------------------------------------------------------------
+_mg_head_runs() {
+    gh api "repos/$1/$2/actions/runs" \
+        -X GET -f "head_sha=$3" -f per_page=100 \
+        --jq '.workflow_runs[] | [.id, .status, (.conclusion // ""), .name] | @tsv' 2>/dev/null
+}
+
+_mg_active_run_count() {
+    printf '%s\n' "$1" \
+        | awk -F'\t' '$2=="queued" || $2=="in_progress" || $2=="waiting" || $2=="pending" || $2=="requested"' \
+        | grep -c . || true
+}
 
 # ----------------------------------------------------------------------------
 # gh_pr_ready_idempotent <pr_number>
