@@ -272,6 +272,82 @@ remote_ws() { # $1 = slug -> the write set on the remote, one path per line
     [ -z "$(git -C "$BARE" for-each-ref refs/locks/)" ]
 }
 
+# A mid-rebase worktree has a detached HEAD. Recording that as the literal
+# branch "detached" handed the lock to a branch nobody is on, and pre-push then
+# refused every push from the real owner (Smatchet PR #2781).
+remote_branch() { # $1 = slug -> the owner branch recorded on the remote
+    git -C "$BARE" cat-file blob "refs/locks/$1:claim.json" | jq -r '.branch'
+}
+strip_owner() { # $1 = slug -> rewrite the remote claim with an empty branch
+    local blob tree commit
+    blob="$(git -C "$BARE" cat-file blob "refs/locks/$1:claim.json" | jq -c '.branch = ""' | git -C "$BARE" hash-object -w --stdin)"
+    tree="$(printf '100644 blob %s\tclaim.json\n' "$blob" | git -C "$BARE" mktree)"
+    commit="$(git -C "$BARE" -c user.email=t@t -c user.name=t commit-tree "$tree" -m strip)"
+    git -C "$BARE" update-ref "refs/locks/$1" "$commit"
+}
+claim_on_feature_then_detach() { # $1 = LOCK_BRANCH recorded by the claim
+    git -C "$CLONE" checkout -qb feat/mine
+    bash -c "cd '$CLONE' && LOCK_BRANCH='$1' bash '$SCRIPTS_DIR/lock-claim.sh' upd-slug '$WS_FILE'" >/dev/null 2>&1
+    git -C "$CLONE" checkout -q --detach
+    unset LOCK_BRANCH
+    update_ws Source/A.cpp
+}
+
+@test "lock-claim-update: a detached HEAD keeps the recorded owner branch" {
+    claim_on_feature_then_detach feat/mine
+    run bash -c "cd '$CLONE' && bash '$SCRIPTS_DIR/lock-claim-update.sh' upd-slug '$SANDBOX/upd-ws.txt'"
+    [ "$status" -eq 0 ]
+    [ "$(remote_branch upd-slug)" = "feat/mine" ]
+    [ "$(remote_ws upd-slug)" = "Source/A.cpp" ]
+}
+
+@test "lock-claim-update: LOCK_BRANCH wins on a detached HEAD" {
+    claim_on_feature_then_detach feat/mine
+    run bash -c "cd '$CLONE' && LOCK_BRANCH=feat/next bash '$SCRIPTS_DIR/lock-claim-update.sh' upd-slug '$SANDBOX/upd-ws.txt'"
+    [ "$status" -eq 0 ]
+    [ "$(remote_branch upd-slug)" = "feat/next" ]
+}
+
+@test "lock-claim-update: a detached HEAD with no recorded owner to keep is refused, nothing written" {
+    for recorded in detached ''; do
+        git -C "$BARE" update-ref -d refs/locks/upd-slug
+        git -C "$CLONE" checkout -q -B develop
+        git -C "$CLONE" branch -qD feat/mine 2>/dev/null || true
+        # An empty LOCK_BRANCH would fall back to HEAD, so claim detached for it.
+        if [ -n "$recorded" ]; then
+            claim_on_feature_then_detach "$recorded"
+        else
+            claim_on_feature_then_detach feat/mine
+            strip_owner upd-slug
+        fi
+        before="$(git -C "$BARE" rev-parse refs/locks/upd-slug)"
+        run bash -c "cd '$CLONE' && bash '$SCRIPTS_DIR/lock-claim-update.sh' upd-slug '$SANDBOX/upd-ws.txt'"
+        [ "$status" -eq 2 ]
+        [[ "$output" == *"set LOCK_BRANCH"* ]]
+        [ "$(git -C "$BARE" rev-parse refs/locks/upd-slug)" = "$before" ]
+    done
+}
+
+@test "lock-claim-update: a detached HEAD with an unreadable claim is exit 4, nothing written" {
+    claim_on_feature_then_detach feat/mine
+    tree="$(git -C "$BARE" mktree </dev/null)"
+    bad="$(git -C "$BARE" -c user.email=t@t -c user.name=t commit-tree "$tree" -m no-claim)"
+    git -C "$BARE" update-ref refs/locks/upd-slug "$bad"
+    run bash -c "cd '$CLONE' && bash '$SCRIPTS_DIR/lock-claim-update.sh' upd-slug '$SANDBOX/upd-ws.txt'"
+    [ "$status" -eq 4 ]
+    [[ "$output" == *"cannot read the claim"* ]]
+    [ "$(git -C "$BARE" rev-parse refs/locks/upd-slug)" = "$bad" ]
+}
+
+@test "lock-claim: a detached HEAD with no LOCK_BRANCH is refused, nothing claimed" {
+    git -C "$CLONE" checkout -q --detach
+    unset LOCK_BRANCH
+    run bash -c "cd '$CLONE' && bash '$SCRIPTS_DIR/lock-claim.sh' det-slug '$WS_FILE'"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"set LOCK_BRANCH"* ]]
+    [ -z "$(git -C "$BARE" for-each-ref refs/locks/)" ]
+}
+
 # ---------- lock-release.sh ----------
 
 @test "lock-release: deletes a held lock, and an absent one is a no-op" {

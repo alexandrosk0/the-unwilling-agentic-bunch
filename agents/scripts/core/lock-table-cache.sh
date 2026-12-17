@@ -252,8 +252,9 @@ ltc_lock_rows() {
 #   $5 the slug, for mode=same-slug
 # mode=same      : a lock whose branch == mine (Layer A: my own seed -> allow).
 # mode=same-slug : that one lock ($5), and only while its branch == mine.
-# mode=other     : a lock whose branch is non-empty and != mine (Layer B/C: block).
-# An empty/detached lock branch is UNATTRIBUTABLE -> never matches "other"
+# mode=other     : a lock whose branch is attributable and != mine (Layer B/C: block).
+# An empty/detached lock branch ("detached" is the literal a claim made on a
+# detached HEAD records) is UNATTRIBUTABLE -> never matches "other"
 # (bias-to-allow; the stale sweep ages it out). A stale-cutoff (B/C) skips locks
 # older than it; Layer A passes none so its own seed always covers (no
 # self-denial of long-running work — the F3 nuance).
@@ -276,7 +277,7 @@ _ltc_cover() { # $1 = first|all, then ltc_covering_slug's arguments
     case "$mode" in
       same)  [ "$br" = "$mybr" ] || continue ;;
       same-slug) { [ "$br" = "$mybr" ] && [ -n "$want" ] && [ "$slug" = "$want" ]; } || continue ;;
-      other) { [ -n "$br" ] && [ "$br" != "$mybr" ]; } || continue ;;
+      other) { [ -n "$br" ] && [ "$br" != detached ] && [ "$br" != "$mybr" ]; } || continue ;;
       *) continue ;;
     esac
     if [ -n "$cutoff" ] && [ -n "$ep" ]; then
@@ -397,6 +398,10 @@ _ltc_selftest() {
   # unattributable (empty branch) never blocks as "other"
   ltc_covering_slug 'Source/Core/src/Unattributed.cpp' other develop >/dev/null; rc=$?
   [ "$rc" -eq 1 ] && _t_ok "other: empty-branch lock is unattributable (non-blocking)" || _t_fail "other: empty-branch got rc=$rc"
+  # the literal "detached" is just as unattributable as an empty branch
+  printf 'detached\t1781049600\tdet\tSource/Core/src/Detached.cpp\n' > "$td/det-rows"
+  LTC_ROWS_OVERRIDE="$td/det-rows" ltc_covering_slug 'Source/Core/src/Detached.cpp' other develop >/dev/null; rc=$?
+  [ "$rc" -eq 1 ] && _t_ok "other: detached-branch lock is unattributable (non-blocking)" || _t_fail "other: detached-branch got rc=$rc"
   # staleness cutoff (F3): a cutoff newer than the lock's epoch hides it from "other"
   ltc_covering_slug 'Source/Core/src/Tracker/B.cpp' other develop 9999999999 >/dev/null; rc=$?
   [ "$rc" -eq 1 ] && _t_ok "stale: lock older than cutoff is non-blocking (F3)" || _t_fail "stale: cutoff got rc=$rc"
