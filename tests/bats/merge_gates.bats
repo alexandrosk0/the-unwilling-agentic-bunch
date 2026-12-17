@@ -4092,6 +4092,104 @@ blocked_with_bot_threads() {
     rm -f "$f"
 }
 
+# A job behind `needs:` creates its check run only once the parent job ends, so
+# its required context is absent while the parent runs. In a quiet repo nothing
+# else creates a run meanwhile, and the repo-wide probe reads zero on a healthy
+# head (three Mesa/sanitizer jobs waiting on a 45-minute Windows build). A run
+# still queued or in progress on the head can create the absent contexts.
+
+@test "outage: zero runs created but a run on the head is in progress -> no escalation (needs: parent still building) [P1]" {
+    export MERGE_GATES_REQUIRED_CONTEXTS="Doc anchors + agent contract"
+    export MERGE_GATES_MAX_POLLS=3
+    export MERGE_GATES_OUTAGE_POLLS=1
+    export MERGE_GATES_STUB_RUNS_CREATED=0
+    export MERGE_GATES_STUB_HEAD_RUNS="$(printf '555\tin_progress\t\tBuild and Test')"
+    set_fixture "$FIXTURES_DIR/merge_gates_pass.json"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"required-missing"* ]]
+    [[ "$output" == *"not escalating"* ]]
+    [[ "$output" != *"ESCALATE"* ]]
+    [[ "$output" != *"GATES_PASSED"* ]]
+}
+
+@test "outage: parent check pending in the rollup, dependent context absent -> no escalation [P1]" {
+    # The incident's own rollup: with a check pending the cancelled-pending
+    # probe never runs, so the outage branch must read the head's runs itself.
+    local f
+    f="$(fixture_override "$FIXTURES_DIR/merge_gates_pass.json" \
+        "data.repository.pullRequest.commits.nodes.0.commit.statusCheckRollup.contexts.nodes.6" \
+        '{"__typename":"CheckRun","name":"Windows + MSVC","conclusion":null,"status":"IN_PROGRESS","isRequired":true}')"
+    export MERGE_GATES_REQUIRED_CONTEXTS="Sanitizer (ASAN via MSVC)"
+    export MERGE_GATES_OUTAGE_POLLS=1
+    export MERGE_GATES_STUB_RUNS_CREATED=0
+    export MERGE_GATES_STUB_HEAD_RUNS="$(printf '888\tin_progress\t\tBuild and Test')"
+    set_fixture "$f"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"required-missing: Sanitizer (ASAN via MSVC)"* ]]
+    [[ "$output" == *"not escalating"* ]]
+    [[ "$output" != *"ESCALATE"* ]]
+    rm -f "$f"
+}
+
+@test "outage: zero runs created but a run on the head is queued -> no escalation, streak re-anchored [P1]" {
+    export MERGE_GATES_REQUIRED_CONTEXTS="Doc anchors + agent contract"
+    export MERGE_GATES_MAX_POLLS=1
+    export MERGE_GATES_OUTAGE_POLLS=1
+    export MERGE_GATES_STUB_RUNS_CREATED=0
+    export MERGE_GATES_STUB_HEAD_RUNS="$(printf '666\tqueued\t\tBuild and Test')"
+    set_fixture "$FIXTURES_DIR/merge_gates_pass.json"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" != *"ESCALATE"* ]]
+    [[ "$output" == *"outage_streak=0"* ]]
+    [[ "$output" != *"outage_since=2"* ]]
+}
+
+@test "outage: zero runs created and every run on the head is finished -> still escalates [P1]" {
+    export MERGE_GATES_REQUIRED_CONTEXTS="Doc anchors + agent contract"
+    export MERGE_GATES_OUTAGE_POLLS=1
+    export MERGE_GATES_STUB_RUNS_CREATED=0
+    export MERGE_GATES_STUB_HEAD_RUNS="$(printf '777\tcompleted\tsuccess\tBuild and Test')"
+    set_fixture "$FIXTURES_DIR/merge_gates_pass.json"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 7 ]
+    [[ "$output" == *"ESCALATE: ACTIONS UNAVAILABLE"* ]]
+    [[ "$output" == *"no workflow run on the head is queued or in progress"* ]]
+}
+
+@test "outage: head-runs probe failure -> keep polling with a WARN, never escalate [P1]" {
+    export MERGE_GATES_REQUIRED_CONTEXTS="Doc anchors + agent contract"
+    export MERGE_GATES_MAX_POLLS=1
+    export MERGE_GATES_OUTAGE_POLLS=1
+    export MERGE_GATES_STUB_RUNS_CREATED=0
+    export MERGE_GATES_STUB_HEAD_RUNS=fail
+    set_fixture "$FIXTURES_DIR/merge_gates_pass.json"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"head-runs probe unverified"* ]]
+    [[ "$output" != *"ESCALATE"* ]]
+    [[ "$output" == *"outage_streak=1"* ]]
+}
+
+@test "outage: a full page of finished head runs may hide an active one -> no escalation [P1]" {
+    export MERGE_GATES_REQUIRED_CONTEXTS="Doc anchors + agent contract"
+    export MERGE_GATES_OUTAGE_POLLS=1
+    export MERGE_GATES_STUB_RUNS_CREATED=0
+    local rows i
+    rows="$(printf '1\tcompleted\tsuccess\tOther workflow')"
+    for i in $(seq 2 100); do
+        rows="$rows$(printf '\n%s\tcompleted\tsuccess\tOther workflow' "$i")"
+    done
+    export MERGE_GATES_STUB_HEAD_RUNS="$rows"
+    set_fixture "$FIXTURES_DIR/merge_gates_pass.json"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"head-runs probe unverified"* ]]
+    [[ "$output" != *"ESCALATE"* ]]
+}
+
 # ── cancelled-while-pending: required-missing disambiguation ────────────────
 # A run GitHub cancels while still PENDING (one-pending-per-concurrency-group
 # collapse) creates NO check-run, so the required context is absent forever and

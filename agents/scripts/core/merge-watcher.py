@@ -1339,8 +1339,9 @@ NOTIFY_STATES = {
     # non-progressing blocked state for >= MERGE_WATCH_STUCK_CYCLES cycles.
     "STUCK_NEEDS_ATTENTION",
     # Actions-outage escalation (merge-gates exit 7): required contexts absent
-    # while zero workflow runs were created repo-wide — waiting cannot clear
-    # it, so a human/agent must act. Silent under the watcher otherwise.
+    # while zero workflow runs were created repo-wide and none on the head is
+    # queued or in progress — waiting cannot clear it, so a human/agent must
+    # act. Silent under the watcher otherwise.
     "ACTIONS_UNAVAILABLE",
     # Cancelled-while-pending (merge-gates exit 8): a required context's
     # pending run was cancelled by the concurrency-group collapse and left no
