@@ -138,7 +138,9 @@ three_locks() {
     [[ "$output" == *"(Source/Core/src/Persistence/c%0Dd.cpp)"* ]]
     [[ "$output" != *$'\r'* ]]
     # LF cannot arrive inside a stdin line, so pin the escaper itself.
-    [ "$(. "$GATE" >/dev/null 2>&1; _plg_esc $'x\ny\rz%')" = "x%0Ay%0Dz%25" ]
+    # Through a variable: Git Bash drops a CR written inside $( ) itself.
+    local raw=$'x\ny\rz%'
+    [ "$(. "$GATE" >/dev/null 2>&1; _plg_esc "$raw")" = "x%0Ay%0Dz%25" ]
 }
 
 @test "decide: the summary reads as a collision to a pre-summary reader, yet yields it no slug" {
@@ -410,7 +412,12 @@ planlock_repo_teardown() { rm -rf "$PROJ" 2>/dev/null || true; }
     [ "$status" -eq 1 ]
     [[ "$(sed -n 1p <<<"$output")" == "::error::plan-lock-gate: plan-lock-slugs: 3 [accent-lock,nl-lock,space-lock] — "* ]]
     [[ "$output" == *$'(docs/\303\251.md)'* ]]
-    [[ "$output" == *"(docs/nl/a%0Ab.md)"* ]]
+    # NTFS stores no newline (Git Bash swaps in a look-alike), so the escaped
+    # form can only show off Windows.
+    case "${OSTYPE:-}" in
+        msys*|cygwin*) ;;
+        *) [[ "$output" == *"(docs/nl/a%0Ab.md)"* ]] ;;
+    esac
     [[ "$output" == *"(docs/with space.md)"* ]]
     planlock_repo_teardown
 }
@@ -447,13 +454,15 @@ planlock_repo_teardown() { rm -rf "$PROJ" 2>/dev/null || true; }
 # interpreter's default encoding (Windows: the ANSI code page) ---------------
 
 LOCK_JSON() { printf '%s' "$REPO_ROOT/agents/scripts/core/_lock-json.py"; }
+# The interpreter the scripts use: `python3` is a Store stub on many Windows hosts.
+PY() { ( . "$LIB" >/dev/null 2>&1; _ltc_pybin ); }
 
 @test "_lock-json lock-rows: a JSON-escaped non-ASCII path is emitted as UTF-8 on a cp1252 stdout" {
     # build-claim stores write_set paths \u-escaped; on cp1252 they came out
     # as \xe9, which never matches git's UTF-8 name.
     local out
     out="$(printf '[{"branch":"b","slug":"s","started":"2026-01-01T00:00:00Z","write_set":["docs/\\u00e9.md"]}]' \
-        | PYTHONIOENCODING=cp1252 python3 "$(LOCK_JSON)" lock-rows | cut -f4)"
+        | PYTHONIOENCODING=cp1252 "$(PY)" "$(LOCK_JSON)" lock-rows | cut -f4)"
     [ "$out" = $'docs/\303\251.md' ]
 }
 
@@ -462,7 +471,7 @@ LOCK_JSON() { printf '%s' "$REPO_ROOT/agents/scripts/core/_lock-json.py"; }
     # with it raised and the whole table came back empty (every lock gone).
     local out
     out="$(printf '[{"branch":"b","slug":"s","started":"2026-01-01T00:00:00Z","write_set":["docs/\303\201.md","x.md"]}]' \
-        | PYTHONIOENCODING=cp1252 python3 "$(LOCK_JSON)" lock-rows | cut -f4)"
+        | PYTHONIOENCODING=cp1252 "$(PY)" "$(LOCK_JSON)" lock-rows | cut -f4)"
     [ "$out" = $'docs/\303\201.md\nx.md' ]
 }
 
@@ -471,9 +480,9 @@ LOCK_JSON() { printf '%s' "$REPO_ROOT/agents/scripts/core/_lock-json.py"; }
     ws="$(mktemp)"
     printf 'docs/\303\251.md\nraw/\377.md\n' > "$ws"
     json="$(env PYTHONUTF8=0 PYTHONCOERCECLOCALE=0 PYTHONIOENCODING= LC_ALL=POSIX \
-        SLUG=s BRANCH=b WS_FILE="$ws" python3 "$(LOCK_JSON)" build-claim)"
+        SLUG=s BRANCH=b WS_FILE="$ws" "$(PY)" "$(LOCK_JSON)" build-claim)"
     rm -f "$ws"
     out="$(printf '[%s]' "$json" | env PYTHONUTF8=0 PYTHONCOERCECLOCALE=0 PYTHONIOENCODING= LC_ALL=POSIX \
-        python3 "$(LOCK_JSON)" lock-rows | cut -f4)"
+        "$(PY)" "$(LOCK_JSON)" lock-rows | cut -f4)"
     [ "$out" = $'docs/\303\251.md\nraw/\377.md' ]
 }
