@@ -217,7 +217,8 @@ teardown() {
 
 update_ws() { printf '%s\n' "$@" > "$SANDBOX/upd-ws.txt"; }
 remote_ws() { # $1 = slug -> the write set on the remote, one path per line
-    git -C "$BARE" cat-file blob "refs/locks/$1:claim.json" | jq -r '.write_set[]'
+    # jq.exe ends every line with CRLF; only the trailing one is dropped by $( ).
+    git -C "$BARE" cat-file blob "refs/locks/$1:claim.json" | jq -r '.write_set[]' | tr -d '\r'
 }
 
 @test "lock-claim-update: LOCK_RETRY_MAX or LOCK_EXPECT_SHA malformed is an env error (2)" {
