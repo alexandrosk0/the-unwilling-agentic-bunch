@@ -1071,6 +1071,13 @@ SHIM2
     [[ "$(context_of "$output")" == *"auto-claimed plan-lock '$slug'"* ]]
 }
 
+@test "settings.json.tmpl: every hook timeout is a seconds-sized number" {
+    # A millisecond value (3000 and up) would let a hung hook hold the session for hours.
+    run jq -r '[.hooks[][].hooks[].timeout // empty] | "\(length > 0) \(max <= 900)"' \
+        "$REPO_ROOT/docs/harness/claude-code/settings.json.tmpl"
+    [ "$output" = "true true" ]
+}
+
 @test "settings.json.tmpl: the hook's harness timeout (seconds) sits above the default auto-claim budget" {
     # Claude Code reads a hook's "timeout" in seconds. Below the default budget the
     # harness kills a slow claim before its warning note; a millisecond-scale

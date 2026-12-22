@@ -57,6 +57,15 @@
 
 set -euo pipefail
 
+# Checked before anything runs: a mistyped flag must never start the default action.
+usage="usage: bash agents/scripts/core/setup-branch-protection.sh [--dry-run]"
+case "${1:-}" in
+    -h|--help) echo "$usage"; exit 0 ;;
+    ""|--dry-run) ;;
+    *) echo "$usage" >&2; exit 2 ;;
+esac
+[ "$#" -le 1 ] || { echo "$usage" >&2; exit 2; }
+
 # The protected repo — resolved by `gh repo view` in cwd — and its project.config.json is read from PROJECT_ROOT: scripts/dev/project-config.sh resolves it to
 # the superproject once this script lives in the agent-layer/ submodule, and to this
 # checkout before the flip. A climb from this script's own path would land in the

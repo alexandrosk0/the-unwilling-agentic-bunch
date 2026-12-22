@@ -25,9 +25,18 @@
 #   0 — applied.md sorted (or already sorted in --check)
 #   1 — --check mode, file is out of order; OR Python parse error propagated
 #       via `set -e` (cannot distinguish — both surface as exit 1)
-#   2 — file not found
+#   2 — file not found, or an unknown argument (nothing is read or written)
 
 set -euo pipefail
+
+# Checked before anything runs: a mistyped flag must never start the default action.
+usage="usage: bash agents/scripts/core/sort-applied-md.sh [--check]"
+case "${1:-}" in
+    -h|--help) echo "$usage"; exit 0 ;;
+    ""|--check) ;;
+    *) echo "$usage" >&2; exit 2 ;;
+esac
+[ "$#" -le 1 ] || { echo "$usage" >&2; exit 2; }
 
 SORT_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=agents/scripts/core/lib/resolve-py.sh

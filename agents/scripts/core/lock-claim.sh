@@ -23,6 +23,7 @@
 #   LOCK_PLAN        — originating plan path (default: empty)
 #   LOCK_NOTES       — free-form one-line note (default: empty)
 #   LOCK_REMOTE      — git remote name (default: origin)
+#   LOCK_PR_OVERLAP  — "off" skips the open-PR overlap WARN after a claim (open-pr-overlap.sh)
 #   LOCK_RETRY_MAX   — push attempts on a transient failure (default 3; a
 #                      positive integer, anything else is exit 2)
 #   SMATCHET_LOCK_BYPASS_REPO_CHECK — set to 1 to skip "is this Smatchet?" check
@@ -158,6 +159,8 @@ while : ; do
     push_output=$(git push "$remote" "${commit_sha}:${ref}" 2>&1) && rc=0 || rc=$?
     if [ "$rc" -eq 0 ]; then
         echo "$ref claimed at $commit_sha (owner=$agent_id, branch=$branch)"
+        # Advisory: name the open PRs that already edit these files. Never fails the claim.
+        bash "$(dirname "$0")/open-pr-overlap.sh" "$write_set_file" "$branch" "$remote_url" || true
         exit 0
     fi
 
