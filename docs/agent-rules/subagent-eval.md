@@ -84,6 +84,8 @@ python scripts/dev/agent-eval-score.py "$BASE" "$HEAD" \
 # exit 0 clean · 1 regression (WARN) · 2 malformed (FAIL)
 ```
 
+Each case is frozen at its `repoRef`, but the agent under test reads the repo's docs. So a live run starts the harness in a throwaway repository at `repoRef`, whose history ends there so the fix cannot be read, with the rule docs and the `agent-layer/` mount replaced by those of the `--prompt-root` side: base and head each see the code of the case and the rules of their own side. Commit a prompt change before you score it; the overlay is taken from that side's HEAD. `--checkout=<commit>` takes the docs and layer pin from that commit instead, and `--checkout=none` runs in the current directory as it is. `runMeta.eraCommit` and `runMeta.layerPin` record what was used.
+
 `--fake-runner` swaps the live harness for a canned result (no tokens) — that's how CI exercises the contract deterministically.
 
 ## Adding a case

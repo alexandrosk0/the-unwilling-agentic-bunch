@@ -550,3 +550,73 @@ _add_devonly_rule() {
     # made the mirror case permissive too.
     [[ "$output" == "stale" ]]
 }
+
+# ============================================================================
+# Host pin: a layer mounted as a submodule is current when it matches the commit
+# the HOST's origin/develop pins, however far the layer's own develop has moved.
+# ============================================================================
+
+# _mk_host_with_layer — $TMP/host mounts the _mk_repo_with_origin repo at layer/,
+# pinned on its origin/develop; the layer's develop then moves on.
+_mk_host_with_layer() {
+    _mk_repo_with_origin
+    (
+        set -e
+        git init -q --bare -b develop "$TMP/host-origin"
+        git clone -q "$TMP/host-origin" "$TMP/host"
+        cd "$TMP/host"
+        git config user.email t@l; git config user.name t
+        git -c protocol.file.allow=always submodule --quiet add -b develop "$TMP/origin" layer
+        git commit -qm pin; git push -q origin HEAD:develop; git fetch -q origin develop
+        cd "$TMP/work"
+        echo newer > entry.sh; git commit -qam newer; git push -q origin HEAD:develop
+        git -C "$TMP/host/layer" fetch -q origin develop
+    )
+}
+_pin_match() {
+    run bash -c '. "$LIB"; cd "$TMP"
+        SCRIPT_FRESHNESS_ROOT_HINT="$1" script_freshness_matches_host_pin entry.sh rules.d/10-a.sh && echo match || echo no-match' _ "$1"
+}
+
+@test "host pin: a mount behind the layer's develop but at the host's pin matches" {
+    _mk_host_with_layer
+    run bash -c '. "$LIB"; SCRIPT_FRESHNESS_ROOT_HINT="$TMP/host/layer" script_freshness_verdict "" "" entry.sh; echo "$SCRIPT_FRESHNESS_VERDICT"'
+    [ "$output" = "stale" ]
+    _pin_match "$TMP/host/layer"
+    [ "$output" = "match" ]
+}
+
+@test "host pin: a mount the host's develop has moved past does not match" {
+    _mk_host_with_layer
+    # Another session bumps the pin; this mount stays where it was.
+    (
+        set -e
+        git clone -q "$TMP/host-origin" "$TMP/host2"
+        cd "$TMP/host2"; git config user.email t@l; git config user.name t
+        git update-index --cacheinfo "160000,$(git -C "$TMP/work" rev-parse HEAD),layer"
+        git commit -qm bump; git push -q origin HEAD:develop
+    )
+    # The helper itself fetches the host's develop, so the bump is seen.
+    _pin_match "$TMP/host/layer"
+    [ "$output" = "no-match" ]
+}
+
+@test "host pin: a locally edited gate file does not match" {
+    _mk_host_with_layer
+    echo edited > "$TMP/host/layer/rules.d/10-a.sh"
+    _pin_match "$TMP/host/layer"
+    [ "$output" = "no-match" ]
+}
+
+@test "host pin: a standalone checkout has no pin to match" {
+    _mk_repo_with_origin
+    _pin_match "$TMP/work"
+    [ "$output" = "no-match" ]
+}
+
+@test "host pin: a failed host fetch does not match" {
+    _mk_host_with_layer
+    rm -rf "$TMP/host-origin"
+    _pin_match "$TMP/host/layer"
+    [ "$output" = "no-match" ]
+}

@@ -15,6 +15,14 @@
 # branch is unattributable -> non-blocking. Reuses the ONE shared coverage
 # primitive (lock-table-cache.sh), so a path Layer B blocks, this blocks too.
 #
+# The CI entry point relaxes two overlaps to a WARN, because it has the PR's
+# commit and can ask the lock's remote what the holder really did
+# (_plg_relax_verdict): a file both branches changed that merges clean, and a
+# lock whose branch has been absent from the remote past a grace period. Neither
+# widens the comparison: the merge only ever excuses an overlap the write set
+# found. A sourced caller (merge-gates.sh's re-check) has no PR commit, never
+# relaxes, and so can only be stricter than the gate.
+#
 # Unbypassable except the `plan-lock-out-of-band` label PLUS a
 # `plan-lock-disposition:<reason>` label or PR-body line whose reason opens with
 # the lock slug(s) crossed, then why (registered in merge-gates.sh's CI-downgrade path; the label
@@ -49,6 +57,132 @@ PLAN_LOCK_GATE_SLUGS_PREFIX='plan-lock-gate: plan-lock-slugs: '
 # it says "and N more"; the job summary always lists every file.
 PLAN_LOCK_GATE_FILES_SHOWN="${PLAN_LOCK_GATE_FILES_SHOWN:-20}"
 case "$PLAN_LOCK_GATE_FILES_SHOWN" in ''|*[!0-9]*|0) PLAN_LOCK_GATE_FILES_SHOWN=20 ;; esac
+
+# _PLG_PR_COMMIT — the PR commit the merge test runs on. Only the CI entry point
+# sets it; empty (every sourced caller) = relax nothing.
+_PLG_PR_COMMIT=""
+
+# PLAN_LOCK_ABSENT_GRACE_SECS — how long after its last claim or update a lock
+# whose branch is not on the remote still blocks. Until then the branch may just
+# not be pushed yet, and the claim stands in for edits nobody can see.
+_plg_absent_grace() {
+  local g="${PLAN_LOCK_ABSENT_GRACE_SECS:-86400}"
+  case "$g" in ''|*[!0-9]*) g=86400 ;; esac
+  printf '%s' "$((10#$g))"
+}
+
+# _plg_holder_state <slug> — what the lock's remote says about its branch:
+#   present <branch> <sha>   its head, fetched into this checkout
+#   absent <branch> <hours>  not on the remote, last claimed <hours> h ago, past
+#                            the grace period
+#   unknown <why>            anything else (still within the grace period, an
+#                            unusable branch name, no answer from the remote)
+_plg_holder_state() {
+  local slug="$1" remote="${LOCK_REMOTE:-origin}" row br ep now rc sha
+  row="$(ltc_lock_rows | LTC_S="$slug" awk -F '\t' '$3 == ENVIRON["LTC_S"] { print $1 "\t" $2; exit }')"
+  br="${row%%$'\t'*}"; ep="${row#*$'\t'}"
+  if [ -z "$row" ] || [ -z "$br" ] || ! git check-ref-format "refs/heads/$br" 2>/dev/null; then
+    printf 'unknown its branch name is unusable'; return 0
+  fi
+  git ls-remote --exit-code "$remote" "refs/heads/$br" >/dev/null 2>&1; rc=$?
+  case "$rc" in
+    0) if git fetch --quiet --no-tags "$remote" "refs/heads/$br" 2>/dev/null \
+          && sha="$(git rev-parse --verify --quiet 'FETCH_HEAD^{commit}')"; then
+         printf 'present %s %s' "$br" "$sha"
+       else
+         printf 'unknown its branch could not be fetched'
+       fi ;;
+    2) # git's own "no matching ref": the only answer that means absent.
+       now="$(date -u +%s 2>/dev/null)" || now=""
+       case "$ep:$now" in
+         :*|*:|*[!0-9:]*) printf 'unknown its branch is not on the remote and its age is unreadable'; return 0 ;;
+       esac
+       if [ $((now - ep)) -ge "$(_plg_absent_grace)" ]; then
+         printf 'absent %s %s' "$br" "$(( (now - ep) / 3600 ))"
+       else
+         printf 'unknown its branch is not on the remote yet, so its edits are unseen'
+       fi ;;
+    *) printf 'unknown the remote did not answer for its branch' ;;
+  esac
+}
+
+# _plg_merges_clean <lock head sha> <merge output file> <path> — rc 0 when the
+# lock's branch has its own edit of <path> outstanding and merging it with the
+# PR leaves that path conflict-free. rc 1 otherwise, any git failure included: a
+# path with no edit outstanding stays held, since the edit it was claimed for is
+# still to come and no merge can judge it. "Outstanding" is two tests: the
+# branch differs from the merge base there, and merging it changes the PR's
+# version. The second refuses an edit that already landed (a squash-merged
+# holder that kept its lock) or is this PR's own (a branch stacked on it).
+# <merge output file> is `git merge-tree --write-tree --name-only -z
+# --no-messages` output: the result tree, then each conflicted name.
+_plg_merges_clean() {
+  local theirs="$1" merged="$2" path="$3" base rc tree="" name
+  base="$(git merge-base "$_PLG_PR_COMMIT" "$theirs" 2>/dev/null)" || return 1
+  git diff --quiet --no-ext-diff --no-renames "$base" "$theirs" -- ":(top,literal)$path" >/dev/null 2>&1; rc=$?
+  [ "$rc" -eq 1 ] || return 1
+  # NUL-terminated, so read -d '' takes the tree id whole.
+  IFS= read -r -d '' tree < "$merged" || return 1
+  git diff --quiet --no-ext-diff --no-renames "$_PLG_PR_COMMIT" "$tree" -- ":(top,literal)$path" >/dev/null 2>&1; rc=$?
+  [ "$rc" -eq 1 ] || return 1
+  tree=""
+  while IFS= read -r -d '' name; do
+    if [ -z "$tree" ]; then tree="$name"; continue; fi
+    [ "$name" != "$path" ] || return 1
+    # A conflict is reported under the path's new name when a side renamed it,
+    # so with any conflict around, a path missing from the result is suspect.
+    git cat-file -e "$tree:$path" 2>/dev/null || return 1
+  done < "$merged"
+  [ -n "$tree" ]
+}
+
+# _plg_relax_verdict <slug> <file> … — for one colliding lock, decide per file
+# whether the overlap is harmless. Sets _PLG_RELAXED to the excused files,
+# _PLG_WHY to the reason, and prints one ::warning for them.
+_plg_relax_verdict() {
+  local slug="$1" state br sha hours f merged rc; shift
+  _PLG_RELAXED=(); _PLG_WHY=""
+  state="$(_plg_holder_state "$slug")"
+  case "$state" in
+    absent\ *)
+      state="${state#absent }"; br="${state% *}"; hours="${state##* }"
+      _PLG_RELAXED=("$@")
+      echo "::warning::plan-lock-gate: plan-lock '$(_plg_esc "$slug")' covers $# changed file(s) ($(_plg_list "$@")), but its branch '$(_plg_esc "$br")' is not on the remote and the lock was last claimed ${hours} h ago: treated as abandoned, not blocking. If that work is live, push the branch or refresh the lock (agents/scripts/core/lock-claim-update.sh)."
+      return 0 ;;
+    present\ *) state="${state#present }"; br="${state% *}"; sha="${state##* }" ;;
+    *) _PLG_WHY="${state#unknown }"; return 0 ;;
+  esac
+  merged="$(mktemp 2>/dev/null)" || { _PLG_WHY="no temp file for the merge test"; return 0; }
+  # --attr-source=<empty tree>: a merge=union attribute never reports a conflict,
+  # so with the tree's own .gitattributes two rewrites of one line "merge clean".
+  # A git too old for the option fails here, which excuses nothing.
+  git --attr-source="$(git hash-object -t tree /dev/null)" merge-tree --write-tree --name-only -z --no-messages \
+    "$_PLG_PR_COMMIT" "$sha" > "$merged" 2>/dev/null; rc=$?
+  # 0 = clean, 1 = conflicts (the output lists them); anything else judged nothing.
+  if [ "$rc" -gt 1 ]; then
+    rm -f "$merged"; _PLG_WHY="git merge-tree could not merge its branch"; return 0
+  fi
+  for f in "$@"; do
+    _plg_merges_clean "$sha" "$merged" "$f" && _PLG_RELAXED+=("$f")
+  done
+  rm -f "$merged"
+  _PLG_WHY="its branch '$br' conflicts with this PR there, or has no edit of the file outstanding yet"
+  [ "${#_PLG_RELAXED[@]}" -gt 0 ] || return 0
+  echo "::warning::plan-lock-gate: ${#_PLG_RELAXED[@]} changed file(s) ($(_plg_list "${_PLG_RELAXED[@]}")) are in the write set of plan-lock '$(_plg_esc "$slug")', and merge clean with its branch '$(_plg_esc "$br")' (PR ${_PLG_PR_COMMIT}, lock branch ${sha}): not blocking. Whichever lands second re-checks the merged result."
+}
+
+# _plg_warn_missing_marker <head ref> <PR body> — a live lock held by this PR's
+# own branch while the body has neither a bare `lock-slug:` nor `holds-lock:`
+# line. Closing the PR releases such a lock by its branch anyway
+# (lock-release-on-close.sh), so this only warns.
+_plg_warn_missing_marker() {
+  local head="$1" body="${2//$'\r'/}" held
+  [ -n "$head" ] || return 0
+  ! grep -qE '^[[:space:]]*(lock-slug:[[:space:]]*[a-z0-9][a-z0-9-]{0,63}[[:space:]]*$|holds-lock:)' <<<"$body" || return 0
+  held="$(ltc_lock_rows | LTC_B="$head" awk -F '\t' '$1 == ENVIRON["LTC_B"] { print $3 }' | LC_ALL=C sort -u | paste -sd, -)"
+  [ -n "$held" ] || return 0
+  echo "::warning::plan-lock-gate: this PR's branch holds plan-lock(s) $(_plg_esc "$held"), but the PR body has no bare 'lock-slug: <slug>' line (or 'holds-lock:' for a stacked intermediate). Add it, so the release on close does not rest on the branch match alone."
+}
 
 # _plg_esc <text> — escape a value for a workflow-command message (% CR LF), so
 # a path cannot end an annotation early or inject a second one.
@@ -154,12 +288,14 @@ _plg_unquote() {
 #      and with 9 or more slugs it counts 10+ gate lines and fails closed).
 plan_lock_gate_decide() { # $1 = head ref (this PR's branch), $2 = optional detail file, $3 = nul|""
   local head="$1" detail="${2:-}" delim=$'\n' now cutoff f u covering rc infra_rc="" s n line
-  local -a pairs=() infra=() badname=() hit=() slugs=() files=()
+  local -a pairs=() infra=() badname=() hit=() slugs=() files=() left=() notes=()
   [ "${3:-}" != nul ] || delim=''
   if ! command -v ltc_covering_slugs >/dev/null 2>&1; then
     echo "::error::plan-lock-gate: lock-table-cache.sh not sourced (ltc_covering_slugs missing)."
     return 1
   fi
+  # Read once here: the lookups below run in subshells and inherit the memo.
+  ! command -v ltc_generated_paths >/dev/null 2>&1 || ltc_generated_paths >/dev/null
   now="$(date -u +%s 2>/dev/null || echo 0)"
   cutoff=$(( now - 14 * 24 * 3600 ))
   while IFS= read -r -d "$delim" f || [ -n "$f" ]; do
@@ -193,6 +329,37 @@ plan_lock_gate_decide() { # $1 = head ref (this PR's branch), $2 = optional deta
         ;;
     esac
   done
+  if [ -n "$_PLG_PR_COMMIT" ] && [ "${#pairs[@]}" -gt 0 ]; then
+    while IFS= read -r s; do slugs+=("$s"); done < <(printf '%s\n' "${hit[@]}" | LC_ALL=C sort -u)
+  fi
+  # No slugs means the sort failed: relax nothing, keep every collision.
+  if [ "${#slugs[@]}" -gt 0 ]; then
+    hit=()
+    for s in "${slugs[@]}"; do
+      files=()
+      for line in "${pairs[@]}"; do
+        [ "${line%%$'\t'*}" = "$s" ] && files+=("${line#*$'\t'}")
+      done
+      _plg_relax_verdict "$s" "${files[@]}"
+      if [ -n "$detail" ] && [ "${#_PLG_RELAXED[@]}" -gt 0 ]; then
+        {
+          echo "### plan-lock \`$s\`: overlaps that do not block"
+          echo
+          for f in "${_PLG_RELAXED[@]}"; do printf -- "- \`%s\`\n" "$(_plg_md "$f")"; done
+          echo
+        } >> "$detail" 2>/dev/null || true
+      fi
+      n=0
+      for f in "${files[@]}"; do
+        for u in ${_PLG_RELAXED[@]+"${_PLG_RELAXED[@]}"}; do [ "$u" != "$f" ] || continue 2; done
+        left+=("$s"$'\t'"$f"); hit+=("$s"); n=$((n + 1))
+      done
+      # A plain log line, not an annotation, printed after the ::error lines
+      # (whose first is the slug summary): why these files were not excused.
+      [ "$n" -eq 0 ] || notes+=("plan-lock-gate: ${n} file(s) under plan-lock '$(_plg_esc "$s")' stay blocking: $(_plg_esc "$_PLG_WHY").")
+    done
+    pairs=(${left[@]+"${left[@]}"}); slugs=()
+  fi
   [ "${#pairs[@]}" -gt 0 ] || [ "${#infra[@]}" -gt 0 ] || [ "${#badname[@]}" -gt 0 ] || return 0
 
   if [ "${#pairs[@]}" -gt 0 ]; then
@@ -220,6 +387,7 @@ plan_lock_gate_decide() { # $1 = head ref (this PR's branch), $2 = optional deta
       n="${#files[@]}"
       echo "::error::plan-lock-gate: ${n} changed file(s) ($(_plg_list "${files[@]}")) — each overlaps the write set of plan-lock '$(_plg_esc "$s")', held by a different branch. File or extend a lock (agents/scripts/core/lock-claim-update.sh <slug> <write-set-file>) or coordinate. Override: apply the 'plan-lock-out-of-band' label PLUS a 'plan-lock-disposition:$(_plg_esc "$s")' label or a PR-body line 'plan-lock-disposition: $(_plg_esc "$s") — <why crossing it is safe>' (the slug opens the reason; the label alone is not honoured). If '$(_plg_esc "$s")' is later released or ages past the 14-day cutoff, re-run this gate instead: the merge gate refuses to override a collision red that no longer collides."
     done
+    [ "${#notes[@]}" -eq 0 ] || printf '%s\n' "${notes[@]}"
   fi
 
   if [ -n "$detail" ]; then
@@ -252,7 +420,7 @@ plan_lock_gate_decide() { # $1 = head ref (this PR's branch), $2 = optional deta
 }
 
 _plan_lock_gate_main() {
-  local base="${PLAN_LOCK_BASE_REF:-develop}" head="${PLAN_LOCK_HEAD_REF:-}" root lib changed
+  local base="${PLAN_LOCK_BASE_REF:-develop}" head="${PLAN_LOCK_HEAD_REF:-}" root lib changed body
   root="$(git rev-parse --show-toplevel 2>/dev/null || echo "")"
   [ -n "$root" ] || { echo "::error::plan-lock-gate: not inside a git repo."; exit 1; }
 
@@ -317,8 +485,17 @@ _plan_lock_gate_main() {
     exit 1
   fi
 
+  # The commit under review, for the merge test. HEAD is what the diff above read.
+  _PLG_PR_COMMIT="$(git rev-parse --verify --quiet 'HEAD^{commit}')" || _PLG_PR_COMMIT=""
+  # The PR body comes from the event payload file, so no size limit on an
+  # environment variable applies. Not a PR event, or no jq: no check.
+  if [ -f "${GITHUB_EVENT_PATH:-}" ] && command -v jq >/dev/null 2>&1 \
+      && body="$(jq -re 'if .pull_request then .pull_request.body // "" else empty end' "$GITHUB_EVENT_PATH" 2>/dev/null)"; then
+    _plg_warn_missing_marker "$head" "$body"
+  fi
+
   if plan_lock_gate_decide "$head" "${GITHUB_STEP_SUMMARY:-}" nul < "$changed"; then
-    echo "plan-lock-gate: no cross-branch plan-lock collision."
+    echo "plan-lock-gate: no cross-branch plan-lock collision blocks this PR."
     exit 0
   fi
   exit 1

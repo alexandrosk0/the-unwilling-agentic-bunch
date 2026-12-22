@@ -13,6 +13,11 @@
 # previous one; updated_at is bumped, started_at carries over from the
 # original claim.
 #
+# The owner branch (claim.json `branch`) becomes LOCK_BRANCH, else the current
+# HEAD branch. On a detached HEAD (mid-rebase, bisect) with no LOCK_BRANCH the
+# branch already recorded on the lock is kept: writing the placeholder
+# "detached" would hand the lock to a branch nobody is on.
+#
 # Optional environment: same as lock-claim.sh, plus
 #   LOCK_RETRY_MAX   — attempts on a lease conflict or transient failure
 #                      (default 3; a positive integer, anything else is exit 2)
@@ -28,9 +33,12 @@
 #   0 — update pushed successfully
 #   1 — lock does not exist (use lock-claim.sh first), or, with
 #       LOCK_EXPECT_SHA, the ref is not at that commit; nothing written
-#   2 — argument / environment / repo-state error
+#   2 — argument / environment / repo-state error, including a detached HEAD
+#       on a lock with no recorded branch to keep (set LOCK_BRANCH), or the
+#       reserved branch name "detached"
 #   3 — lease conflict after retries (someone else keeps updating the ref)
-#   4 — transient network failure after retries
+#   4 — transient network failure after retries, or (detached HEAD) the current
+#       claim could not be read; nothing written
 
 set -euo pipefail
 
@@ -46,10 +54,13 @@ lock-claim-update: not supported in the p4-counter backend.
 
 The Perforce backend (lock-claim-p4.sh + lock-release-p4.sh) ships claim
 + release only. To grow an existing lock's write-set, run release then a
-fresh claim:
+fresh claim. Know the owning branch BEFORE you release: the claim refuses a
+detached HEAD (mid-rebase), and a released slug is free for anyone to take.
 
     bash agents/scripts/core/lock-release.sh <slug>
-    bash agents/scripts/core/lock-claim.sh <slug> <new-write-set-file>
+    LOCK_BRANCH=<owning-branch> bash agents/scripts/core/lock-claim.sh <slug> <new-write-set-file>
+
+If the claim fails, fix the cause and re-run only the claim; do not release again.
 
 Backlog: implement lock-claim-update-p4.sh as a follow-up. Filed in
 docs/self-improvement/categories/tooling.md.
@@ -106,7 +117,11 @@ fi
 
 ref="refs/locks/${slug}"
 agent_id="${AGENT_ID:-orchestrator}"
-branch="${LOCK_BRANCH:-$(git symbolic-ref --quiet --short HEAD || echo 'detached')}"
+# Empty on a detached HEAD: the loop below keeps the lock's recorded branch.
+head_branch="${LOCK_BRANCH:-$(git symbolic-ref --quiet --short HEAD || true)}"
+# "detached" is the legacy placeholder the coverage matcher skips: a real branch of
+# that name would hold a lock that blocks nobody.
+[ "$head_branch" != detached ] || { echo "lock-claim-update: branch name 'detached' is reserved (its locks protect nothing) — rename the branch, or set LOCK_BRANCH to the owning branch; nothing written" >&2; exit 2; }
 plan="${LOCK_PLAN:-}"
 notes="${LOCK_NOTES:-}"
 max_retries="${LOCK_RETRY_MAX:-3}"
@@ -142,6 +157,23 @@ while : ; do
     prev_started=$(git cat-file blob "${current_sha}:claim.json" 2>/dev/null \
         | "$PYBIN" "$HELPER" read-field started 2>/dev/null || true)
     [ -n "$prev_started" ] || prev_started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+    # Re-read per attempt: another actor may have changed the owner branch.
+    branch="$head_branch"
+    if [ -z "$branch" ]; then
+        # A claim that cannot be read is not a claim with no branch.
+        if ! prev_claim=$(git cat-file blob "${current_sha}:claim.json" 2>/dev/null); then
+            echo "lock-claim-update: cannot read the claim at $ref ($current_sha) to keep its owner branch — retry, or set LOCK_BRANCH; nothing written" >&2
+            exit 4
+        fi
+        branch=$(printf '%s\n' "$prev_claim" \
+            | "$PYBIN" "$HELPER" read-field branch 2>/dev/null || true)
+        branch="${branch//$'\r'/}"   # Windows python writes CRLF
+        if [ -z "$branch" ] || [ "$branch" = "detached" ]; then
+            echo "lock-claim-update: HEAD is detached and $ref records no branch to keep — set LOCK_BRANCH=<branch>; nothing written" >&2
+            exit 2
+        fi
+    fi
 
     updated=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     claim_json=$(

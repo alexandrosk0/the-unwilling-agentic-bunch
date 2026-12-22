@@ -48,10 +48,19 @@
 # Exit codes:
 #   0 — rotated (or nothing to rotate; or --check with nothing due)
 #   1 — --check mode and rotation is due; OR Python error via `set -e`
-#   2 — applied.md not found / no python
+#   2 — applied.md not found / no python / an unknown argument
 #   3 — the ROTATE_APPLIED_CRASH_AFTER test seam fired
 
 set -euo pipefail
+
+# Checked before anything runs: a mistyped flag must never start the default action.
+usage="usage: bash agents/scripts/core/rotate-applied-md.sh [--check]"
+case "${1:-}" in
+    -h|--help) echo "$usage"; exit 0 ;;
+    ""|--check) ;;
+    *) echo "$usage" >&2; exit 2 ;;
+esac
+[ "$#" -le 1 ] || { echo "$usage" >&2; exit 2; }
 
 ROTATE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=agents/scripts/core/lib/resolve-py.sh

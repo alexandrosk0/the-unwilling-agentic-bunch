@@ -17,10 +17,13 @@
 #
 # Optional environment:
 #   AGENT_ID         — identity recorded in claim.json (default: orchestrator)
-#   LOCK_BRANCH      — branch the slice ships on (default: current HEAD branch)
+#   LOCK_BRANCH      — branch the slice ships on (default: current HEAD branch;
+#                      required on a detached HEAD, else exit 2; the
+#                      name "detached" is reserved, exit 2)
 #   LOCK_PLAN        — originating plan path (default: empty)
 #   LOCK_NOTES       — free-form one-line note (default: empty)
 #   LOCK_REMOTE      — git remote name (default: origin)
+#   LOCK_PR_OVERLAP  — "off" skips the open-PR overlap WARN after a claim (open-pr-overlap.sh)
 #   LOCK_RETRY_MAX   — push attempts on a transient failure (default 3; a
 #                      positive integer, anything else is exit 2)
 #   SMATCHET_LOCK_BYPASS_REPO_CHECK — set to 1 to skip "is this Smatchet?" check
@@ -93,7 +96,13 @@ max_attempts=$((10#$max_attempts))
 
 # Collect agent identity + metadata.
 agent_id="${AGENT_ID:-orchestrator}"
-branch="${LOCK_BRANCH:-$(git symbolic-ref --quiet --short HEAD || echo 'detached')}"
+# A claim with no owner branch protects nothing (the coverage matcher treats it
+# as unattributable), so a detached HEAD must name the branch.
+branch="${LOCK_BRANCH:-$(git symbolic-ref --quiet --short HEAD || true)}"
+[ -n "$branch" ] || { echo "lock-claim: HEAD is detached — set LOCK_BRANCH=<branch>; nothing claimed" >&2; exit 2; }
+# "detached" is the legacy placeholder the coverage matcher skips: a real branch of
+# that name would hold a lock that blocks nobody.
+[ "$branch" != detached ] || { echo "lock-claim: branch name 'detached' is reserved (its locks protect nothing) — rename the branch, or set LOCK_BRANCH to the owning branch; nothing claimed" >&2; exit 2; }
 case "$branch" in
     develop|main)
         # A plan-lock owned by the integration branch is almost always a wrong-tree claim:
@@ -150,6 +159,8 @@ while : ; do
     push_output=$(git push "$remote" "${commit_sha}:${ref}" 2>&1) && rc=0 || rc=$?
     if [ "$rc" -eq 0 ]; then
         echo "$ref claimed at $commit_sha (owner=$agent_id, branch=$branch)"
+        # Advisory: name the open PRs that already edit these files. Never fails the claim.
+        bash "$(dirname "$0")/open-pr-overlap.sh" "$write_set_file" "$branch" "$remote_url" || true
         exit 0
     fi
 
