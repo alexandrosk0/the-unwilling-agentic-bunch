@@ -116,6 +116,14 @@ case "$1" in
     api)
         path="$2"; [ "$path" = "--paginate" ] && path="$3"
         case "$path" in
+            # Workflow-run creation time (post-merge-only red-check probe):
+            # run_<id>.txt holds created_at; a missing file fails like a 404.
+            */actions/runs/*)
+                id="${path##*/actions/runs/}"
+                printf '%s\n' "$id" >> "$PM_DATA/run_lookups.log"
+                if [ -f "$PM_DATA/run_${id}.txt" ]; then cat "$PM_DATA/run_${id}.txt"; exit 0; fi
+                echo '{"message":"Not Found"}'
+                exit 1 ;;
             # cr-context-not-green exemption probes (REST). Defaults model an
             # ordinary human code PR; prfiles_<n>.txt / prmeta_<n>.txt override
             # with the already-jq-filtered output ("<login> <head-ref>").
@@ -1046,6 +1054,211 @@ JSON
 JSON
     run_detector
     [[ "$output" == *"required-never-terminal: Test-delta gate"* ]]
+}
+
+# ============================================================================
+# Trigger 1 — a check that only exists after the merge is no gate escape. The
+# rollup keeps only the latest attempt of a job, so a start time past mergedAt
+# is not enough: the workflow run's creation time (stable across re-runs) says
+# whether the check existed at the merge.
+# ============================================================================
+
+@test "post-merge-only: a red job from a run created after the merge owes nothing" {
+    echo "2026-06-10T10:00:04Z" > "$PM_DATA/run_501.txt"
+    prlist <<'JSON'
+[{"number":8201,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p8201"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Release refs/locks/<slug> on PR close","status":"COMPLETED","conclusion":"CANCELLED","startedAt":"2026-06-10T10:00:15Z","detailsUrl":"https://github.com/test/repo/actions/runs/501/job/1"}]}]
+JSON
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"no gate escapes owed"* ]]
+    [[ "$output" != *"PR #8201"* ]]
+}
+
+@test "post-merge-only: the job beside a real red is dropped from the trigger" {
+    echo "2026-06-10T10:00:04Z" > "$PM_DATA/run_501.txt"
+    prlist <<'JSON'
+[{"number":8202,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p8202"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Release refs/locks/<slug> on PR close","status":"COMPLETED","conclusion":"CANCELLED","startedAt":"2026-06-10T10:00:15Z","detailsUrl":"https://github.com/test/repo/actions/runs/501/job/1"},
+    {"__typename":"CheckRun","name":"Coverage (windows-2022)","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-06-10T09:00:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/500/job/1"}]}]
+JSON
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PR #8202 — red-check: Coverage (windows-2022)"* ]]
+    [[ "$output" != *"refs/locks"* ]]
+}
+
+@test "post-merge-only: a red re-run of a run created before the merge still owes" {
+    # Red at the merge, re-run afterwards, red again: the rollup shows only the
+    # post-merge attempt, but the check existed at the merge.
+    echo "2026-06-10T09:00:00Z" > "$PM_DATA/run_502.txt"
+    prlist <<'JSON'
+[{"number":8203,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p8203"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Coverage (windows-2022)","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-06-10T10:30:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/502/job/1"}]}]
+JSON
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PR #8203 — red-check: Coverage (windows-2022)"* ]]
+}
+
+@test "post-merge-only: a check red at merge and re-run green keeps owing nothing" {
+    # Unchanged behaviour: the latest run per context decides.
+    echo "2026-06-10T08:59:00Z" > "$PM_DATA/run_503.txt"
+    prlist <<'JSON'
+[{"number":8204,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p8204"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Coverage (windows-2022)","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-06-10T09:00:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/503/job/1"},
+    {"__typename":"CheckRun","name":"Coverage (windows-2022)","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T10:30:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/503/job/1"}]}]
+JSON
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"PR #8204"* ]]
+}
+
+@test "post-merge-only: a same-named run that existed at the merge keeps the red" {
+    echo "2026-06-10T08:59:00Z" > "$PM_DATA/run_504.txt"
+    echo "2026-06-10T10:00:04Z" > "$PM_DATA/run_505.txt"
+    prlist <<'JSON'
+[{"number":8205,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p8205"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Coverage (windows-2022)","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-06-10T09:00:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/504/job/1"},
+    {"__typename":"CheckRun","name":"Coverage (windows-2022)","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-06-10T10:30:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/505/job/1"}]}]
+JSON
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PR #8205 — red-check: Coverage (windows-2022)"* ]]
+}
+
+@test "post-merge-only: a failed run-time lookup keeps the red (fail closed)" {
+    prlist <<'JSON'
+[{"number":8206,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p8206"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Coverage (windows-2022)","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-06-10T10:30:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/506/job/1"}]}]
+JSON
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PR #8206 — red-check: Coverage (windows-2022)"* ]]
+}
+
+@test "post-merge-only: a late red with no Actions run URL is kept" {
+    prlist <<'JSON'
+[{"number":8207,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p8207"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Coverage (windows-2022)","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-06-10T10:30:00Z"}]}]
+JSON
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PR #8207 — red-check: Coverage (windows-2022)"* ]]
+}
+
+@test "post-merge-only: a red that started before the merge costs no lookup" {
+    prlist <<'JSON'
+[{"number":8208,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p8208"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Coverage (windows-2022)","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-06-10T09:00:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/507/job/1"}]}]
+JSON
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PR #8208 — red-check: Coverage (windows-2022)"* ]]
+    [ ! -f "$PM_DATA/run_lookups.log" ]
+}
+
+@test "post-merge-only: a late red run beside a same-named green one from before the merge owes nothing" {
+    echo "2026-06-10T08:59:00Z" > "$PM_DATA/run_510.txt"
+    echo "2026-06-10T10:00:04Z" > "$PM_DATA/run_511.txt"
+    prlist <<'JSON'
+[{"number":8209,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p8209"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Coverage (windows-2022)","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T09:00:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/510/job/1"},
+    {"__typename":"CheckRun","name":"Coverage (windows-2022)","status":"COMPLETED","conclusion":"CANCELLED","startedAt":"2026-06-10T10:00:15Z","detailsUrl":"https://github.com/test/repo/actions/runs/511/job/1"}]}]
+JSON
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"PR #8209"* ]]
+}
+
+@test "post-merge-only: a required check green at merge is not reddened by a later run" {
+    echo "2026-06-10T08:59:00Z" > "$PM_DATA/run_510.txt"
+    echo "2026-06-10T10:00:04Z" > "$PM_DATA/run_511.txt"
+    prlist <<'JSON'
+[{"number":8210,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p8210"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Windows + MSVC","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T09:00:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/510/job/1"},
+    {"__typename":"CheckRun","name":"Windows + MSVC","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-06-10T10:00:15Z","detailsUrl":"https://github.com/test/repo/actions/runs/511/job/1"}]}]
+JSON
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"PR #8210"* ]]
+}
+
+@test "post-merge-only: a required check that first ran after the merge and is red still owes" {
+    # required-absent cannot catch this: the late run counts as present.
+    echo "2026-06-10T10:00:04Z" > "$PM_DATA/run_511.txt"
+    prlist <<'JSON'
+[{"number":8211,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p8211"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Windows + MSVC","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-06-10T10:20:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/511/job/1"}]}]
+JSON
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PR #8211 — red-check: Windows + MSVC"* ]]
+}
+
+@test "post-merge-only: behind a late run, a red re-run of a pre-merge run still owes" {
+    echo "2026-06-10T08:59:00Z" > "$PM_DATA/run_512.txt"
+    echo "2026-06-10T10:00:04Z" > "$PM_DATA/run_511.txt"
+    prlist <<'JSON'
+[{"number":8212,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p8212"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Coverage (windows-2022)","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-06-10T10:30:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/512/job/1"},
+    {"__typename":"CheckRun","name":"Coverage (windows-2022)","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-06-10T10:40:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/511/job/1"}]}]
+JSON
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PR #8212 — red-check: Coverage (windows-2022)"* ]]
+}
+
+@test "post-merge-only: behind a late run, a green re-run of a pre-merge run owes nothing" {
+    echo "2026-06-10T08:59:00Z" > "$PM_DATA/run_512.txt"
+    echo "2026-06-10T10:00:04Z" > "$PM_DATA/run_511.txt"
+    prlist <<'JSON'
+[{"number":8213,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p8213"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Coverage (windows-2022)","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T10:30:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/512/job/1"},
+    {"__typename":"CheckRun","name":"Coverage (windows-2022)","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-06-10T10:40:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/511/job/1"}]}]
+JSON
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"PR #8213"* ]]
+}
+
+@test "post-merge-only: a failed lookup behind a post-merge run keeps the red" {
+    echo "2026-06-10T10:00:04Z" > "$PM_DATA/run_511.txt"
+    prlist <<'JSON'
+[{"number":8214,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p8214"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Coverage (windows-2022)","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T10:30:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/513/job/1"},
+    {"__typename":"CheckRun","name":"Coverage (windows-2022)","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-06-10T10:40:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/511/job/1"}]}]
+JSON
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PR #8214 — red-check: Coverage (windows-2022)"* ]]
+}
+
+@test "post-merge-only: an unfinished run from before the merge does not clear a later red" {
+    echo "2026-06-10T10:00:04Z" > "$PM_DATA/run_511.txt"
+    prlist <<'JSON'
+[{"number":8215,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p8215"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Coverage (windows-2022)","status":"IN_PROGRESS","conclusion":null,"startedAt":"2026-06-10T09:00:00Z"},
+    {"__typename":"CheckRun","name":"Coverage (windows-2022)","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-06-10T10:00:15Z","detailsUrl":"https://github.com/test/repo/actions/runs/511/job/1"}]}]
+JSON
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PR #8215 — red-check: Coverage (windows-2022)"* ]]
 }
 
 @test "required-absent: the #1941 --admin merge (zero rollup, no red, no label) owes" {

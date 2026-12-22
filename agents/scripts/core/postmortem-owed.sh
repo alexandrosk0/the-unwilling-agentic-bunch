@@ -539,6 +539,62 @@ filter_moot_overrides() {
     printf '%s' "$out"
 }
 
+# run_created_after <run-id> <mergedAt> — 0 when the workflow run was created
+# after the merge, 1 when it was not, 2 when GitHub gave no usable answer.
+run_created_after() {
+    local created
+    created="$(gh api "repos/$REPO/actions/runs/$1" --jq '.created_at' 2>/dev/null | tr -d '\r')" || return 2
+    case "$created" in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*Z) ;; *) return 2 ;; esac
+    [[ "$created" > "$2" ]]
+}
+
+# is_required_context <name> — is it in the branch-protection required set?
+is_required_context() {
+    local r
+    for r in ${REQ_NAMES[@]+"${REQ_NAMES[@]}"}; do
+        [ "$r" != "$1" ] || return 0
+    done
+    return 1
+}
+
+# resolve_red_checks <red-column> <mergedAt> — print the column's `|||`-joined
+# entries as `name, name`. An entry `name<US>chain` has a red latest run that
+# started after the merge. Walking the chain newest-first, a run whose workflow
+# run was created after the merge did not exist then and is skipped; the first
+# other run decides. A failed lookup keeps the red (an over-nudge, never a silent
+# drop). With no run left the check is post-merge only and is dropped, unless it
+# is required: merging before a required check exists is itself the escape, and
+# required-absent counts the late run as present.
+resolve_red_checks() {
+    local rest="$1" merged="$2" out="" entry name tok toks verdict rc
+    while [ -n "$rest" ]; do
+        entry="${rest%%'|||'*}"
+        case "$rest" in *'|||'*) rest="${rest#*'|||'}" ;; *) rest="" ;; esac
+        name="${entry%%$'\x1f'*}"
+        if [ "$name" != "$entry" ]; then
+            verdict=""
+            IFS=',' read -r -a toks <<<"${entry#*$'\x1f'}"
+            for tok in "${toks[@]}"; do
+                case "$tok" in "="*) verdict="${tok#=}"; break ;; esac
+                rc=0
+                run_created_after "${tok%:*}" "$merged" || rc=$?
+                case "$rc" in
+                    0) ;;
+                    1) verdict="${tok#*:}"; break ;;
+                    *) verdict="R"; break ;;
+                esac
+            done
+            if [ -z "$verdict" ]; then
+                verdict="G"
+                ! is_required_context "$name" || verdict="R"
+            fi
+            [ "$verdict" = "R" ] || continue
+        fi
+        out="${out:+$out, }$name"
+    done
+    printf '%s' "$out"
+}
+
 # --- Lossless merge-time snapshot ledger (PRIMARY source for trigger 1+2) -----
 # docs/self-improvement/merge-snapshots.jsonl is the committed, append-only
 # gate-verdict ledger written by every merge actor at the decision instant
@@ -650,7 +706,7 @@ merged_commits="" # space-delimited set of mergeCommit oids seen this run (trigg
 # `gh pr list --json statusCheckRollup` returns every PR's checks in a single
 # API call — fast enough for a SessionStart hook (no per-PR `gh pr view` loop).
 # Each row: number <TAB> mergeCommit-oid <TAB> space-joined-labels <TAB>
-# comma-joined-CURATED-red-checks. The mergeCommit column lets us key the lossless
+# CURATED-red-checks (`|||`-joined, see resolve_red_checks). The mergeCommit column lets us key the lossless
 # snapshot-ledger lookup (snapshot_trigger) on pr+mergeCommit before falling
 # back to the (lossy) live labels/statusCheckRollup columns.
 #
@@ -683,6 +739,12 @@ merged_commits="" # space-delimited set of mergeCommit oids seen this run (trigg
 #       gate: a real red it saw is already in this column under its own name,
 #       and the aggregate alone red or pending (a run the merge raced, a
 #       timeout) is no escape. merge-gates.d/10-gate-filter.sh skips it too.
+#   (e) skip a run that did not exist at the merge (a `pull_request: closed`
+#       job, say) and judge the context by the runs that did; a non-required
+#       context with none is no escape. A start time past mergedAt is not proof,
+#       since the rollup keeps only the LATEST attempt and a re-run of a
+#       pre-merge run starts late too. resolve_red_checks asks for the workflow
+#       run's created_at, which re-runs do not move.
 # (postmortems.md 2026-06-09 PR #1046–#1072 over-report; #923 allow-list.)
 #
 # `gh pr list` has no mergedAt sort key, so over-fetch by its default
@@ -697,21 +759,44 @@ JQ_ROWS='"All checks green (block-on-any-red)" as $aggregate
     (.mergeCommit.oid // ""),
     ([.labels[].name] | join(" ")),
     ( (__REQ_CTX__) as $reqNames
-      | [ ( (.statusCheckRollup // [])
+      | (.mergedAt // "") as $merged
+      | def isRed:
+          (.__typename == "CheckRun" and (.status // "") == "COMPLETED"
+           and ((.conclusion // "") | IN("FAILURE","TIMED_OUT","CANCELLED","ACTION_REQUIRED","STARTUP_FAILURE")))
+          or
+          (.__typename == "StatusContext" and ((.state // "") | IN("FAILURE","ERROR")));
+        # An Actions check run that started after the merge: only these can turn
+        # out to be post-merge only (see resolve_red_checks).
+        def isLate:
+          $merged != "" and .__typename == "CheckRun" and ((.startedAt // "") > $merged)
+          and ((.detailsUrl // "") | test("/actions/runs/[0-9]+"));
+        # A run that never finished is not a green one: it cannot clear a late red.
+        def verdict:
+          if isRed or (.__typename == "CheckRun" and (.status // "") != "COMPLETED")
+          then "R" else "G" end;
+        [ ( (.statusCheckRollup // [])
             | group_by(if .__typename == "CheckRun" then "C " + (.name // "")
                        else "S " + (.context // "") end)
-            | map(sort_by(.startedAt // .completedAt // .createdAt // "") | .[-1])
+            # When the latest run is late, attach the chain newest-first:
+            # `<run-id>:<R|G>` per late run, then `=<R|G>` for the newest run
+            # that is not late, if any.
+            | map(sort_by(.startedAt // .completedAt // .createdAt // "")
+                  | reverse | . as $runs | .[0]
+                  | . + { chain:
+                      (if isLate then
+                         ([ $runs[] | isLate ] | index(false)) as $cut
+                         | [ $runs[0:($cut // ($runs | length))][]
+                             | (.detailsUrl | capture("/actions/runs/(?<id>[0-9]+)") | .id) + ":" + verdict ]
+                           + (if $cut == null then [] else [ "=" + ($runs[$cut] | verdict) ] end)
+                         | join(",")
+                       else "" end) })
             | .[] )
           | (if .__typename == "CheckRun" then (.name // "") else (.context // "") end) as $n
+          | .chain as $chain
           | select(
               ($n != $aggregate)
               and
-              (
-                (.__typename == "CheckRun" and (.status // "") == "COMPLETED"
-                 and ((.conclusion // "") | IN("FAILURE","TIMED_OUT","CANCELLED","ACTION_REQUIRED","STARTUP_FAILURE")))
-                or
-                (.__typename == "StatusContext" and ((.state // "") | IN("FAILURE","ERROR")))
-              )
+              isRed
               and
               (
                 ($reqNames | any(. == $n))
@@ -719,8 +804,8 @@ JQ_ROWS='"All checks green (block-on-any-red)" as $aggregate
                 (($n | test("__ALLOW__"; "i")) and (($n | ascii_downcase | contains("advisory")) | not))
               )
             )
-          | $n
-        ] | unique | join(", ") ),
+          | if $chain == "" then $n else $n + "\u001f" + $chain end
+        ] | unique | join("|||") ),
     ( [ ( (.statusCheckRollup // [])
           | .[] )
         | (if .__typename == "CheckRun" then (.name // "") else (.context // "") end)
@@ -966,6 +1051,7 @@ for row in "${ROWS[@]}"; do
         # (non-load-bearing) override parts (the live rollup is the same in-time
         # source the label decision was made against, so moot-filtering here is
         # self-consistent). Keeps red-checks + load-bearing overrides.
+        redchecks="$(resolve_red_checks "$redchecks" "$merged_at")"
         [ -n "$redchecks" ] && trigger="red-check: ${redchecks}"
         if [ -n "$OVERRIDE_LABELS" ] && [ -n "$labels" ]; then
             for lbl in $OVERRIDE_LABELS; do
