@@ -88,7 +88,7 @@ The options mirror the **Halt prompts (per return code)** table in [`merge-gates
 | rc | Meaning | Options |
 |---|---|---|
 | 0 | Gates passed | proceed to step 4 |
-| 1 | Still blocked at `MERGE_GATES_MAX_POLLS` | Skip gates and merge anyway · Keep waiting (double `MERGE_GATES_MAX_POLLS`, re-poll once; a second failure abandons) · Abandon |
+| 1 | Still blocked at `MERGE_GATES_MAX_POLLS` | Skip gates and merge anyway · Keep waiting (double `MERGE_GATES_MAX_POLLS`, re-poll once; a second failure abandons) · Abandon. If the output says `BLOCK: not polling again`, the checkout's gate scripts are stale: refresh it and re-poll, do not ask, wait or skip |
 | 2 | Wall-clock timeout | same as 1 |
 | 3 | `gh` API failed 3 consecutive polls (also a poll precondition: `ORCH_USER` unset, query file missing) | Retry now · Skip gates and merge anyway · Abandon |
 | 4 | PR closed or merged externally | Abandon. If it is `MERGED`, run the one-PR path for it |

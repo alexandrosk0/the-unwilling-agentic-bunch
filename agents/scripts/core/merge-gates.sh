@@ -113,32 +113,23 @@
 #                                  for the documented admin-merge escape (AGENTS.md
 #                                  § Merge gates: a positively-confirmed STALE-BLOCKED
 #                                  PR where everything is actually green).
-#   MERGE_GATES_FRESHNESS        — gate-logic self-freshness guard. off |
-#                                  warn (default) | block. When "block", refuse GATES_PASSED if
-#                                  THIS script's on-disk blob differs from
-#                                  origin/develop:agents/scripts/core/merge-gates.sh
-#                                  (fail-closed) — an unattended merger running a
-#                                  STALE checkout would otherwise enforce out-of-date
-#                                  gate logic (the #1428 gate escape: a host tree
-#                                  parked behind develop merged past a RED non-required
-#                                  "Intent section" its old allow-list lacked).
-#                                  smatchet-merge-watcher sets "block"; "warn" (the
-#                                  default) prints the divergence without blocking;
-#                                  "off" disables the check entirely.
-#                                  Default is "warn", NOT "off"
-#                                  (gate-tooling-run-from-stale-session-branch, process
-#                                  P1): the failure mode is a HUMAN-invoked poll out of a
-#                                  long-lived session tree, where nothing in the output
-#                                  distinguishes a stale-script BLOCK from a real one. A
-#                                  7-week-old copy hard-blocked PR #1953 on a CR rule
-#                                  that current develop auto-exempts, and the phantom
-#                                  block was written up as a product-gate defect before a
-#                                  fresh-worktree re-run disproved it. Defaulting to off
-#                                  meant only the watcher ever got the caveat — precisely
-#                                  the caller that is never stale. warn never blocks, so
-#                                  offline / detached / no-remote stays usable.
-#                                  Test-only overrides MERGE_GATES_FRESH_RUN_BLOB /
-#                                  MERGE_GATES_FRESH_DEV_BLOB bypass the git compare.
+#   MERGE_GATES_FRESHNESS        — gate-logic self-freshness guard. off | warn |
+#                                  block (default). "block" refuses GATES_PASSED when
+#                                  this script or a module it sources differs from
+#                                  origin/develop, or the comparison cannot be made
+#                                  (fail-closed): a stale checkout enforces out-of-date
+#                                  gate logic (#1428 merged past a red "Intent section"
+#                                  its old allow-list lacked; #2490, #2494, #2496 and
+#                                  #2515 merged without a gate develop already had,
+#                                  while the then-default "warn" printed a line nobody
+#                                  read). "warn" prints the divergence without blocking:
+#                                  for a status poll that will not merge, and offline
+#                                  work. "off" skips the check and its ref refresh.
+#                                  A submodule mount that matches the layer commit
+#                                  pinned by the host's origin/develop counts as
+#                                  current, however far the layer's develop has moved.
+#                                  Test-only MERGE_GATES_FRESH_RUN_BLOB / _DEV_BLOB /
+#                                  _PIN_BLOB bypass the git compare.
 #   MERGE_GATES_CR_GRACE_POLLS   — CR review grace window (default 10 polls)
 #   MERGE_GATES_BB_GRACE_POLLS   — Bugbot re-review grace window for a STALE
 #                                  (prior-commit-only) cursor[bot] review before
@@ -771,12 +762,11 @@ poll_merge_gates() {
     # file's on-disk blob to origin/develop's blob; in block mode refuse a pass when
     # they differ OR the comparison can't be made (fail-closed). Computed ONCE here
     # (before the poll loop) and consulted in the GATES_PASSED conjunction below.
-    # Default "warn": a BLOCK must never be readable without a staleness caveat when
-    # the checkout is behind (see the header note). warn never sets self_stale, so no
-    # caller's pass/fail verdict changes — only the operator's ability to distrust a
-    # stale one. The watcher still sets "block"; "off" remains available for callers
-    # that must avoid the ref-refresh entirely.
-    local fresh_mode="${MERGE_GATES_FRESHNESS:-warn}"
+    # Default "block": a caller about to merge does not reliably read a warning
+    # (four merges were judged without a gate develop already had). "warn" is the
+    # opt-out for a status poll that will not merge; "off" for callers that must
+    # avoid the ref-refresh entirely.
+    local fresh_mode="${MERGE_GATES_FRESHNESS:-block}"
     # Reject typos up front — an unrecognised value would otherwise fall through the
     # "!= off" gate into warn-only handling, silently weakening enforcement (#1428 CR).
     case "$fresh_mode" in
@@ -835,16 +825,33 @@ poll_merge_gates() {
             _run_blob=""
             _dev_blob=""
         fi
-        if [ -z "$_run_blob" ] || [ -z "$_dev_blob" ]; then
+        # A checkout mounted as a host's submodule may lag the layer's develop and
+        # still be current: the host's develop decides, by its pin, which gate logic
+        # is in force. Only `stale` is reconsidered, never `unverifiable`, and only
+        # against the pin on the host's origin/develop, so a session whose own mount
+        # is behind that pin stays stale. MERGE_GATES_FRESH_PIN_BLOB is the pin half
+        # of the test seam above.
+        local _pin_current=false
+        if [ "$SCRIPT_FRESHNESS_VERDICT" = "stale" ]; then
+            if [ -n "${MERGE_GATES_FRESH_RUN_BLOB:-}" ]; then
+                if [ "$_run_blob" = "${MERGE_GATES_FRESH_PIN_BLOB:-}" ]; then _pin_current=true; fi
+            elif SCRIPT_FRESHNESS_ROOT_HINT="$SCRIPT_DIR" \
+                    script_freshness_matches_host_pin "${_fresh_relpaths[@]}"; then
+                _pin_current=true
+            fi
+        fi
+        if [ "$_pin_current" = true ]; then
+            echo "INFO: merge-gates.sh is behind its own origin/develop but matches the version the host's origin/develop pins; treating it as current." >&2
+        elif [ -z "$_run_blob" ] || [ -z "$_dev_blob" ]; then
             if [ "$fresh_mode" = "block" ]; then
-                echo "BLOCK: merge-gates freshness unverifiable (no git checkout / no origin/develop:$_self_relpath blob); refusing GATES_PASSED (MERGE_GATES_FRESHNESS=block, fail-closed). See postmortems.md #1428." >&2
+                echo "BLOCK: merge-gates freshness unverifiable (no git checkout / no origin/develop:$_self_relpath blob); refusing GATES_PASSED (MERGE_GATES_FRESHNESS=block, fail-closed). For a status poll that will not merge, set MERGE_GATES_FRESHNESS=warn. See postmortems.md #1428." >&2
                 self_stale=true
             else
                 echo "WARN: merge-gates freshness unverifiable (no git checkout / no origin/develop:$_self_relpath blob); MERGE_GATES_FRESHNESS=warn — not blocking." >&2
             fi
         elif [ "$_run_blob" != "$_dev_blob" ]; then
             if [ "$fresh_mode" = "block" ]; then
-                echo "BLOCK: merge-gates.sh or a merge-gates.d/ gate module differs from origin/develop (combined fingerprint '$_run_blob' != develop '$_dev_blob') — this merger would enforce out-of-date gate logic. Refresh the checkout to origin/develop and restart. Refusing GATES_PASSED (fail-closed). See postmortems.md #1428." >&2
+                echo "BLOCK: merge-gates.sh or a merge-gates.d/ gate module differs from origin/develop (combined fingerprint '$_run_blob' != develop '$_dev_blob') — this merger would enforce out-of-date gate logic. Refresh the checkout to origin/develop (a submodule mount: to the host's pin) and restart. Refusing GATES_PASSED (fail-closed); for a status poll that will not merge, set MERGE_GATES_FRESHNESS=warn. See postmortems.md #1428." >&2
                 self_stale=true
             else
                 echo "WARN: merge-gates.sh or a merge-gates.d/ gate module differs from origin/develop (combined fingerprint '$_run_blob' != develop '$_dev_blob'); gate logic may be out of date (MERGE_GATES_FRESHNESS=warn — not blocking)." >&2
@@ -2393,6 +2400,9 @@ poll_merge_gates() {
             # non-CLEAN/UNSTABLE states (e.g. UNKNOWN handled separately).
             if [ "$gh_merge_state" != "CLEAN" ] && [ "$gh_merge_state" != "UNSTABLE" ] && [ "$gh_merge_state" != "UNKNOWN" ]; then
                 echo "INFO: merge-gates pass; GitHub mergeStateStatus=$gh_merge_state may be stale or branch-protection summary-only (MERGE_GATES_IGNORE_MERGESTATE override active). REST squash-merge contract still applies." >&2
+                if [ "$gh_merge_state" = "BLOCKED" ]; then
+                    _mg_phantom_blockers "$owner" "$repo" "$prNumber" "$head_sha" >&2
+                fi
             fi
             # GATE_SNAPSHOT — emitted ONLY on the PASS path, naming the checks an
             # override label actually bypassed at the decision instant so the
@@ -2459,11 +2469,17 @@ poll_merge_gates() {
             # per run, and a probe miss reports "may require" rather than
             # staying silent (fail toward naming the likely cause — same
             # posture as pr-blocked-why.sh's unknown handling).
-            if [ "$gh_merge_state" = "BLOCKED" ] && [ "${thr_total:-0}" -gt 0 ] && \
+            local only_mergestate=false
+            if [ "$gh_merge_state" = "BLOCKED" ] && \
                [ "$ci_fail" -eq 0 ] && [ "$ci_pend" -eq 0 ] && [ "$req_absent" -eq 0 ] && \
                [ "$cr_pass" = true ] && [ "$cr_open_blocks" = false ] && \
                [ "$bb_block" = false ] && [ "$self_stale" = false ] && \
                [ "$user" -eq 0 ] && [ "$review_pass" = true ]; then
+                only_mergestate=true
+                # The other silent cause: a check suite the rollup does not show.
+                _mg_phantom_blockers "$owner" "$repo" "$prNumber" "$head_sha" >&2
+            fi
+            if [ "$only_mergestate" = true ] && [ "${thr_total:-0}" -gt 0 ]; then
                 if [ -z "$conv_res_cache" ]; then
                     if [ -n "${MERGE_GATES_CONV_RES_REQUIRED+x}" ]; then
                         conv_res_cache="${MERGE_GATES_CONV_RES_REQUIRED:-unknown}"
@@ -2505,6 +2521,13 @@ poll_merge_gates() {
                     echo "BLOCK: mergeStateStatus=BLOCKED with all other gates green; ${thr_total} unresolved review thread(s)${thr_split} and branch protection ${conv_verb} conversation resolution. Bot threads count too — cr-out-of-band waives the poller's CR gate only, never branch protection. Resolve the threads (scripts/dev/pr-blocked-why.sh classifies them vs HEAD) or the merge will never unblock." >&2
                 fi
             fi
+        fi
+
+        # The freshness verdict is computed once, before the loop, so no later poll of
+        # this process can pass: end after one full poll instead of spending the budget.
+        if [ "$self_stale" = true ]; then
+            echo "BLOCK: not polling again: this checkout's merge-gates copy is stale or unverifiable (reason above), and waiting cannot change that. Refresh the checkout, then poll again. Do not skip the gates for this." >&2
+            break
         fi
 
         local elapsed=$(( $(date +%s) - start ))
