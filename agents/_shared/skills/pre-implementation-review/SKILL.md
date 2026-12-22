@@ -4,7 +4,7 @@ name: pre-implementation-review
 model: opus
 effort: high
 version: 2
-description: Gate review of a work item's 1-specification.md + 2-design.md + 3-plan.md as a coherent set, before any implementation. Use when invoked as a review-panel leg for the pre gate, when the user asks for a "pre-implementation review", "review the spec/design/plan", or "gate the item", or before implementing an open work item under docs/work/items/. A clean pass plus the user's sign-off is what unlocks implementation.
+description: Gate review of a work item's 1-specification.md + 2-design.md + 3-plan.md as a coherent set, before any implementation. Use when invoked as a review-panel leg for the pre gate, when the user asks for a "pre-implementation review", "review the spec/design/plan", or "gate the item", or before implementing an open work item under docs/work/items/. A clean pass plus the user's sign-off (or the logged autonomous-mode grant) is what unlocks implementation.
 ---
 
 # Pre-implementation review
@@ -69,5 +69,6 @@ in the header.
 
 The panel's findings are resolved by one addresser per the `address-review-feedback` skill →
 `4-resolution-[round]-[harness]-[model].md`; findings cascade **downstream** (spec → design → plan)
-per work-items.md § Handling changes. The gate's outcome is the user's sign-off — implementation
-stays blocked until it lands.
+per work-items.md § Handling changes. The gate's outcome is the user's sign-off, or in
+autonomous mode a clean resolved round plus a logged `pause` grant (work-items.md § The cycle) —
+implementation stays blocked until it lands.

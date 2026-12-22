@@ -40,7 +40,7 @@ Any **write** fan-out (parallel editors mutating disjoint zones) is NOT default-
 The token budget is a **shared pool** across the main loop and all workflows (`budget.spent()` is global). Opus-dominated fan-out is the expensive case.
 
 - **Opus concurrency cap 4–6.** Workflows that recruit Opus subagents keep effective concurrency ≤ 6 (the runtime caps at `min(16, cores-2)`; stay well under for Opus). Wide sweeps (10+ agents) run read-only on a smaller pinned model (§ Model pinning).
-- **Escalate before unbounded loops.** Any `loop-until-dry`, `loop-until-count`, or multi-sample perf workflow that could spend a large, hard-to-predict amount gets a cost-estimate `AskUserQuestion` **first** (`AI_POLICY.md` § Escalate, don't assume — cost-unbounded → escalate). A `budget.total`-guarded loop is the encoded form: `while (budget.total && budget.remaining() > <floor>) { … }`.
+- **Escalate before unbounded loops.** Any `loop-until-dry`, `loop-until-count`, or multi-sample perf workflow that could spend a large, hard-to-predict amount gets a cost-estimate `AskUserQuestion` **first** (`AI_POLICY.md` § Escalate, don't assume — cost-unbounded → escalate). A `budget.total`-guarded loop is the encoded form: `while (budget.total && budget.remaining() > <floor>) { … }`. In autonomous mode do not ask and never launch it unbounded: set that guard plus an iteration cap, state the estimate, log a `pause` grant, then launch.
 - **Cost is observable.** `.claude/.agent-tokens.jsonl` + `agent-tokens-report.py` (SubagentStop hook) record per-workflow spend; check it after a wide run.
 
 ## Saved workflows

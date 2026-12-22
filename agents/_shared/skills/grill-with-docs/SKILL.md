@@ -15,6 +15,8 @@ Ask the questions one at a time, waiting for feedback on each question before co
 
 If a question can be answered by exploring the codebase, explore the codebase instead.
 
+In autonomous mode, when the plan pipeline and not the user invoked this skill, do not ask: answer each question with your recommended answer and its evidence (`file:line`, ADR, glossary), record both in the plan's Open questions section, and log one `pause` grant ([`autonomy-mode.md`](../../../../docs/agent-rules/autonomy-mode.md)). When the user asked to be interviewed, interview them.
+
 </what-to-do>
 
 <supporting-info>

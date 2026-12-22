@@ -47,7 +47,7 @@ Name `perf_<round>.json` per round (`perf_before.json`, `perf_after.json`) so th
 
 ## Path A2 — ad-hoc snapshot (running app, user drives the path)
 
-Use only to explore when no scenario covers the path yet. A2 numbers steer a hypothesis; they never validate a fix or gate a PR — register a scenario (perf guide § Path A3) and validate on A1.
+Use only to explore when no scenario covers the path yet. A2 numbers steer a hypothesis; they never validate a fix or gate a PR — register a scenario (perf guide § Path A3) and validate on A1. In autonomous mode skip A2, since nobody drives the path: go straight to the scenario.
 
 ```bash
 build/ninja-iter-msvc/Smatchet.exe cmd perf.reset    # against the running instance

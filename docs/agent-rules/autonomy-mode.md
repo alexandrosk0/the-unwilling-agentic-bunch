@@ -4,6 +4,40 @@ Stub in [`AGENTS.md`](../../AGENTS.md) § Autonomous ship-loop default points he
 
 Autonomous mode ("dark factory") is an optional, **human-set, revocable** switch. With it on, the per-action human approvals that the project rules require are granted automatically, so coordinator and worker sessions can run unattended. The mode does **not** remove a gate's checks: it only answers the "ask the user" step. Each auto-granted action is logged **before** it is taken.
 
+## With the mode on: decide, log, continue
+
+**Do not ask the user.** No `AskUserQuestion`, no turn that ends on a question, an offer or a "waiting for you", no next-step prompt that needs a click. Wherever a rule, skill or banner of this project says *ask*, *confirm*, *pause*, *halt for*, *wait for* or *get sign-off from* the user, read it as this procedure. It applies whether or not a human is reachable, and to stops that no table below names.
+
+1. **Make it checkable.** Read the code, write the test, run the gate, capture the screenshot. Most questions are a check nobody ran.
+2. **Decide.** Use the default below. With none, take the option that matches documented rules and existing behaviour; if still tied, the one that fails closed; then the smaller, more reversible one. With `loop_mode` `in`, decide only within the approved plan and park the rest.
+3. **Log it** with the matching grant kind (`pause` when no other fits), before acting. Routine steps below need no row.
+4. **Continue**, and list the decision with its rejected alternative under *Decisions taken* in the PR body and the final report, so the user can reverse it.
+5. **Park what you may not or cannot do**: a never-granted kind, a destructive, irreversible or external-service action that the request does not name and no kind in § Granted names, a harness refusal, a fact only the user has, a step that stays unverifiable. Leave that item undone, finish everything else, and state it once under *Parked* in the final report, as a statement and not a question. Never act on an unvalidated assumption to avoid parking.
+
+A direct instruction from the user always wins over this section, including "ask me first" for a task.
+
+| Recurring stop | Default |
+|---|---|
+| Unclear request, or scope of the task | State the reading and its scope in the first message and proceed: everything the request literally names, plus this session's own unfinished work. Not a live sibling's work. |
+| Design, UX or product fork | The recommended option, by the tie-break in step 2. Security or trust fork: the option that grants no extra trust. |
+| Review finding: now or later | Correctness and security findings, and every Critical or High finding of any kind: fix in this PR. The review gate's "waived by the user" option is not granted: one that cannot be fixed parks the PR, and no `.review-ack` is recorded over it. Design-only findings below High: file them. |
+| Missing test, or a red test-first gate | Write the test, never waive it. If the order is wrong, land a tests-only PR first, then sync develop and cite it. Never claim coverage that is not there. |
+| Commit, push, open a PR, merge when green | Do it. After `gh pr create`, start `safe-merge.sh <pr>` as a background task; its exit resumes the session. |
+| CI pending, cancelled or flaky | Never a question, and the user is never the wake-up. Wait in the background. Re-run a cancelled run, a runner failure or a failure outside the diff once per head; a second failure of the same test is real, so investigate it. |
+| CodeRabbit silent, skipped or rate-limited | The playbook in [`merge-gates.md`](merge-gates.md): trigger first, then waive. Posted findings are fixed or rebutted, never waived untriaged. |
+| Another session's plan-lock | In order: (1) avoid or split out the locked file; (2) release the lock if its PR has merged or it is stale (no claim or update for 14 days and no open PR on its branch); (3) message the holder, do other work, re-check; (4) override only for files this session has already changed (the overlap surfaced at push or in the PR's Plan-lock gate), and only when a trial merge with the holder's pushed branch is clean, with one grant and one disposition naming every overlapping lock; (5) otherwise park it. A `guard-plan-lock.sh` deny at edit time is a harness refusal: never write the file another way. |
+| Branch behind or conflicted | `git merge origin/develop` into the session's own branch and resolve. |
+| Local UI tests unreliable on this machine | Retry once, then read the per-test results in the CI bucket-E job log for the affected tests: per-test failures there are masked, so a green check is not proof. A failure that does not also happen on develop is real. Name every case with no passing result in the PR body. |
+| Contract or storage-shape change with no approved plan entry | The alternative that leaves the contract unchanged. If none works, write the § Interface contracts entry, get a clean `architect` pass on it and log a `pause` grant. A non-additive change to persisted user data: park it. |
+| Perf baseline bump | Only when the measured numbers improved, in the same PR, with before and after numbers in the PR body and a `pause` grant. Never to absorb a regression: fix it or park the PR. |
+| Visual verdict | Capture and inspect the changed surface, attach it to the PR, list it as *not checked by a human*. Never write a human sign-off. No capture possible: leave the PR open and park it. |
+| Bug-report fact only the user has | Try every setup the question would have listed. Fix what reproduces, park the rest. |
+| Uncommitted changes in a worktree this session does not own | Its live owner's. Do not touch them; mention them. |
+
+**Routine, no approval and no grant row**: ledger rows and their PR, `setup-harness.sh` after a pointer move, the next slice of an approved plan, draft or ready state of own PRs, closing an own PR whose replacement merged, and label cleanup after a merge.
+
+**Before ending a turn**: if a next step is in scope and granted, do it instead of offering it. A progress turn ends with a status line. Do not repeat an old question; re-read the live state and decide it.
+
 ## Switch
 
 `<env_prefix>` below is `project.config.json` § `env_prefix`.
@@ -14,13 +48,13 @@ Resolution order, first match wins. Any unknown value falls back to **off**, and
 2. `project.config.json` § `governance.autonomy` (`"on"` / `"off"`), read from the same file `scripts/dev/project-config.sh` selects: `PC_CONFIG_FILE`, then the config-path override that `scripts/dev/project-config.sh` documents (a file or a directory), then the project root. The SessionStart banners read that same file. The layer's default is **`off`**; a host may commit `on`.
 3. `off`.
 
-`bash agents/scripts/core/autonomy-mode.sh status` prints the resolved value. At SessionStart, `clear-session-context.sh` prints the `## === autonomy: on ===` banner when the mode is on and prints nothing when it is off.
+`bash agents/scripts/core/autonomy-mode.sh status` prints the resolved value. At SessionStart, `clear-session-context.sh` prints the `## === autonomy: on ===` banner to the session and to `.session-context.md` when the mode is on, and nothing about it when it is off. In a host checkout the script path starts with `agent-layer/`.
 
 **Only the human turns it on.** An agent must never set `<env_prefix>_AUTONOMY` or edit `governance.autonomy`. That would be the self-applied autonomy escalation that [`ship-loops.md`](ship-loops.md) § Persistent standing grant already forbids.
 
 The mode works alongside two other governance switches:
 
-- `governance.loop_mode` controls plan-gating. For a fully hands-off posture, set it to `on`.
+- `governance.loop_mode` controls plan-gating, and `in` still binds: autonomous mode then asks nothing but stays inside the approved plan. Decide and log choices within its scope, and park work it does not cover. For a fully hands-off posture, set it to `on`.
 - `governance.auto_merge` drops the per-PR merge prompt. Autonomous mode implies it, and `safe-merge.sh` still drives every merge.
 
 ## Granted (with the mode on)
@@ -33,21 +67,22 @@ bash agents/scripts/core/autonomy-mode.sh grant <kind> <target> <reason>
 
 | kind | What is granted | Where the approval normally lives |
 |---|---|---|
-| `merge` | Squash-merging a PR whose gate poll passed, with no per-merge prompt. `safe-merge.sh` logs this grant itself before arming and stamps `approval: autonomous` on the merge row it writes. | AI_POLICY.md § Standing auto-merge grant; [`ship-loops.md`](ship-loops.md) § Post-ship turn-end protocol |
+| `merge` | Squash-merging a PR this session opened or owns, or one the user's request names, whose gate poll passed, with no per-merge prompt. `safe-merge.sh` logs this grant itself before arming and stamps `approval: autonomous` on the merge row it writes. | AI_POLICY.md § Standing auto-merge grant; [`ship-loops.md`](ship-loops.md) § Post-ship turn-end protocol |
 | `override-label` | Applying any `*-out-of-band` label plus its paired disposition label (`cr-disposition:` / `plan-lock-disposition:`). The label rules in [`merge-gates.md`](merge-gates.md) still apply: the stale-override guard, the required dispositions, and no labels on a pointer-bump PR. | [`merge-gates.md`](merge-gates.md) (override labels) |
 | `preship-skip` | `<env_prefix>_SKIP_PRESHIP_GATE=1 git push …` when the local gate misfires. CI still runs the same checks. The host pre-push hook logs this grant itself, naming the pushed refs. It is best-effort: the hook never blocks a push on the ledger, so a missing helper or a failed write leaves no row. | [`ci-local-parity.md`](ci-local-parity.md) |
 | `golden` | Committing goldens from the CI bootstrap job (with `PROVENANCE.tsv`) without the human "approve golden" verdict. Look at every PNG first, and refuse any PNG that shows the bug under test. | [`golden-image-approval.md`](golden-image-approval.md) Recipe step 3 |
-| `pause` | Proceeding through ship-loop exception 5 (visual verdict), exception 6 (escalate / cost, including the cost-ceiling banner) or exception 7 (work-item pre/post sign-off). Pick the most conservative, most reversible option, the same fallback the escalation-transport rule uses, and name it in the turn summary and the reason. | [`ship-loops.md`](ship-loops.md) exceptions 5–7; AI_POLICY.md § Cost control |
-| `merge-gates-skip` | `SKIP_MERGE_GATES=true` through `safe-merge.sh`. The merge row records `GATES_SKIPPED`, and `safe-merge.sh` writes this grant row itself before it arms. It refuses to arm if the row cannot be written. | git-janitor "Skip gates and merge anyway" |
+| `pause` | Proceeding through ship-loop exception 1 (debug rounds and fix acceptance), 5 (visual verdict), 6 (escalate / cost, including the cost-ceiling banner) or 7 (work-item pre/post sign-off), the start-of-task clarification batch, a design or scope fork, a merge-gate halt prompt, and any other stop no kind here names, except ship-loop exceptions 2–4. `pause` never covers a destructive or irreversible operation, a merge or ready-flip of another session's PR, or a write to an external service or another repository: those need their own kind in this table or a direct user instruction, otherwise park them. Name the decision in the reason. On the cost banner: start no new fan-out, finish with bounded spawns, report the spend. | [`ship-loops.md`](ship-loops.md) exceptions 1 and 5–7; AI_POLICY.md § Cost control |
+| `merge-gates-skip` | `SKIP_MERGE_GATES=true` through `safe-merge.sh`, only for poller return code 5 (pagination overflow) after every gate was checked by hand and found clean. Never past a red, pending or missing check, an untriaged finding or an unresolved human comment, and never on a bump PR ([`merge-gates.md`](merge-gates.md) § Halt prompts). The merge row records `GATES_SKIPPED`, and `safe-merge.sh` writes this grant row itself before it arms. It refuses to arm if the row cannot be written. | git-janitor "Skip gates and merge anyway" |
 | `layer-merge` | Merging an agent-layer PR and its host pointer-bump PR. Gates still bind, and the bump PR still takes no override labels. | [`ship-loops.md`](ship-loops.md) § Two-repo ship-loop |
-| `plan-lock-override` | Releasing a stale plan-lock held by another session, or editing under one, with a `plan-lock-disposition` recorded. | [`merge-gates.md`](merge-gates.md) (`plan-lock-out-of-band`) |
+| `plan-lock-override` | Releasing a stale plan-lock held by another session, or pushing and merging past a live one under step 4 of the plan-lock default above, with a `plan-lock-disposition` recorded. | [`merge-gates.md`](merge-gates.md) (`plan-lock-out-of-band`) |
 | `pr-comment` | Posting a PR reply, for example `@coderabbitai review` or an answer to a review thread. | outward-facing post |
-| `issue` | Filing a GitHub Issue for a finding. | outward-facing post |
-| `relayed-approval` | Treating a grant that a coordinator passes to the sessions it started as sufficient, with no per-session OK. The coordinator quotes the mode, and each session logs its own grant. | coordinator ↔ worker sessions |
+| `issue` | Filing a GitHub Issue for a finding, and `issue-sweep.sh --apply` (relabels or closes bot-authored Issues only, and strips leftover `*-out-of-band` labels from merged PRs). Never closing or relabelling a human-authored Issue. | outward-facing post |
+| `relayed-approval` | Rarely needed: every session reads the committed switch itself (`autonomy-mode.sh status`) and logs its own grants. Messages between sessions carry facts and work, not permission, and a coordinator never answers another session's harness denial. Use this kind only to record that a worker acted on a coordinator's assignment. | coordinator ↔ worker sessions |
 
-## Never granted (ask the user, even with the mode on)
+## Never granted (park and report, even with the mode on)
 
-`autonomy-mode.sh grant` refuses these kinds with exit 4:
+`autonomy-mode.sh grant` refuses these kinds with exit 4. Do not do them and do not stop for them: park the item (§ With the mode on, step 5) and finish the rest. The user can order one directly.
+
 
 - `branch-protection`: any change to required contexts or rulesets (`setup-branch-protection.sh`, `project.config.json` § `branch_protection`).
 - `admin-merge-red`: an `--admin` merge with any non-green check. The narrow stale-BLOCKED carve-out through `safe-admin-merge.sh`, with every check green, is unchanged.
@@ -64,7 +99,7 @@ bash agents/scripts/core/autonomy-mode.sh grant <kind> <target> <reason>
 
 ## Harness settings (the user changes these, never an agent)
 
-The project rules cannot answer a harness permission prompt. Claude Code itself still stops for several of these actions until the user changes its settings. The user does this themself:
+The project rules cannot answer a harness permission prompt. Claude Code itself still stops for several of these actions until the user changes its settings. **A harness refusal is final for the agent**: do not reword the command, switch tools or hand it to another session to get past it. Park the item, continue, report it once. The user changes these themself:
 
 - **Permission mode**: switch the session to auto mode, or to bypass-permissions mode, from the app's mode picker or `permissions.defaultMode` in the user's own settings. In auto mode, the permission classifier still blocks merges, pushes and outward-facing posts that it judges unauthorized.
 - **Allowlist**: add `permissions.allow` rules for the commands the mode runs unattended (`git push`, `gh pr merge`, `gh pr comment`, `gh issue create`, `gh api`, and `bash agent-layer/agents/scripts/core/safe-merge.sh`). Put them in the user's own `settings.local.json` or user settings, not in the committed `.claude/settings.json`.
