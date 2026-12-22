@@ -280,6 +280,11 @@ stranded_host() {
     run bash "$SCRIPT" --stranded "$HOLES_DATA/absent"
     [ "$status" -eq 4 ]
     git -C "$HOST" update-ref -d refs/remotes/origin/develop
+    # Nothing to lose in a worktree without a ledger, whatever develop holds.
+    mv "$WT_LEDGER" "$WT_LEDGER.off"
+    run bash "$SCRIPT" --stranded "$HOLES_DATA/wt"
+    [ "$status" -eq 0 ]
+    mv "$WT_LEDGER.off" "$WT_LEDGER"
     run bash "$SCRIPT" --stranded "$HOLES_DATA/wt"
     [ "$status" -eq 4 ]
 }

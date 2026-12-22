@@ -193,6 +193,8 @@ if [ "$MODE" = stranded ] && [ -n "${2:-}" ] && [ -z "$ONLY_WT" ]; then
     notice "not a git worktree: $2 — cannot tell whether a row would be lost"
     exit 4
 fi
+# No ledger, no row to lose: also the answer in a repo that keeps none.
+if [ -n "$ONLY_WT" ] && [ ! -e "$ONLY_WT/$LEDGER_REL" ]; then exit 0; fi
 if [ "$MODE" = stranded ] || [ -z "${MERGE_SNAPSHOT_LEDGER:-}" ]; then
     if stranded_out="$(stranded_rows "$ONLY_WT")"; then
         while IFS= read -r r; do
