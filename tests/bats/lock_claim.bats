@@ -368,3 +368,30 @@ PYEOF
     [ "$status" -eq 0 ]
     [[ "$output" == *"rows=2 cr-free"* ]]
 }
+
+@test "lock-claim: generated paths and worktree prefixes never reach the write set, and it says so" {
+    printf '{"project": {"name": "x"}, "plan_locks": {"generated_paths": ["docs/plans/INDEX.md"]}}\n' > "$CLONE/project.config.json"
+    printf '%s\n' docs/plans/INDEX.md Source/a.cpp .claude/worktrees/w1/Source/a.cpp \
+        .claude/worktrees/w1/Source/b.cpp .claude/worktrees/w1/docs/plans/INDEX.md .claude/worktrees/w1/ > "$WS_FILE"
+    run bash -c "cd '$CLONE' && bash '$SCRIPTS_DIR/lock-claim.sh' clean-set '$WS_FILE'"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"lock clean-set: 'docs/plans/INDEX.md' is generated, so no lock can hold it; dropped"* ]]
+    [[ "$output" == *"'.claude/worktrees/w1/Source/b.cpp' is a linked-worktree path; claiming 'Source/b.cpp'"* ]]
+    [[ "$output" == *"'.claude/worktrees/w1/' is a whole linked worktree; dropped"* ]]
+    claim="$(git -C "$BARE" show refs/locks/clean-set:claim.json)"
+    [ "$(jq -c .write_set <<<"$claim")" = '["Source/a.cpp","Source/b.cpp"]' ]
+    # The update path builds its claim the same way.
+    printf '%s\n' docs/plans/INDEX.md Source/c.cpp > "$WS_FILE"
+    run bash -c "cd '$CLONE' && bash '$SCRIPTS_DIR/lock-claim-update.sh' clean-set '$WS_FILE'"
+    [ "$status" -eq 0 ]
+    claim="$(git -C "$BARE" show refs/locks/clean-set:claim.json)"
+    [ "$(jq -c .write_set <<<"$claim")" = '["Source/c.cpp"]' ]
+}
+
+@test "lock-claim: a malformed generated_paths drops nothing" {
+    printf '{"plan_locks": {"generated_paths": [7]}}\n' > "$CLONE/project.config.json"
+    printf '%s\n' docs/plans/INDEX.md > "$WS_FILE"
+    run bash -c "cd '$CLONE' && bash '$SCRIPTS_DIR/lock-claim.sh' keep-set '$WS_FILE'"
+    [ "$status" -eq 0 ]
+    [ "$(git -C "$BARE" show refs/locks/keep-set:claim.json | jq -c .write_set)" = '["docs/plans/INDEX.md"]' ]
+}
