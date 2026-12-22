@@ -279,11 +279,11 @@ remote_ws() { # $1 = slug -> the write set on the remote, one path per line
 remote_branch() { # $1 = slug -> the owner branch recorded on the remote
     git -C "$BARE" cat-file blob "refs/locks/$1:claim.json" | jq -r '.branch'
 }
-strip_owner() { # $1 = slug -> rewrite the remote claim with an empty branch
+set_owner() { # $1 = slug, $2 = branch -> rewrite the remote claim's branch
     local blob tree commit
-    blob="$(git -C "$BARE" cat-file blob "refs/locks/$1:claim.json" | jq -c '.branch = ""' | git -C "$BARE" hash-object -w --stdin)"
+    blob="$(git -C "$BARE" cat-file blob "refs/locks/$1:claim.json" | jq -c --arg b "$2" '.branch = $b' | git -C "$BARE" hash-object -w --stdin)"
     tree="$(printf '100644 blob %s\tclaim.json\n' "$blob" | git -C "$BARE" mktree)"
-    commit="$(git -C "$BARE" -c user.email=t@t -c user.name=t commit-tree "$tree" -m strip)"
+    commit="$(git -C "$BARE" -c user.email=t@t -c user.name=t commit-tree "$tree" -m set-owner)"
     git -C "$BARE" update-ref "refs/locks/$1" "$commit"
 }
 claim_on_feature_then_detach() { # $1 = LOCK_BRANCH recorded by the claim
@@ -314,13 +314,9 @@ claim_on_feature_then_detach() { # $1 = LOCK_BRANCH recorded by the claim
         git -C "$BARE" update-ref -d refs/locks/upd-slug
         git -C "$CLONE" checkout -q -B develop
         git -C "$CLONE" branch -qD feat/mine 2>/dev/null || true
-        # An empty LOCK_BRANCH would fall back to HEAD, so claim detached for it.
-        if [ -n "$recorded" ]; then
-            claim_on_feature_then_detach "$recorded"
-        else
-            claim_on_feature_then_detach feat/mine
-            strip_owner upd-slug
-        fi
+        # Neither value can be claimed any more: rewrite the claim to a legacy one.
+        claim_on_feature_then_detach feat/mine
+        set_owner upd-slug "$recorded"
         before="$(git -C "$BARE" rev-parse refs/locks/upd-slug)"
         run bash -c "cd '$CLONE' && bash '$SCRIPTS_DIR/lock-claim-update.sh' upd-slug '$SANDBOX/upd-ws.txt'"
         [ "$status" -eq 2 ]
@@ -347,6 +343,44 @@ claim_on_feature_then_detach() { # $1 = LOCK_BRANCH recorded by the claim
     [ "$status" -eq 2 ]
     [[ "$output" == *"set LOCK_BRANCH"* ]]
     [ -z "$(git -C "$BARE" for-each-ref refs/locks/)" ]
+}
+
+# The coverage matcher skips "detached" as a legacy placeholder, so a claim owned
+# by a real branch of that name would report success and protect nothing.
+@test "lock-claim: a branch named detached is refused, nothing claimed" {
+    git -C "$CLONE" checkout -qb detached
+    unset LOCK_BRANCH
+    for lock_branch in '' detached; do
+        run bash -c "cd '$CLONE' && LOCK_BRANCH='$lock_branch' bash '$SCRIPTS_DIR/lock-claim.sh' det-slug '$WS_FILE'"
+        [ "$status" -eq 2 ]
+        [[ "$output" == *"'detached' is reserved"* ]]
+        [ -z "$(git -C "$BARE" for-each-ref refs/locks/)" ]
+    done
+}
+
+@test "lock-claim-update: a branch named detached is refused, nothing written" {
+    claim_on_feature_then_detach feat/mine
+    git -C "$CLONE" checkout -qb detached
+    before="$(git -C "$BARE" rev-parse refs/locks/upd-slug)"
+    for lock_branch in '' detached; do
+        run bash -c "cd '$CLONE' && LOCK_BRANCH='$lock_branch' bash '$SCRIPTS_DIR/lock-claim-update.sh' upd-slug '$SANDBOX/upd-ws.txt'"
+        [ "$status" -eq 2 ]
+        [[ "$output" == *"'detached' is reserved"* ]]
+        [ "$(git -C "$BARE" rev-parse refs/locks/upd-slug)" = "$before" ]
+    done
+}
+
+@test "lock-claim-p4: a branch named detached is refused before any p4 call" {
+    printf '#!/bin/sh\ntouch "%s"\nexit 1\n' "$SANDBOX/p4-called" > "$SANDBOX/p4"
+    chmod +x "$SANDBOX/p4"
+    git -C "$CLONE" checkout -qb detached
+    unset LOCK_BRANCH
+    for lock_branch in '' detached; do
+        run bash -c "cd '$CLONE' && P4PORT=x P4USER=x P4_BIN='$SANDBOX/p4' LOCK_BRANCH='$lock_branch' bash '$SCRIPTS_DIR/lock-claim-p4.sh' det-slug '$WS_FILE'"
+        [ "$status" -eq 2 ]
+        [[ "$output" == *"'detached' is reserved"* ]]
+        [ ! -e "$SANDBOX/p4-called" ]
+    done
 }
 
 # ---------- lock-release.sh ----------

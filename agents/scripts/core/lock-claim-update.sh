@@ -34,7 +34,8 @@
 #   1 — lock does not exist (use lock-claim.sh first), or, with
 #       LOCK_EXPECT_SHA, the ref is not at that commit; nothing written
 #   2 — argument / environment / repo-state error, including a detached HEAD
-#       on a lock with no recorded branch to keep (set LOCK_BRANCH)
+#       on a lock with no recorded branch to keep (set LOCK_BRANCH), or the
+#       reserved branch name "detached"
 #   3 — lease conflict after retries (someone else keeps updating the ref)
 #   4 — transient network failure after retries, or (detached HEAD) the current
 #       claim could not be read; nothing written
@@ -115,6 +116,9 @@ ref="refs/locks/${slug}"
 agent_id="${AGENT_ID:-orchestrator}"
 # Empty on a detached HEAD: the loop below keeps the lock's recorded branch.
 head_branch="${LOCK_BRANCH:-$(git symbolic-ref --quiet --short HEAD || true)}"
+# "detached" is the legacy placeholder the coverage matcher skips: a real branch of
+# that name would hold a lock that blocks nobody.
+[ "$head_branch" != detached ] || { echo "lock-claim-update: branch name 'detached' is reserved (its locks protect nothing) — rename the branch, or set LOCK_BRANCH to the owning branch; nothing written" >&2; exit 2; }
 plan="${LOCK_PLAN:-}"
 notes="${LOCK_NOTES:-}"
 max_retries="${LOCK_RETRY_MAX:-3}"

@@ -253,8 +253,9 @@ ltc_lock_rows() {
 # mode=same      : a lock whose branch == mine (Layer A: my own seed -> allow).
 # mode=same-slug : that one lock ($5), and only while its branch == mine.
 # mode=other     : a lock whose branch is attributable and != mine (Layer B/C: block).
-# An empty/detached lock branch ("detached" is the literal a claim made on a
-# detached HEAD records) is UNATTRIBUTABLE -> never matches "other"
+# An empty/detached lock branch ("detached" is the literal older claims made on a
+# detached HEAD recorded; the claim scripts now refuse it, so no real branch owns
+# such a lock) is UNATTRIBUTABLE -> never matches "other"
 # (bias-to-allow; the stale sweep ages it out). A stale-cutoff (B/C) skips locks
 # older than it; Layer A passes none so its own seed always covers (no
 # self-denial of long-running work — the F3 nuance).
