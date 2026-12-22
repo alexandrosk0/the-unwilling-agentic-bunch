@@ -514,10 +514,11 @@ cr_ruling_at_merge() {
 # red-check part when $CR_RULING says the context was not red at the merge.
 # Needed because the red-check column reads the newest status, which the gate
 # re-posts as FAILURE once the labels come off. OVERRIDDEN leaves the waiver as
-# the trigger, unless the label is still there to name it.
+# the trigger, unless the label is still there to name it; PENDING and ABSENT are
+# left for the cr-context-not-green check below to name.
 cr_red_at_merge() {
     local trig="$1"
-    case "$CR_RULING" in SUCCESS|OVERRIDDEN) ;; *) printf '%s' "$trig"; return 0 ;; esac
+    case "$CR_RULING" in SUCCESS|OVERRIDDEN|PENDING|ABSENT) ;; *) printf '%s' "$trig"; return 0 ;; esac
     trig="$(printf '%s' "$trig" | awk '
         BEGIN { RS = "\001" }
         {

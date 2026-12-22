@@ -1877,6 +1877,14 @@ WAIVED_DESC="cr-out-of-band + cr-disposition set — gate overridden"
     done
 }
 
+@test "cr at merge: a post-merge FAILURE over a pending gate names the pending gate, not a red check" {
+    cr_pr 9410 '[]' FAILURE
+    printf '[%s,%s]' "$(cr_status failure 10:05 'no review')" "$(cr_status pending 09:50 awaiting)" > "$PM_DATA/statuses_9410.json"
+    run_detector
+    [[ "$output" == *"PR #9410 — cr-context-not-green: PENDING"* ]]
+    [[ "$output" != *"red-check"* ]]
+}
+
 @test "cr at merge: FAILURE at the merge stays a red check, and other red checks survive the split" {
     cr_pr 9408 '[]' FAILURE
     printf '[%s]' "$(cr_status failure 09:50 '2 findings')" > "$PM_DATA/statuses_9408.json"
