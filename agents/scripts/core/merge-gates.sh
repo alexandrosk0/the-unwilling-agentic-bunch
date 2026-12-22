@@ -184,7 +184,8 @@
 #   7 — Actions outage escalation: required contexts absent on the head for
 #       MERGE_GATES_OUTAGE_POLLS consecutive polls while ZERO workflow runs
 #       were created repo-wide since the absence streak began (the window
-#       re-anchors after each confirmed-alive probe) — the head cannot go
+#       re-anchors after each confirmed-alive probe) and no run on the head
+#       is queued or in progress — the head cannot go
 #       green by waiting (admin-merge-past-absent-checks-undetected fix (3):
 #       the ship-loop's defined move is to STOP and escalate, never override;
 #       see docs/agent-rules/ship-loops.md § CI unavailable).
@@ -910,7 +911,8 @@ poll_merge_gates() {
     # The ~27 min check-suite creation LAG is disambiguated by the probe, not
     # the threshold: under mere backlog runs ARE still being created
     # repo-wide, so the probe returns >0 and the poller keeps polling — only
-    # a repo that has stopped creating runs entirely escalates. Zero is
+    # a repo that has stopped creating runs entirely, on a head with no run
+    # queued or in progress, escalates. Zero is
     # REJECTED, not a disable switch: exit 7 is a no-skip safety exit, and a
     # 0 here would silently downgrade the Actions-unavailable state to rc 1/2
     # where the halt prompt offers "Skip gates and merge anyway" (same
@@ -1974,9 +1976,7 @@ poll_merge_gates() {
             # re-fires every workflow and moots the rerun advice.
             if [ "$ci_pend" -eq 0 ] && [ "$ci_fail" -eq 0 ]; then
                 local head_runs run_count cancelled_lines matched_lines active_count
-                head_runs=$(gh api "repos/${owner}/${repo}/actions/runs" \
-                              -X GET -f "head_sha=${head_sha}" -f per_page=100 \
-                              --jq '.workflow_runs[] | [.id, .status, (.conclusion // ""), .name] | @tsv' 2>/dev/null) \
+                head_runs=$(_mg_head_runs "$owner" "$repo" "$head_sha") \
                     || head_runs="__PROBE_FAIL__"
                 run_count=$(printf '%s' "$head_runs" | grep -c . || true)
                 # A FULL first page means the listing may be truncated — an
@@ -1984,9 +1984,7 @@ poll_merge_gates() {
                 # below, so the evidence is unverifiable; keep polling.
                 if [ "$head_runs" != "__PROBE_FAIL__" ] && [ -n "$head_runs" ] \
                    && [ "${run_count:-0}" -lt 100 ]; then
-                    active_count=$(printf '%s\n' "$head_runs" \
-                        | awk -F'\t' '$2=="queued" || $2=="in_progress" || $2=="waiting" || $2=="pending" || $2=="requested"' \
-                        | grep -c . || true)
+                    active_count=$(_mg_active_run_count "$head_runs")
                     cancelled_lines=$(printf '%s\n' "$head_runs" \
                         | awk -F'\t' '$2=="completed" && $3=="cancelled" {print "  gh run rerun " $1 "   # " $4}')
                     # CORRELATE before exiting: the early exit is only taken
@@ -2054,8 +2052,31 @@ poll_merge_gates() {
                 # other non-numeric output.
                 [[ "$runs_created" =~ ^[0-9]+$ ]] || runs_created=""
                 if [ "$runs_created" = "0" ]; then
-                    echo "ESCALATE: ACTIONS UNAVAILABLE — ${req_absent} required context(s) absent on head ${head_sha:0:8} for ${outage_streak} consecutive polls AND zero workflow runs created repo-wide since ${outage_since}. This head cannot go green by waiting: either Actions is not creating runs (outage/jam — the #1941 shape) or nothing re-triggers CI for this head. Defined move (ship-loops.md § CI unavailable): stop polling, surface this diagnosis, and re-run once Actions drains (or re-fire CI with a push / close-reopen). Do NOT --admin merge past absent checks — postmortem-owed.sh's required-context-ABSENT detector flags that merge and a snapshot + deviation entry are owed." >&2
-                    return 7
+                    # Zero created repo-wide is also what a healthy, quiet repo
+                    # reads while a job behind `needs:` waits for its parent:
+                    # the dependent has no check run yet, so its required
+                    # context is absent, and nothing else is creating runs. A
+                    # run still queued or in progress on the head can create it.
+                    local live_runs live_count=""
+                    if live_runs=$(_mg_head_runs "$owner" "$repo" "$head_sha"); then
+                        live_count=$(_mg_active_run_count "$live_runs")
+                        # A full page with nothing active may hide an active
+                        # run past page 1: unverified, like a failed probe.
+                        if [ "$live_count" -eq 0 ] \
+                           && [ "$(printf '%s' "$live_runs" | grep -c . || true)" -ge 100 ]; then
+                            live_count=""
+                        fi
+                    fi
+                    if [ -z "$live_count" ]; then
+                        echo "WARN: outage head-runs probe unverified (gh api actions/runs?head_sha failed, or a full page with no active run) — continuing to poll." >&2
+                    elif [ "$live_count" -gt 0 ]; then
+                        echo "NOTE: ${live_count} workflow run(s) on head ${head_sha:0:8} still queued or in progress; the absent context(s) may yet be created — not escalating." >&2
+                        outage_streak=0
+                        outage_since=""
+                    else
+                        echo "ESCALATE: ACTIONS UNAVAILABLE — ${req_absent} required context(s) absent on head ${head_sha:0:8} for ${outage_streak} consecutive polls AND zero workflow runs created repo-wide since ${outage_since}, and no workflow run on the head is queued or in progress. This head cannot go green by waiting: either Actions is not creating runs (outage/jam — the #1941 shape) or nothing re-triggers CI for this head. Defined move (ship-loops.md § CI unavailable): stop polling, surface this diagnosis, and re-run once Actions drains (or re-fire CI with a push / close-reopen). Do NOT --admin merge past absent checks — postmortem-owed.sh's required-context-ABSENT detector flags that merge and a snapshot + deviation entry are owed." >&2
+                        return 7
+                    fi
                 elif [ -z "$runs_created" ]; then
                     echo "WARN: outage probe failed (gh api actions/runs); cannot distinguish outage from backlog this poll — continuing to poll." >&2
                 else
