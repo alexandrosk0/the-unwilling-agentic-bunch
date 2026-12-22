@@ -171,36 +171,42 @@ while IFS= read -r -d '' rec; do
     fi
 done < <(git diff-tree -M -l0 -z --no-commit-id --numstat -r --root "$SHA")
 
-# later_path <path> — where a path this commit wrote lives at the review ref, when it
+# later_path <path> — LATER_PATH = where <path>, present at $SHA, lives at $REVIEW_REF when it
 # is gone from its own name there: the same plan in another tier
-# (docs/plans/{active,shipped,deferred}/<slug>), else the target of a rename git finds
-# between the two trees. Prints nothing when it was really removed. The rename list is
-# computed once, on the first gone path, with git's own rename limit: past it only exact
-# renames are found, and an unmatched path reads as gone, as before.
-declare -A LATER_RENAME=()
-LATER_RENAME_READY=false
+# (docs/plans/{active,shipped,deferred}/<slug>), else where git says the commit that removed
+# it moved it, followed through later moves. Judged at that commit, not between the two end
+# trees: a file that grew or changed a lot after its move no longer looks like a rename
+# there, while its old lines are still alive. Empty when it was really removed.
 LATER_PATH=""
 later_path() {
-    local p="$1" tier cand old new
+    local p="$1" tier cand old new gone_at moved
     LATER_PATH=""
-    case "$p" in
-        docs/plans/active/*|docs/plans/shipped/*|docs/plans/deferred/*)
-            for tier in active shipped deferred; do
-                cand="docs/plans/$tier/${p#docs/plans/*/}"
-                [ "$cand" != "$p" ] || continue
-                if [ -n "$(git ls-tree "$REVIEW_REF" -- "$cand" 2>/dev/null)" ]; then
-                    LATER_PATH="$cand"
-                    return 0
-                fi
-            done ;;
-    esac
-    if [ "$LATER_RENAME_READY" = false ]; then
-        LATER_RENAME_READY=true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        case "$p" in
+            docs/plans/active/*|docs/plans/shipped/*|docs/plans/deferred/*)
+                for tier in active shipped deferred; do
+                    cand="docs/plans/$tier/${p#docs/plans/*/}"
+                    [ "$cand" != "$p" ] || continue
+                    if [ -n "$(git ls-tree "$REVIEW_REF" -- "$cand" 2>/dev/null)" ]; then
+                        LATER_PATH="$cand"
+                        return 0
+                    fi
+                done ;;
+        esac
+        gone_at="$(git log -1 --first-parent -m --no-renames --diff-filter=D --format=%H \
+            "$SHA..$REVIEW_REF" -- "$p" 2>/dev/null)" || gone_at=""
+        [ -n "$gone_at" ] || return 0
+        moved=""
         while IFS= read -r -d '' _ && IFS= read -r -d '' old && IFS= read -r -d '' new; do
-            LATER_RENAME["$old"]="$new"
-        done < <(git diff-tree -r -M --diff-filter=R -z --name-status "$SHA" "$REVIEW_REF" 2>/dev/null)
-    fi
-    LATER_PATH="${LATER_RENAME[$p]:-}"
+            if [ "$old" = "$p" ]; then moved="$new"; break; fi
+        done < <(git diff-tree -r -M --diff-filter=R -z --name-status "$gone_at^1" "$gone_at" 2>/dev/null)
+        [ -n "$moved" ] || return 0
+        if [ -n "$(git ls-tree "$REVIEW_REF" -- "$moved" 2>/dev/null)" ]; then
+            LATER_PATH="$moved"
+            return 0
+        fi
+        p="$moved"
+    done
 }
 
 emit_header() {

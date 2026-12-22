@@ -232,7 +232,8 @@ stranded_host() {
     git -C "$HOST" commit -qm base
     git -C "$HOST" update-ref refs/remotes/origin/develop HEAD
     git -C "$HOST" worktree add -q -b feat "$HOLES_DATA/wt"
-    printf '%s\n' '{"pr":2,"mer' '{"pr":2,"mergeCommit":"bbb2"}' >> "$HOLES_DATA/wt/$l"
+    WT_LEDGER="$HOLES_DATA/wt/$l"
+    printf '%s\n' '{"pr":2,"mer' '{"pr":2,"mergeCommit":"bbb2"}' >> "$WT_LEDGER"
     unset MERGE_SNAPSHOT_LEDGER
     export PROJECT_ROOT="$HOST" SMATCHET_PROJECT_ROOT_OVERRIDE=1
 }
@@ -246,6 +247,17 @@ stranded_host() {
     [[ "$output" != *"PR #1 "* ]]
 }
 
+@test "one malformed row on develop does not hide the stranded ones" {
+    stranded_host
+    printf '%s\n' '{"pr":7,"bad' >> "$HOST/docs/self-improvement/merge-snapshots.jsonl"
+    git -C "$HOST" commit -qam bad
+    git -C "$HOST" update-ref refs/remotes/origin/develop HEAD
+    run bash "$SCRIPT" --stranded "$HOST"
+    [ "$status" -eq 0 ]
+    run bash "$SCRIPT" --stranded "$HOLES_DATA/wt"
+    [ "$status" -eq 3 ]
+}
+
 @test "--stranded <worktree>: exit 3 when it holds a stranded row, 0 when it does not, 4 when unknown" {
     stranded_host
     run bash "$SCRIPT" --stranded "$HOLES_DATA/wt"
@@ -254,6 +266,19 @@ stranded_host() {
     run bash "$SCRIPT" --stranded "$HOST"
     [ "$status" -eq 0 ]
     [ -z "$output" ]
+    # A relative path, a subdirectory and the ledger seam still read that worktree.
+    cd "$HOLES_DATA/wt/docs"
+    run bash "$SCRIPT" --stranded .
+    [ "$status" -eq 3 ]
+    MERGE_SNAPSHOT_LEDGER="$HOST/x" run bash "$SCRIPT" --stranded ..
+    [ "$status" -eq 3 ]
+    # A row it cannot read, or a path that is no worktree, is unknown and never "none".
+    sed -i.bak '/bbb2/d' "$WT_LEDGER"
+    run bash "$SCRIPT" --stranded "$HOLES_DATA/wt"
+    [ "$status" -eq 4 ]
+    [[ "$output" == *"does not parse"* ]]
+    run bash "$SCRIPT" --stranded "$HOLES_DATA/absent"
+    [ "$status" -eq 4 ]
     git -C "$HOST" update-ref -d refs/remotes/origin/develop
     run bash "$SCRIPT" --stranded "$HOLES_DATA/wt"
     [ "$status" -eq 4 ]

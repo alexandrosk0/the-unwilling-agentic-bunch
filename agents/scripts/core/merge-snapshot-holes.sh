@@ -31,8 +31,9 @@
 # Modes:
 #   --stranded [<worktree>]  only the stranded-row lines, for one worktree or all;
 #              exit 3 when there is one, 0 when none, 4 when that cannot be told
-#              (no jq, or no readable origin/<branch> ledger). For a caller about to
-#              remove a worktree.
+#              (no jq, no readable origin/<branch> ledger, not a worktree, or a ledger
+#              line that does not parse). For a caller about to remove a worktree; it
+#              always reads the worktrees, whatever MERGE_SNAPSHOT_LEDGER says.
 #   --list     (default) plain "merge-snapshot hole: PR #N …" lines + a clean line.
 #   --nudge    SessionStart-formatted block (silent when nothing is owed).
 #   --selftest run inline fixtures against a stub gh; exit 0/1.
@@ -70,6 +71,12 @@ if [ -f "$SCRIPT_DIR/../../../scripts/dev/project-config.sh" ]; then
     PC_ROOTS_ONLY=1 . "$SCRIPT_DIR/../../../scripts/dev/project-config.sh" || true
 else
     unset PROJECT_ROOT AGENT_LAYER_ROOT  # no config beside this script (a fixture copy): its own tree, never an inherited root
+fi
+# Resolve a --stranded <worktree> argument against the caller's directory, before the cd.
+# A subdirectory means its worktree; anything git does not know stays empty and is refused.
+ONLY_WT=""
+if [ "${1:-}" = "--stranded" ] && [ -n "${2:-}" ]; then
+    ONLY_WT="$(git -C "$2" rev-parse --show-toplevel 2>/dev/null | tr -d '\r')" || ONLY_WT=""
 fi
 cd "${PROJECT_ROOT:-$SCRIPT_DIR/../../..}" || exit 2
 
@@ -157,12 +164,13 @@ BASE="${BASE:-develop}"
 # --- stranded rows (local, no network) -----------------------------------------
 # stranded_rows [<worktree>] — "<pr>|<merge commit>|<ledger file>" for each row of that
 # worktree's ledger (default: every worktree's) whose pr + mergeCommit origin/$BASE's
-# ledger lacks. rc 1 when origin/$BASE's ledger is unreadable.
+# ledger lacks, and "?||<ledger file>" for a file with a line that neither parses nor
+# stands on origin/$BASE as it is. rc 1 when origin/$BASE's ledger is unreadable.
 stranded_rows() {
-    local base_rows wt only="${1:-}"
+    local base_raw base_rows wt only="${1:-}"
     local key='select(.pr != null) | "\(.pr)|\(.mergeCommit // "")"'
-    base_rows="$(git show "origin/$BASE:$LEDGER_REL" 2>/dev/null)" || return 1
-    base_rows="$(jq -r "$key" <<< "$base_rows" 2>/dev/null | tr -d '\r')" || return 1
+    base_raw="$(git show "origin/$BASE:$LEDGER_REL" 2>/dev/null | tr -d '\r')" || return 1
+    base_rows="$(jq -rR "fromjson? | $key" <<< "$base_raw" 2>/dev/null | tr -d '\r')" || return 1
     while IFS= read -r wt; do
         wt="${wt%$'\r'}"
         [ -f "$wt/$LEDGER_REL" ] || continue
@@ -170,19 +178,37 @@ stranded_rows() {
         jq -rR "fromjson? | $key" "$wt/$LEDGER_REL" 2>/dev/null | tr -d '\r' | sort -u \
             | { grep -vxF -f <(printf '%s\n' "${base_rows:-none}") || true; } \
             | while IFS= read -r row; do printf '%s|%s\n' "$row" "$wt/$LEDGER_REL"; done
+        if tr -d '\r' < "$wt/$LEDGER_REL" | jq -rR 'select(test("\\S")) | . as $l | try (fromjson | empty) catch $l' \
+            | tr -d '\r' | grep -qvxF -f <(printf '%s\n' "${base_raw:-none}"); then
+            printf '?||%s\n' "$wt/$LEDGER_REL"
+        fi
     done < <(if [ -n "$only" ]; then printf '%s\n' "$only"; else
                  git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p'; fi)
     return 0
 }
 STRANDED=()
+UNREADABLE=()
 stranded_known=true
-if [ -z "${MERGE_SNAPSHOT_LEDGER:-}" ]; then
-    if stranded_out="$(stranded_rows "$([ "$MODE" = stranded ] && printf '%s' "${2:-}")")"; then
-        [ -z "$stranded_out" ] || mapfile -t STRANDED <<< "$stranded_out"
+if [ "$MODE" = stranded ] && [ -n "${2:-}" ] && [ -z "$ONLY_WT" ]; then
+    notice "not a git worktree: $2 — cannot tell whether a row would be lost"
+    exit 4
+fi
+if [ "$MODE" = stranded ] || [ -z "${MERGE_SNAPSHOT_LEDGER:-}" ]; then
+    if stranded_out="$(stranded_rows "$ONLY_WT")"; then
+        while IFS= read -r r; do
+            case "$r" in
+                "") ;;
+                '?||'*) UNREADABLE+=("${r#'?||'}") ;;
+                *) STRANDED+=("$r") ;;
+            esac
+        done <<< "$stranded_out"
     else
         stranded_known=false
     fi
 fi
+for r in "${UNREADABLE[@]+"${UNREADABLE[@]}"}"; do
+    notice "$r has a line that does not parse and is not on $BASE; check it by hand"
+done
 print_stranded() {   # $1 = line prefix
     local r pr commit
     for r in "${STRANDED[@]+"${STRANDED[@]}"}"; do
@@ -194,6 +220,7 @@ if [ "$MODE" = stranded ]; then
     [ "$stranded_known" = true ] || { notice "origin/$BASE has no readable $LEDGER_REL — cannot tell whether a row would be lost"; exit 4; }
     print_stranded "stranded snapshot row: "
     [ "${#STRANDED[@]}" -eq 0 ] || exit 3
+    [ "${#UNREADABLE[@]}" -eq 0 ] || exit 4
     exit 0
 fi
 if [ "${#STRANDED[@]}" -gt 0 ]; then

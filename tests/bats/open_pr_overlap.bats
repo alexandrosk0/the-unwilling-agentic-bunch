@@ -12,7 +12,8 @@ setup() {
 #!/usr/bin/env bash
 echo "$2" >> "$D/gh.log"
 case "$2" in
-    repos/o/r/pulls/*/files*) n="${2#repos/o/r/pulls/}"; cat "$D/files_${n%%/*}" ;;
+    repos/o/r/pulls/*/files*page=1) n="${2#repos/o/r/pulls/}"; head -n 100 "$D/files_${n%%/*}" ;;
+    repos/o/r/pulls/*/files*page=2) n="${2#repos/o/r/pulls/}"; tail -n +101 "$D/files_${n%%/*}" ;;
     repos/o/r/pulls\?*) cat "$D/prs" ;;
     *) exit 1 ;;
 esac
@@ -20,7 +21,7 @@ STUB
     chmod +x "$D/bin/gh"
     export PATH="$D/bin:$PATH"
     printf 'Source/a.cpp\nSource/dir/\n' > "$D/ws"
-    unset LOCK_PR_OVERLAP LOCK_PR_OVERLAP_MAX
+    unset LOCK_PR_OVERLAP LOCK_PR_OVERLAP_MAX LOCK_PR_OVERLAP_SECS
 }
 
 teardown() { rm -rf "$D"; }
@@ -39,7 +40,7 @@ overlap() { run bash "$CORE/open-pr-overlap.sh" "$D/ws" mine "${1:-https://githu
 }
 
 @test "a disjoint PR, and the claiming branch's own PR, print nothing" {
-    printf '7|o/r|feat/x\n9|o/r|mine\n' > "$D/prs"
+    printf '7|o/r|feat/x\n9|O/R|mine\n' > "$D/prs"
     echo other.md > "$D/files_7"
     echo Source/a.cpp > "$D/files_9"
     overlap
@@ -73,11 +74,29 @@ overlap() { run bash "$CORE/open-pr-overlap.sh" "$D/ws" mine "${1:-https://githu
     echo '7|o/r|feat/x' > "$D/prs"            # listed, but its file list fails
     overlap
     [ "$status" -eq 0 ]
-    [[ "$output" == *"PR #7 not checked"* ]]
+    [[ "$output" == *"PR #7 not fully checked"* ]]
     rm "$D/gh.log"
     LOCK_PR_OVERLAP=off overlap
     [ -z "$output" ]
     [ ! -e "$D/gh.log" ]
+}
+
+@test "a file past the PR's first hundred, and the old name of a renamed one, are matched" {
+    printf '7|o/r|feat/x\n8|o/r|feat/y\n' > "$D/prs"
+    { seq 100; echo Source/a.cpp; } > "$D/files_7"
+    printf 'moved.cpp\tSource/dir/old.cpp\n' > "$D/files_8"
+    printf 'Source\\a.cpp  \r\n./Source/dir/\n' > "$D/ws"
+    overlap
+    [[ "$output" == *"PR #7"*"Source/a.cpp"*"PR #8"*"Source/dir/old.cpp"* ]]
+}
+
+@test "a stalled request ends at the time budget and says so" {
+    command -v timeout >/dev/null 2>&1 || skip "no timeout"
+    printf '#!/usr/bin/env bash\nexec sleep 60\n' > "$D/bin/gh"
+    LOCK_PR_OVERLAP_SECS=1 overlap
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"not checked for overlap"* ]]
+    [ "$SECONDS" -lt 30 ]
 }
 
 @test "LOCK_PR_OVERLAP_MAX bounds the requests and says so" {

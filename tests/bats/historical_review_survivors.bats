@@ -477,6 +477,19 @@ plan_moved() {
     [[ "$output" == *"old.txt (now new.txt)"*"code line 40"* ]]
 }
 
+@test "a file moved twice that then grew several times over keeps its lines alive" {
+    seq 40 | sed 's/^/code line /' > old.txt
+    git add -A && git commit -qm "A: file"
+    A="$(git rev-parse HEAD)"
+    git mv old.txt mid.txt && git commit -qm move
+    git mv mid.txt new.txt && git commit -qm "move again"
+    seq 400 | sed 's/^/grown /' >> new.txt
+    git commit -qam grow
+    run bash "$SCRIPT" "$A"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"40/40 introduced line(s) still alive"*"old.txt (now new.txt)"* ]]
+}
+
 @test "a plan moved and then fully rewritten is still FULLY SUPERSEDED" {
     plan_moved no
     seq 40 | sed 's/^/other text /' > docs/plans/shipped/p.md
