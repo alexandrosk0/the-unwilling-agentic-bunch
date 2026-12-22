@@ -466,7 +466,10 @@ pl_gate_ann_jq() {
     settle="$(sed -n 's/^SETTLE="\$(int_or "\${ACG_SETTLE_SECONDS:-}" \([0-9]*\))"$/\1/p' "$ACG")"
     poll="$(sed -n 's/^POLL="\$(int_or "\${ACG_POLL_SECONDS:-}" \([0-9]*\))"$/\1/p' "$ACG")"
     job_min="$(sed -n 's/^    timeout-minutes: \([0-9]*\)$/\1/p' "$WF")"
-    [ -n "$budget" ] && [ -n "$settle" ] && [ -n "$poll" ] && [ -n "$job_min" ]
+    [ -n "$budget" ]
+    [ -n "$settle" ]
+    [ -n "$poll" ]
+    [ -n "$job_min" ]
     # 170 min: CodeQL analyze's 90-min timeout, or Windows + MSVC 45 -> Bucket-E
     # 45 serially, each plus runner queueing.
     [ "$budget" -ge $(( 170 * 60 )) ]

@@ -45,7 +45,7 @@ def _project_dir() -> Path:
     try:
         sup = subprocess.run(
             ["git", "-C", str(layer), "rev-parse", "--show-superproject-working-tree"],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, encoding="utf-8", errors="replace", timeout=10,
         ).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         sup = ""

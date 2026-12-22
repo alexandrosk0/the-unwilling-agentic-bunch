@@ -12,7 +12,7 @@
 #   1. Verify clean working tree (no uncommitted modifications outside
 #      .fetchcontent-* / build/*).
 #   2. Verify the PR is MERGED on GitHub (refuse if not).
-#   3. fetch + prune remotes.
+#   3. fetch + prune remotes; warn when the merged branch still holds a plan-lock.
 #   4. Switch to develop, fast-forward to origin/develop.
 #   5. Delete the local PR branch (after GitHub remote-delete on squash-merge).
 #   5.5. Backfill the merge-snapshot ledger row when the merge actor left none
@@ -78,6 +78,33 @@ echo "[git-janitor] PR #${PR_NUMBER} (${PR_BRANCH}) is MERGED on GitHub."
 # ---------- Step 3: fetch + prune --------------------------------------------
 echo "[git-janitor] fetching + pruning remotes..."
 git fetch --all --prune
+
+# A lock the merge left behind blocks every sibling session's push on files nobody
+# is editing, and the release job reports success when it had nothing to release.
+# Name it here, in the turn that merged. Advisory: never fails the cleanup.
+warn_leftover_locks() { # $1 = merged branch
+    local dir py sha ref branch slugs=""
+    [ -n "$1" ] || return 0
+    dir="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+    # shellcheck source=agents/scripts/core/lib/resolve-py.sh
+    . "$dir/lib/resolve-py.sh" 2>/dev/null || return 0
+    if ! py="$(resolve_py)" || ! git fetch --quiet --prune origin '+refs/locks/*:refs/locks/*'; then
+        echo "[git-janitor] WARN — could not check for plan-locks left by ${1}." >&2
+        return 0
+    fi
+    while read -r sha ref; do
+        [ -n "$ref" ] || continue
+        branch="$(git cat-file blob "${sha}:claim.json" 2>/dev/null \
+            | "$py" "$dir/_lock-json.py" read-field branch 2>/dev/null)" || branch=""
+        [ "$branch" = "$1" ] && slugs="$slugs ${ref#refs/locks/}"
+    done <<< "$(git for-each-ref --format='%(objectname) %(refname)' refs/locks/)"
+    [ -n "$slugs" ] || return 0
+    echo "[git-janitor] WARN — merged branch ${1} still holds plan-lock(s):${slugs}." >&2
+    echo "             The release job runs just after the merge. If a lock is still there in a few minutes and the branch has no further work:" >&2
+    echo "             bash agents/scripts/core/lock-release.sh <slug>" >&2
+    return 0
+}
+warn_leftover_locks "$PR_BRANCH" || true
 
 # ---------- Step 3.5: concurrent-session confinement -------------------------
 # Steps 4-5 mutate THIS tree's HEAD/branches (checkout develop, ff-merge,

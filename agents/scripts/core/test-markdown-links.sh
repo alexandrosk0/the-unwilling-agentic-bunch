@@ -202,7 +202,7 @@ def _changed():
     out = ""
     for c in cmds:
         try:
-            out += subprocess.run(c, capture_output=True, text=True, check=True).stdout
+            out += subprocess.run(c, capture_output=True, encoding="utf-8", errors="replace", check=True).stdout
         except subprocess.CalledProcessError:
             pass
     return sorted({ln.strip() for ln in out.splitlines() if ln.strip()})
@@ -406,12 +406,12 @@ if SCOPE == "diff":
     try:
         out = subprocess.run(
             ["git", "diff", "--name-only", "origin/develop...HEAD"],
-            capture_output=True, text=True, check=True,
+            capture_output=True, encoding="utf-8", errors="replace", check=True,
         ).stdout
         # Also include uncommitted working-tree changes.
         out += subprocess.run(
             ["git", "diff", "--name-only", "HEAD"],
-            capture_output=True, text=True, check=True,
+            capture_output=True, encoding="utf-8", errors="replace", check=True,
         ).stdout
         # And UNTRACKED files (respecting .gitignore via --exclude-standard).
         # A brand-new uncommitted markdown file is invisible to `git diff` (it
@@ -420,7 +420,7 @@ if SCOPE == "diff":
         # false-passes pre-push then fails CI (close-gate-gaps Slice 8a).
         out += subprocess.run(
             ["git", "ls-files", "--others", "--exclude-standard"],
-            capture_output=True, text=True, check=True,
+            capture_output=True, encoding="utf-8", errors="replace", check=True,
         ).stdout
     except subprocess.CalledProcessError as exc:
         sys.stderr.write(f"WARN: git diff failed ({exc}); falling back to repo-wide\n")
@@ -515,7 +515,7 @@ def _develop_tree():
     try:
         out = subprocess.run(
             ["git", "ls-tree", "-r", "--name-only", "origin/develop"],
-            capture_output=True, text=True, check=True,
+            capture_output=True, encoding="utf-8", errors="replace", check=True,
         ).stdout
     except (subprocess.CalledProcessError, OSError):
         return None
@@ -533,7 +533,7 @@ def _added_lines(rel_path):
     # would be scoped to zero lines and checked not at all.
     try:
         subprocess.run(["git", "ls-files", "--error-unmatch", "--", rel_path],
-                       capture_output=True, text=True, check=True)
+                       capture_output=True, encoding="utf-8", errors="replace", check=True)
     except (subprocess.CalledProcessError, OSError):
         return None
     added = set()
@@ -541,7 +541,7 @@ def _added_lines(rel_path):
     for args in (["git", "diff", "-U0", "origin/develop...HEAD", "--", rel_path],
                  ["git", "diff", "-U0", "HEAD", "--", rel_path]):
         try:
-            out = subprocess.run(args, capture_output=True, text=True, check=True).stdout
+            out = subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace", check=True).stdout
         except (subprocess.CalledProcessError, OSError):
             continue
         saw_git = True

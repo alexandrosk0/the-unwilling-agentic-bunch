@@ -114,12 +114,12 @@ def _caveman_badge() -> str:
                 out = subprocess.run(
                     ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
                      "-File", str(script)],
-                    capture_output=True, text=True, timeout=2,
+                    capture_output=True, encoding="utf-8", errors="replace", timeout=2,
                 )
             else:
                 out = subprocess.run(
                     ["bash", str(script)],
-                    capture_output=True, text=True, timeout=2,
+                    capture_output=True, encoding="utf-8", errors="replace", timeout=2,
                 )
             return out.stdout.strip()
         except (OSError, subprocess.SubprocessError):

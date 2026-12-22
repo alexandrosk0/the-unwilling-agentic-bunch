@@ -211,12 +211,19 @@ lint_run_catch_all() {
 
 # lint_run_dual_target <abs_file> <rel_path>
 # Echoes lint-syntax-both.py findings. Only runs for .cpp outside tests/.
+# Callers treat any stdout as an issue to fix, so an INCONCLUSIVE line (the
+# check could not run; the file is not known to be wrong) goes to stderr.
 lint_run_dual_target() {
     local abs="$1" rel="$2"
     [[ "$rel" == *.cpp && "$rel" != tests/* ]] || return 0
-    local py
+    local py line
     # shellcheck source=agents/scripts/core/lib/resolve-py.sh
     . "$LINT_LAYER/agents/scripts/core/lib/resolve-py.sh" 2>/dev/null || return 0
     py="$(resolve_py)" || return 0
-    "$py" "$LINT_NORM_PROJ/.claude/hooks/lint-syntax-both.py" "$abs" 2>&1 || true
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        case "$line" in
+            "[syntax-check INCONCLUSIVE"*) printf '%s\n' "$line" >&2 ;;
+            *) printf '%s\n' "$line" ;;
+        esac
+    done < <("$py" "$LINT_NORM_PROJ/.claude/hooks/lint-syntax-both.py" "$abs" 2>&1)
 }

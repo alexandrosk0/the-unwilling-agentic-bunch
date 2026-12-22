@@ -328,6 +328,15 @@ MD
     [ ! -e "$WORK/docs/self-improvement/categories/process/2026-01-04-untracked.md" ]
 }
 
+@test "an archival that fails after the append leaves no link marker behind" {
+    printf 'See [the entry](categories/process/2026-01-02-subject.md).\n' > "$WORK/docs/self-improvement/postmortems.md"
+    git -C "$WORK" add -A && git -C "$WORK" commit -qm ref
+    : > "$WORK/.git/index.lock"   # git rm cannot take the index
+    run _run_archive "$ENTRY"
+    [ "$status" -ne 0 ]
+    [ "$(cat "$WORK/docs/self-improvement/postmortems.md")" = "See [the entry](categories/applied.md)." ]
+}
+
 @test "a refused archival leaves applied.md untouched" {
     # The half-archived state is the failure mode worth pinning: a late refusal
     # must not have already appended, or a retry double-appends.
@@ -666,6 +675,28 @@ _partition() {  # <YYYY-MM> <blocks...>
     [ "$status" -eq 0 ]
     [ -z "$(find "$(_cat_dir)" -name 'applied-2026-*.md')" ]
     grep -q '^## Parked' "$(_cat_dir)/applied.md"
+}
+
+@test "archive + rotate: inbound links follow the entry into its month partition" {
+    # The entry (2026-01) is older than the head's window, so it rotates at once.
+    # A ledger block that links to it (2026-03) rotates too, into another file.
+    _head "$(_legacy 2026-05-02 current-legacy)" \
+          "$(_legacy 2026-03-01 'see [it](process/2026-01-02-subject.md)')"
+    printf 'See [the entry](categories/process/2026-01-02-subject.md) and [ledger](categories/applied.md).\n' \
+        > "$WORK/docs/self-improvement/postmortems.md"
+    git -C "$WORK" add -A && git -C "$WORK" commit -qm ref
+    run bash -c 'cd "$1" && ARCHIVE_SKIP_LINK_CHECK=1 ROTATE_APPLIED_TODAY="$2" bash "$3" "$4"' _ \
+        "$WORK" "$ROT_TODAY" "$SCRIPT" "$ENTRY"
+    [ "$status" -eq 0 ]
+    cat="$(_cat_dir)"
+    grep -q 'a subject' "$cat/applied-2026-01.md"
+    grep -qxF 'See [the entry](categories/applied-2026-01.md) and [ledger](categories/applied.md).' \
+        "$WORK/docs/self-improvement/postmortems.md"
+    grep -qF 'see [it](applied-2026-01.md)' "$cat/applied-2026-03.md"
+    _absent '#archived:' "$WORK/docs/self-improvement/postmortems.md" "$cat"/applied*.md
+    [[ "$output" != *"INBOUND-PROSE"* ]]
+    # Everything the script rewrote is staged.
+    [ -z "$(git -C "$WORK" diff --name-only)" ]
 }
 
 @test "sort: a per-entry block sorts by its own date" {

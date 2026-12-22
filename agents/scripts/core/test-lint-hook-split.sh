@@ -14,6 +14,8 @@
 #  10. Lockfile serialises concurrent Stop events (via scripts/dev/lockfile.py).
 #  11. SessionStart cleanup removes orphaned queue / lock / tree-dirty.
 #  12. lint-syntax-both.py --selftest (PCH-drift FP classification, PR-6).
+#  13. lint-syntax-both.py: a compile that never reached first-party code is
+#      INCONCLUSIVE, a real error fails, a clean compile is silent.
 #
 # Tests 4/5/6/10 were the deferred sweep filed in
 # docs/self-improvement/AGENT_SELF_IMPROVEMENT.md — implemented in PR-6.
@@ -448,6 +450,54 @@ elif "$PY_BIN" "$SYNTAX_HOOK" --selftest >/dev/null 2>&1; then
     ok "lint-syntax-both selftest passed"
 else
     nope "lint-syntax-both selftest failed"
+fi
+
+# ------------------------------------------------------------------- Test 13
+# A compile that dies on a system header never reaches first-party code. That is
+# "did not run", not "passed": INCONCLUSIVE, exit 0. A real error still fails,
+# also when noise precedes it.
+note "Test 13 — lint-syntax-both.py: inconclusive vs clean vs real failure"
+if [[ -z "$PY_BIN" ]]; then
+    skip "Test 13 — python not on PATH"
+else
+    SB="$(mktemp -d)"
+    mkdir -p "$SB/build/ninja-iter-msvc"
+    : > "$SB/probe.cpp"
+    NOISE="App.h(5): fatal error C1083: Cannot open include file: 'limits': No such file or directory"
+    REAL="probe.cpp(3): error C2065: 'undeclared_symbol': undeclared identifier"
+    # run_syntax <exit code> <diagnostic line>... — one compile that prints the lines.
+    run_syntax() {
+        local rc="$1"; shift
+        { printf 'printf "%%s\\n" probe.cpp\n'; printf 'printf "%%s\\n" "%s"\n' "$@"; printf 'exit %s\n' "$rc"; } > "$SB/cc.sh"
+        "$PY_BIN" - "$SB" <<'PY'
+import json, pathlib, sys
+sb = pathlib.Path(sys.argv[1]).resolve()
+(sb / "build/ninja-iter-msvc/compile_commands.json").write_text(json.dumps([{
+    "directory": sb.as_posix(), "file": (sb / "probe.cpp").as_posix(),
+    "command": "bash cc.sh CMakeFiles/SmatchetCore_DX12.dir/probe"}]), encoding="utf-8")
+PY
+        SYNTAX_RC=0
+        SYNTAX_OUT="$(CLAUDE_PROJECT_DIR="$SB" "$PY_BIN" "$SYNTAX_HOOK" "$SB/probe.cpp" 2>&1)" || SYNTAX_RC=$?
+    }
+    run_syntax 2 "$NOISE"
+    if [[ $SYNTAX_RC -eq 0 && "$SYNTAX_OUT" == "[syntax-check INCONCLUSIVE: SmatchetCore_DX12]"* ]]; then
+        ok "a compile that stops at a system header is reported INCONCLUSIVE"
+    else
+        nope "expected INCONCLUSIVE rc=0, got rc=$SYNTAX_RC: $SYNTAX_OUT"
+    fi
+    run_syntax 2 "$NOISE" "$REAL"
+    if [[ $SYNTAX_RC -eq 1 && "$SYNTAX_OUT" == *"[syntax-check FAIL"*"undeclared_symbol"* ]]; then
+        ok "a first-party error after toolchain noise still fails"
+    else
+        nope "expected FAIL rc=1, got rc=$SYNTAX_RC: $SYNTAX_OUT"
+    fi
+    run_syntax 0 ""
+    if [[ $SYNTAX_RC -eq 0 && -z "$SYNTAX_OUT" ]]; then
+        ok "a clean compile stays silent"
+    else
+        nope "expected silence, got rc=$SYNTAX_RC: $SYNTAX_OUT"
+    fi
+    rm -rf "$SB"
 fi
 
 # -------------------------------------------------------------------- Report

@@ -139,6 +139,32 @@ janitor() {
     [[ "$output" == *"DEFER"* ]]
 }
 
+# _seed_lock <slug> <branch> — a refs/locks/<slug> whose claim names <branch>.
+# The git stub no-ops `fetch`, so the ref is seeded where the fetch would put it.
+_seed_lock() {
+    local blob tree commit
+    blob="$(printf '{"branch":"%s","write_set":["a.md"]}' "$2" | git -C "$WORKDIR" hash-object -w --stdin)"
+    tree="$(printf '100644 blob %s\tclaim.json\n' "$blob" | git -C "$WORKDIR" mktree)"
+    commit="$(git -C "$WORKDIR" commit-tree "$tree" -m lock)"
+    git -C "$WORKDIR" update-ref "refs/locks/$1" "$commit"
+}
+
+@test "a plan-lock the merged branch still holds is named; another branch's is not" {
+    _seed_lock mine claude/feature
+    _seed_lock theirs claude/other
+    janitor --post-merge 123
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"still holds plan-lock(s): mine."* ]]
+    [[ "$output" != *"theirs"* ]]
+}
+
+@test "no plan-lock left by the merged branch -> no lock warning" {
+    _seed_lock theirs claude/other
+    janitor --post-merge 123
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"plan-lock"* ]]
+}
+
 @test "own session entry does NOT trigger DEFER (self excluded)" {
     # Only the caller's OWN entry is present -> live-sibling count is 0, so the
     # janitor proceeds past the confinement guard (and the stubbed mutations +
