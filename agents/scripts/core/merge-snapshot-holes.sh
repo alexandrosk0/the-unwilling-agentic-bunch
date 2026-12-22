@@ -23,12 +23,21 @@
 # session merged, so a row still waiting for its commit in another worktree on
 # this machine is not a hole.
 #
+# STRANDED ROWS: a row in a worktree's ledger that origin/<branch> lacks is not a
+# hole, but it is one `git worktree remove` or `reset --hard` away from being lost,
+# and a backfill records less than the original. Both --list and --nudge name each
+# such row and its file, without the network, so the next ledger commit copies it.
+#
 # Modes:
+#   --stranded [<worktree>]  only the stranded-row lines, for one worktree or all;
+#              exit 3 when there is one, 0 when none, 4 when that cannot be told
+#              (no jq, or no readable origin/<branch> ledger). For a caller about to
+#              remove a worktree.
 #   --list     (default) plain "merge-snapshot hole: PR #N …" lines + a clean line.
 #   --nudge    SessionStart-formatted block (silent when nothing is owed).
 #   --selftest run inline fixtures against a stub gh; exit 0/1.
 #
-# Advisory — never blocks: exit 0 always (2 on a usage error). A missing /
+# Advisory — never blocks: exit 0 always (2 on a usage error; --stranded as above). A missing /
 # unauthenticated gh or an unresolvable repo degrades to a stderr notice; a
 # FAILED fetch says "window NOT scanned" on stderr and never prints the clean
 # line (a fetch that read nothing must not read as "no holes").
@@ -68,8 +77,9 @@ MODE="list"
 case "${1:-}" in
     --nudge) MODE="nudge" ;;
     --selftest) MODE="selftest" ;;
+    --stranded) MODE="stranded" ;;
     --list|"") MODE="list" ;;
-    *) echo "usage: merge-snapshot-holes.sh [--list|--nudge|--selftest]" >&2; exit 2 ;;
+    *) echo "usage: merge-snapshot-holes.sh [--list|--nudge|--stranded [<worktree>]|--selftest]" >&2; exit 2 ;;
 esac
 
 LEDGER_REL="docs/self-improvement/merge-snapshots.jsonl"
@@ -130,10 +140,72 @@ if [ "$MODE" = "selftest" ]; then
 fi
 
 # --- preconditions (advisory degrade) ------------------------------------------
+if [ "$MODE" = stranded ] && ! command -v jq >/dev/null 2>&1; then
+    notice "jq not on PATH: cannot tell whether a snapshot row would be lost"
+    exit 4
+fi
 if ! command -v jq >/dev/null 2>&1; then
     [ "$MODE" = "list" ] && notice "jq not on PATH — skipped (advisory)"
     exit 0
 fi
+BASE="${MERGE_SNAPSHOT_HOLES_BASE:-}"
+if [ -z "$BASE" ] && [ -f project.config.json ]; then
+    BASE="$(jq -r '.branch_protection.branch // empty' project.config.json 2>/dev/null)" || BASE=""
+fi
+BASE="${BASE:-develop}"
+
+# --- stranded rows (local, no network) -----------------------------------------
+# stranded_rows [<worktree>] — "<pr>|<merge commit>|<ledger file>" for each row of that
+# worktree's ledger (default: every worktree's) whose pr + mergeCommit origin/$BASE's
+# ledger lacks. rc 1 when origin/$BASE's ledger is unreadable.
+stranded_rows() {
+    local base_rows wt only="${1:-}"
+    local key='select(.pr != null) | "\(.pr)|\(.mergeCommit // "")"'
+    base_rows="$(git show "origin/$BASE:$LEDGER_REL" 2>/dev/null)" || return 1
+    base_rows="$(jq -r "$key" <<< "$base_rows" 2>/dev/null | tr -d '\r')" || return 1
+    while IFS= read -r wt; do
+        wt="${wt%$'\r'}"
+        [ -f "$wt/$LEDGER_REL" ] || continue
+        # One bad line (a half-written append) must not hide the rows around it.
+        jq -rR "fromjson? | $key" "$wt/$LEDGER_REL" 2>/dev/null | tr -d '\r' | sort -u \
+            | { grep -vxF -f <(printf '%s\n' "${base_rows:-none}") || true; } \
+            | while IFS= read -r row; do printf '%s|%s\n' "$row" "$wt/$LEDGER_REL"; done
+    done < <(if [ -n "$only" ]; then printf '%s\n' "$only"; else
+                 git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p'; fi)
+    return 0
+}
+STRANDED=()
+stranded_known=true
+if [ -z "${MERGE_SNAPSHOT_LEDGER:-}" ]; then
+    if stranded_out="$(stranded_rows "$([ "$MODE" = stranded ] && printf '%s' "${2:-}")")"; then
+        [ -z "$stranded_out" ] || mapfile -t STRANDED <<< "$stranded_out"
+    else
+        stranded_known=false
+    fi
+fi
+print_stranded() {   # $1 = line prefix
+    local r pr commit
+    for r in "${STRANDED[@]+"${STRANDED[@]}"}"; do
+        pr="${r%%|*}"; r="${r#*|}"; commit="${r%%|*}"
+        echo "$1PR #$pr (${commit:0:12}) — row only in ${r#*|}, not on $BASE"
+    done
+}
+if [ "$MODE" = stranded ]; then
+    [ "$stranded_known" = true ] || { notice "origin/$BASE has no readable $LEDGER_REL — cannot tell whether a row would be lost"; exit 4; }
+    print_stranded "stranded snapshot row: "
+    [ "${#STRANDED[@]}" -eq 0 ] || exit 3
+    exit 0
+fi
+if [ "${#STRANDED[@]}" -gt 0 ]; then
+    if [ "$MODE" = nudge ]; then
+        echo "## === merge-snapshot rows not on $BASE (${#STRANDED[@]}) ==="
+        echo "Copy these rows into the next ledger commit before the worktree is removed or reset:"
+        print_stranded "  - "
+    else
+        print_stranded "stranded snapshot row: "
+    fi
+fi
+
 # shellcheck source=agents/scripts/core/lib/resolve-repo.sh
 . "$SCRIPT_DIR/lib/resolve-repo.sh"
 if ! REPO="$(resolve_repo)"; then
@@ -144,12 +216,6 @@ if ! command -v gh >/dev/null 2>&1 || ! gh auth status >/dev/null 2>&1; then
     [ "$MODE" = "list" ] && notice "gh unavailable/unauthenticated — skipped (advisory)"
     exit 0
 fi
-
-BASE="${MERGE_SNAPSHOT_HOLES_BASE:-}"
-if [ -z "$BASE" ] && [ -f project.config.json ]; then
-    BASE="$(jq -r '.branch_protection.branch // empty' project.config.json 2>/dev/null)" || BASE=""
-fi
-BASE="${BASE:-develop}"
 
 MAX_AGE_H="${SMATCHET_JANITOR_SNAPSHOT_MAX_AGE_HOURS:-6}"
 case "$MAX_AGE_H" in ''|*[!0-9]*) MAX_AGE_H=6 ;; esac

@@ -40,6 +40,15 @@
 
 set -euo pipefail
 
+# Checked before anything runs: a mistyped flag must never start the default action.
+usage="usage: bash agents/scripts/core/setup-locks-ruleset.sh"
+case "${1:-}" in
+    -h|--help) echo "$usage"; exit 0 ;;
+    "") ;;
+    *) echo "$usage" >&2; exit 2 ;;
+esac
+[ "$#" -le 1 ] || { echo "$usage" >&2; exit 2; }
+
 RULESET_NAME="${RULESET_NAME:-plan-locks}"
 
 command -v gh >/dev/null 2>&1 || { echo "setup-locks-ruleset: gh CLI is required" >&2; exit 2; }

@@ -444,3 +444,60 @@ teardown() {
     [[ "$output" == *"FULLY SUPERSEDED"* ]]
     ! echo "$output" | grep -q "NOTHING TO ASSESS"
 }
+
+# plan_moved <edit-before-move: yes|no> — a commit adds a plan under active/, a later one
+# moves it to shipped/. Sets A to the first commit.
+plan_moved() {
+    mkdir -p docs/plans/active docs/plans/shipped
+    seq 40 | sed 's/^/plan line /' > docs/plans/active/p.md
+    git add -A && git commit -qm "A: plan"
+    A="$(git rev-parse HEAD)"
+    git mv docs/plans/active/p.md docs/plans/shipped/p.md
+    [ "$1" = no ] || sed -i.bak '1,35s/$/ rewritten/' docs/plans/shipped/p.md
+    rm -f docs/plans/shipped/p.md.bak
+    git add -A && git commit -qm "ship the plan"
+}
+
+@test "a plan moved from active/ to shipped/ with its lines unchanged is not superseded" {
+    plan_moved no
+    run bash "$SCRIPT" "$A"
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"FULLY SUPERSEDED"* ]]
+    [[ "$output" == *"docs/plans/active/p.md (now docs/plans/shipped/p.md)"* ]]
+    [[ "$output" == *"40/40 introduced line(s) still alive"* ]]
+}
+
+@test "a file renamed by a later commit keeps its unchanged lines alive" {
+    seq 40 | sed 's/^/code line /' > old.txt
+    git add -A && git commit -qm "A: file"
+    A="$(git rev-parse HEAD)"
+    git mv old.txt new.txt && git commit -qm move
+    run bash "$SCRIPT" --context 1 "$A"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"old.txt (now new.txt)"*"code line 40"* ]]
+}
+
+@test "a plan moved and then fully rewritten is still FULLY SUPERSEDED" {
+    plan_moved no
+    seq 40 | sed 's/^/other text /' > docs/plans/shipped/p.md
+    git commit -qam rewrite
+    run bash "$SCRIPT" "$A"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"FULLY SUPERSEDED"* ]]
+}
+
+@test "finding-already-fixed: a token only a self-improvement ledger mentions is no signal; a code change is" {
+    printf '#!/usr/bin/env bash\nexit 1\n' > "$SANDBOX/gh"; chmod +x "$SANDBOX/gh"
+    printf 'gh\n' > .git/info/exclude
+    mkdir -p docs/self-improvement
+    echo 'F1 cites #4242' > docs/self-improvement/historical-review-findings.md
+    git add -A && git commit -qm ledger
+    git update-ref refs/remotes/origin/develop HEAD
+    PATH="$SANDBOX:$PATH" run bash "$REPO_ROOT/agents/scripts/core/finding-already-fixed.sh" 4242 '#4242'
+    [ "$status" -eq 1 ]
+    echo '// fixes #4242' > a.cpp
+    git add -A && git commit -qm fix
+    git update-ref refs/remotes/origin/develop HEAD
+    PATH="$SANDBOX:$PATH" run bash "$REPO_ROOT/agents/scripts/core/finding-already-fixed.sh" 4242 '#4242'
+    [ "$status" -eq 0 ]
+}
