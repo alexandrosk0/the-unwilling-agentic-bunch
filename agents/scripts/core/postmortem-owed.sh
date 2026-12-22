@@ -563,19 +563,24 @@ is_required_context() {
 # run was created after the merge did not exist then and is skipped; the first
 # other run decides. A failed lookup keeps the red (an over-nudge, never a silent
 # drop). With no run left the check is post-merge only and is dropped, unless it
-# is required: merging before a required check exists is itself the escape, and
-# required-absent counts the late run as present.
+# is required (merging before a required check exists is itself the escape, and
+# required-absent counts the late run as present) or the chain ends in `!`: no
+# Actions run had started by the merge, so CI may not have been created yet.
 resolve_red_checks() {
-    local rest="$1" merged="$2" out="" entry name tok toks verdict rc
+    local rest="$1" merged="$2" out="" entry name tok toks verdict unbuilt rc
     while [ -n "$rest" ]; do
         entry="${rest%%'|||'*}"
         case "$rest" in *'|||'*) rest="${rest#*'|||'}" ;; *) rest="" ;; esac
         name="${entry%%$'\x1f'*}"
         if [ "$name" != "$entry" ]; then
             verdict=""
+            unbuilt=0
             IFS=',' read -r -a toks <<<"${entry#*$'\x1f'}"
             for tok in "${toks[@]}"; do
-                case "$tok" in "="*) verdict="${tok#=}"; break ;; esac
+                case "$tok" in
+                    "="*) verdict="${tok#=}"; break ;;
+                    "!") unbuilt=1; continue ;;
+                esac
                 rc=0
                 run_created_after "${tok%:*}" "$merged" || rc=$?
                 case "$rc" in
@@ -586,7 +591,9 @@ resolve_red_checks() {
             done
             if [ -z "$verdict" ]; then
                 verdict="G"
-                ! is_required_context "$name" || verdict="R"
+                if [ "$unbuilt" -eq 1 ] || is_required_context "$name"; then
+                    verdict="R"
+                fi
             fi
             [ "$verdict" = "R" ] || continue
         fi
@@ -741,7 +748,9 @@ merged_commits="" # space-delimited set of mergeCommit oids seen this run (trigg
 #       timeout) is no escape. merge-gates.d/10-gate-filter.sh skips it too.
 #   (e) skip a run that did not exist at the merge (a `pull_request: closed`
 #       job, say) and judge the context by the runs that did; a non-required
-#       context with none is no escape. A start time past mergedAt is not proof,
+#       context with none is no escape, provided some Actions run had started
+#       by the merge and the rollup is under its 100-entry page (past that the
+#       pre-merge run may be cut off). A start time past mergedAt is not proof,
 #       since the rollup keeps only the LATEST attempt and a re-run of a
 #       pre-merge run starts late too. resolve_red_checks asks for the workflow
 #       run's created_at, which re-runs do not move.
@@ -760,6 +769,14 @@ JQ_ROWS='"All checks green (block-on-any-red)" as $aggregate
     ([.labels[].name] | join(" ")),
     ( (__REQ_CTX__) as $reqNames
       | (.mergedAt // "") as $merged
+      # A full page may have lost the pre-merge run of a context.
+      | (((.statusCheckRollup // []) | length) >= 100) as $truncated
+      # True when no Actions run had started by the merge.
+      | ([ (.statusCheckRollup // [])[]
+           | select(.__typename == "CheckRun" and (.startedAt // "") != ""
+                    and .startedAt <= $merged
+                    and ((.detailsUrl // "") | test("/actions/runs/[0-9]+"))) ]
+         | length == 0) as $unbuilt
       | def isRed:
           (.__typename == "CheckRun" and (.status // "") == "COMPLETED"
            and ((.conclusion // "") | IN("FAILURE","TIMED_OUT","CANCELLED","ACTION_REQUIRED","STARTUP_FAILURE")))
@@ -772,22 +789,29 @@ JQ_ROWS='"All checks green (block-on-any-red)" as $aggregate
           and ((.detailsUrl // "") | test("/actions/runs/[0-9]+"));
         # A run that never finished is not a green one: it cannot clear a late red.
         def verdict:
-          if isRed or (.__typename == "CheckRun" and (.status // "") != "COMPLETED")
+          if isRed or (.__typename == "CheckRun"
+                       and ((.status // "") != "COMPLETED" or .conclusion == "STALE"))
           then "R" else "G" end;
+        # For a run that started by the merge: one still running then was not
+        # green then, however it ended.
+        def verdictAtMerge:
+          if $merged != "" and .__typename == "CheckRun" and (.completedAt // "") > $merged
+          then "R" else verdict end;
         [ ( (.statusCheckRollup // [])
             | group_by(if .__typename == "CheckRun" then "C " + (.name // "")
                        else "S " + (.context // "") end)
             # When the latest run is late, attach the chain newest-first:
             # `<run-id>:<R|G>` per late run, then `=<R|G>` for the newest run
-            # that is not late, if any.
+            # that is not late, if any, then `!` when $unbuilt.
             | map(sort_by(.startedAt // .completedAt // .createdAt // "")
                   | reverse | . as $runs | .[0]
                   | . + { chain:
-                      (if isLate then
+                      (if isLate and ($truncated | not) then
                          ([ $runs[] | isLate ] | index(false)) as $cut
                          | [ $runs[0:($cut // ($runs | length))][]
                              | (.detailsUrl | capture("/actions/runs/(?<id>[0-9]+)") | .id) + ":" + verdict ]
-                           + (if $cut == null then [] else [ "=" + ($runs[$cut] | verdict) ] end)
+                           + (if $cut == null then [] else [ "=" + ($runs[$cut] | verdictAtMerge) ] end)
+                           + (if $unbuilt then [ "!" ] else [] end)
                          | join(",")
                        else "" end) })
             | .[] )

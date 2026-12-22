@@ -1068,6 +1068,7 @@ JSON
     prlist <<'JSON'
 [{"number":8201,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p8201"},"labels":[],
   "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Windows + MSVC","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T09:00:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/500/job/1"},
     {"__typename":"CheckRun","name":"Release refs/locks/<slug> on PR close","status":"COMPLETED","conclusion":"CANCELLED","startedAt":"2026-06-10T10:00:15Z","detailsUrl":"https://github.com/test/repo/actions/runs/501/job/1"}]}]
 JSON
     run_detector
@@ -1259,6 +1260,79 @@ JSON
     run_detector
     [ "$status" -eq 0 ]
     [[ "$output" == *"PR #8215 — red-check: Coverage (windows-2022)"* ]]
+}
+
+@test "post-merge-only: merged before any run existed keeps a non-required red" {
+    # The runs were created late. required-absent counts the late required run
+    # as present, so this red is the only trace of the merge.
+    echo "2026-06-10T10:27:00Z" > "$PM_DATA/run_520.txt"
+    prlist <<'JSON'
+[{"number":8216,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p8216"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Windows + MSVC","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T10:27:10Z","detailsUrl":"https://github.com/test/repo/actions/runs/521/job/1"},
+    {"__typename":"CheckRun","name":"Coverage (windows-2022)","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-06-10T10:27:10Z","detailsUrl":"https://github.com/test/repo/actions/runs/520/job/1"}]}]
+JSON
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PR #8216 — red-check: Coverage (windows-2022)"* ]]
+}
+
+# <number> <pre-merge run's completedAt> <its conclusion>
+_prior_run_case() {
+    echo "2026-06-10T10:00:04Z" > "$PM_DATA/run_511.txt"
+    prlist <<JSON
+[{"number":$1,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p$1"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Coverage (windows-2022)","status":"COMPLETED","conclusion":"$3","startedAt":"2026-06-10T09:05:00Z","completedAt":"$2"},
+    {"__typename":"CheckRun","name":"Coverage (windows-2022)","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-06-10T10:30:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/511/job/1"}]}]
+JSON
+    run_detector
+}
+
+@test "post-merge-only: a run that finished green only after the merge does not clear a later red" {
+    _prior_run_case 8217 2026-06-10T10:20:00Z SUCCESS
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PR #8217 — red-check: Coverage (windows-2022)"* ]]
+}
+
+@test "post-merge-only: a run that finished green before the merge clears a later red" {
+    _prior_run_case 8218 2026-06-10T09:50:00Z SUCCESS
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"PR #8218"* ]]
+}
+
+@test "post-merge-only: a STALE run is not a green one" {
+    _prior_run_case 8219 2026-06-10T09:50:00Z STALE
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PR #8219 — red-check: Coverage (windows-2022)"* ]]
+}
+
+# <number> <rollup size>: green checks from before the merge plus one late red.
+_rollup_size_case() {
+    local i rows=""
+    echo "2026-06-10T10:00:04Z" > "$PM_DATA/run_511.txt"
+    for ((i = 1; i < $2; i++)); do
+        rows+='{"__typename":"CheckRun","name":"filler '"$i"'","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T09:00:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/500/job/1"},'
+    done
+    prlist <<JSON
+[{"number":$1,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p$1"},"labels":[],
+  "statusCheckRollup":[$rows
+    {"__typename":"CheckRun","name":"Coverage (windows-2022)","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-06-10T10:30:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/511/job/1"}]}]
+JSON
+    run_detector
+}
+
+@test "post-merge-only: a rollup at the 100-entry page limit keeps the red" {
+    # The pre-merge run of this context may be on the page that was not fetched.
+    _rollup_size_case 8220 100
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PR #8220 — red-check: Coverage (windows-2022)"* ]]
+}
+
+@test "post-merge-only: a rollup below the page limit still drops the late red" {
+    _rollup_size_case 8221 99
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"PR #8221"* ]]
 }
 
 @test "required-absent: the #1941 --admin merge (zero rollup, no red, no label) owes" {
