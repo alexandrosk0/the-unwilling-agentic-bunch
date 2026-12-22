@@ -69,9 +69,9 @@
 
 # The C++ trees. They decide whether a diff needs a review at all (line count,
 # strict zones), and the fingerprint covers their diff together with
-# RA_ENFORCEMENT_GLOBS below. The host's scripts/dev/pre-ship.sh still keeps its
-# own copy of the list for its clang-format targets (without the Unreal plugin
-# entries); keep the two in sync until it reuses this array.
+# RA_ENFORCEMENT_GLOBS below. A host whose scripts/dev/pre-ship.sh keeps its own
+# list of clang-format targets, instead of reading this array, has to keep that
+# list in sync.
 #
 # Git pathspecs: `*` also matches `/`, so each entry covers its whole subtree.
 # Unreal plugins are covered only under <plugin>/Source/**. Their
@@ -87,6 +87,7 @@ RA_CPP_GLOBS=(
     'Source/Core/*.cpp' 'Source/Core/*.h'
     'Source/Plugins/*.cpp' 'Source/Plugins/*.h'
     'Source/Standalone/*.cpp' 'Source/Standalone/*.h'
+    'Source/Mobile/*.cpp' 'Source/Mobile/*.h'
     'Source/UnrealPlugins/*/Source/*.cpp' 'Source/UnrealPlugins/*/Source/*.h'
     'tests/*.cpp' 'tests/*.h'
 )

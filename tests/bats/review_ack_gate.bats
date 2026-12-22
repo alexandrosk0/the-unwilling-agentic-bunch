@@ -38,6 +38,7 @@ setup() {
         "$REPO_TMP/agents/scripts/core/lib" \
         "$REPO_TMP/Source/Core/src/Sync" \
         "$REPO_TMP/Source/Core/src/Ui" \
+        "$REPO_TMP/Source/Mobile/Android" \
         "$REPO_TMP/Source/UnrealPlugins/P/Source/P/Private" \
         "$REPO_TMP/Source/UnrealPlugins/P/ThirdParty/X/include" \
         "$REPO_TMP/docs"
@@ -48,6 +49,7 @@ setup() {
     printf '{"lint":{"zones":{"strict":["Source/Core/src/Sync/"]}}}\n' > "$REPO_TMP/project.config.json"
     echo "// base" > "$REPO_TMP/Source/Core/src/Sync/S.cpp"
     echo "// base" > "$REPO_TMP/Source/Core/src/Ui/U.cpp"
+    echo "// base" > "$REPO_TMP/Source/Mobile/Android/M.cpp"
     # An Unreal plugin: its own Source/ tree is first-party C++; its ThirdParty/
     # holds packaged copies + vendored headers and must stay out of the gate.
     echo "// base" > "$REPO_TMP/Source/UnrealPlugins/P/Source/P/Private/UP.cpp"
@@ -168,6 +170,21 @@ staged_fp() {
     [ "$status" -eq 0 ]
     [[ "$output" == *"ack current"* ]]
     stage_lines "$UP" 1
+    run check
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"is stale"* ]]
+}
+
+@test "a mobile C++ edit blocks without an ack, and re-arms a recorded one" {
+    stage_lines Source/Mobile/Android/M.cpp 80
+    run check
+    [ "$status" -eq 1 ]
+    [[ "$output" == *">= 60"* ]]
+    record
+    run check
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"ack current"* ]]
+    stage_lines Source/Mobile/Android/M.cpp 1
     run check
     [ "$status" -eq 1 ]
     [[ "$output" == *"is stale"* ]]

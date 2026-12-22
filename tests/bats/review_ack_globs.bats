@@ -12,6 +12,7 @@
 
 EMPTY_FP=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 UP=Source/UnrealPlugins/P/Source/P/Private/UP.cpp
+MB=Source/Mobile/Android/M.cpp
 UT=Source/UnrealPlugins/P/ThirdParty/X/include/T.h
 
 setup() {
@@ -22,10 +23,12 @@ setup() {
     git -C "$REPO_TMP" config user.email t@t
     git -C "$REPO_TMP" config user.name t
     mkdir -p "$REPO_TMP/agents/scripts/core/lib" \
+        "$REPO_TMP/Source/Mobile/Android" \
         "$REPO_TMP/Source/UnrealPlugins/P/Source/P/Private" \
         "$REPO_TMP/Source/UnrealPlugins/P/ThirdParty/X/include"
     cp "$LAYER/agents/scripts/core/lib/review-ack.sh" "$REPO_TMP/agents/scripts/core/lib/review-ack.sh"
     echo "// base" > "$REPO_TMP/$UP"
+    echo "// base" > "$REPO_TMP/$MB"
     echo "// base" > "$REPO_TMP/$UT"
     git -C "$REPO_TMP" add -A
     git -C "$REPO_TMP" commit --quiet -m base
@@ -46,6 +49,14 @@ stage_line() {  # <path>
 
 @test "the fingerprint covers an Unreal plugin's own Source tree" {
     stage_line "$UP"
+    run staged_fp
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ ^[0-9a-f]{64}$ ]]
+    [ "$output" != "$EMPTY_FP" ]
+}
+
+@test "the fingerprint covers the mobile tree" {
+    stage_line "$MB"
     run staged_fp
     [ "$status" -eq 0 ]
     [[ "$output" =~ ^[0-9a-f]{64}$ ]]
