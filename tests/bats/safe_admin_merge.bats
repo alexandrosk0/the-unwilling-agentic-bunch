@@ -490,13 +490,48 @@ planlock_two_lock_rows() {
 }
 
 @test "CR gate: cr-out-of-band + cr-disposition waive the wait (exit 0, merge fires)" {
-    # Explicit operator override — no CodeRabbit row, but the labels say merge
-    # without waiting, with a recorded reason. CI stays green; CR is the only thing waived.
+    # Explicit operator override — CodeRabbit posted, and the findings gate is red on the head,
+    # and the labels say merge past it, with a recorded reason. CR is the only thing waived.
+    export SAFE_ADMIN_MERGE_CR_INSTALLED=true
+    export SAFE_ADMIN_MERGE_STUB_ROLLUP='{"state":"OPEN","url":"https://github.com/o/r/pull/1","headRefOid":"abc123","labels":[{"name":"cr-out-of-band"},{"name":"cr-disposition:rate-limit-acked"}],"statusCheckRollup":[
+      {"__typename":"StatusContext","context":"CodeRabbit","state":"SUCCESS"},
+      {"__typename":"StatusContext","context":"CR findings (0 actionable)","state":"FAILURE"},
+      {"__typename":"StatusContext","context":"Windows + MSVC","state":"SUCCESS"},
+      {"__typename":"StatusContext","context":"Test-delta gate","state":"SUCCESS"}]}'
+    run bash "$SCRIPT" 1332
+    [ "$status" -eq 0 ]
+    [ -f "$MERGE_SENTINEL" ]
+}
+
+@test "CR gate: cr-out-of-band + cr-disposition do not waive a CodeRabbit that never ran (exit 1, no merge)" {
     export SAFE_ADMIN_MERGE_CR_INSTALLED=true
     export SAFE_ADMIN_MERGE_STUB_ROLLUP='{"state":"OPEN","url":"https://github.com/o/r/pull/1","headRefOid":"abc123","labels":[{"name":"cr-out-of-band"},{"name":"cr-disposition:rate-limit-acked"}],"statusCheckRollup":[
       {"__typename":"StatusContext","context":"Windows + MSVC","state":"SUCCESS"},
       {"__typename":"StatusContext","context":"Test-delta gate","state":"SUCCESS"}]}'
     run bash "$SCRIPT" 1332
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"never ran on this head"* ]]
+    [ ! -f "$MERGE_SENTINEL" ]
+}
+
+@test "CR gate: the host findings-gate row alone is not proof that CodeRabbit ran (exit 1, no merge)" {
+    export SAFE_ADMIN_MERGE_CR_INSTALLED=true
+    export SAFE_ADMIN_MERGE_STUB_ROLLUP='{"state":"OPEN","url":"https://github.com/o/r/pull/1","headRefOid":"abc123","labels":[{"name":"cr-out-of-band"},{"name":"cr-disposition:rate-limit-acked"}],"statusCheckRollup":[
+      {"__typename":"StatusContext","context":"CR findings (0 actionable)","state":"FAILURE"},
+      {"__typename":"StatusContext","context":"Windows + MSVC","state":"SUCCESS"},
+      {"__typename":"StatusContext","context":"Test-delta gate","state":"SUCCESS"}]}'
+    run bash "$SCRIPT" 1332
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"never ran on this head"* ]]
+    [ ! -f "$MERGE_SENTINEL" ]
+    # With both labels the host action posts the row green without a review.
+    export SAFE_ADMIN_MERGE_STUB_ROLLUP="${SAFE_ADMIN_MERGE_STUB_ROLLUP/FAILURE/SUCCESS}"
+    run bash "$SCRIPT" 1332
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"never ran on this head"* ]]
+    [ ! -f "$MERGE_SENTINEL" ]
+    # A head past the grace window still gets the backstop.
+    SAFE_ADMIN_MERGE_CR_GRACE_EXPIRED=true run bash "$SCRIPT" 1332
     [ "$status" -eq 0 ]
     [ -f "$MERGE_SENTINEL" ]
 }
@@ -582,14 +617,14 @@ planlock_two_lock_rows() {
     [[ "$output" == *'"overrideLabels":["intent-out-of-band"]'* ]]
 }
 
-@test "ledger: cr-out-of-band waiving a REAL CR block records the literal CodeRabbit in redChecks" {
-    # CR installed but ABSENT from the rollup (never showed on this head), grace
-    # not expired — sans-label the CR gate would BLOCK ("has not reviewed this
-    # head yet"), so the waiver is load-bearing and redChecks must name it
-    # (the watcher-path convention, ADR-0017). A PENDING CodeRabbit rollup row
-    # would instead block at the CI-pending stage, before the CR gate.
+@test "ledger: cr-out-of-band waiving a REAL CR block records the waived findings gate in redChecks" {
+    # CodeRabbit posted but the host findings gate is red: without the labels that row
+    # blocks at the CI stage, so redChecks must name it (ADR-0017). A red or pending
+    # `CodeRabbit` row blocks there too, and no label waives it.
     export SAFE_ADMIN_MERGE_CR_INSTALLED=true
     export SAFE_ADMIN_MERGE_STUB_ROLLUP='{"state":"OPEN","url":"https://github.com/o/r/pull/1","headRefOid":"headsha3","labels":[{"name":"cr-out-of-band"},{"name":"cr-disposition:rate-limit-acked"}],"statusCheckRollup":[
+      {"__typename":"StatusContext","context":"CodeRabbit","state":"SUCCESS"},
+      {"__typename":"StatusContext","context":"CR findings (0 actionable)","state":"FAILURE"},
       {"__typename":"StatusContext","context":"Windows + MSVC","state":"SUCCESS"},
       {"__typename":"StatusContext","context":"Test-delta gate","state":"SUCCESS"}]}'
     export SAFE_ADMIN_MERGE_STUB_MERGED_JSON='{"mergeCommit":{"oid":"mc3"},"mergedAt":"2026-08-16T12:10:00Z"}'
@@ -598,7 +633,7 @@ planlock_two_lock_rows() {
     [ "$status" -eq 0 ]
     [ -f "$MERGE_SENTINEL" ]
     run cat "$MERGE_SNAPSHOT_LEDGER"
-    [[ "$output" == *'"redChecks":["CodeRabbit"]'* ]]
+    [[ "$output" == *'"redChecks":["CR findings (0 actionable)"]'* ]]
     [[ "$output" == *'"overrideLabels":["cr-out-of-band"]'* ]]
 }
 
