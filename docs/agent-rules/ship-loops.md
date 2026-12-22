@@ -49,8 +49,9 @@ All clarifications that the orchestrator anticipates needing are batched **once 
 
    ```bash
    bash agents/scripts/core/merge-snapshot-append.sh \
-       <N> <mergeCommit> <headSha> GATES_PASSED "" "<override-labels-csv>" orchestrator
-   #                                              ^redChecks="" on the GATES_PASSED path
+       <N> <mergeCommit> <headSha> GATES_PASSED "<downgraded>" "<override-labels-csv>" orchestrator
+   # <downgraded> = what follows "downgraded=" on the poll's GATE_SNAPSHOT line: the red
+   # checks an override label waived ("" when it is empty)
    # git-janitor merges through safe-merge.sh, which writes this row itself (actor orchestrator-automerge);
    # the git-janitor token marks git-janitor.sh --post-merge BACKFILLED rows.
    ```
