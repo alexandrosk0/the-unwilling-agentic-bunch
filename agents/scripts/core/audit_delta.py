@@ -19,12 +19,20 @@ DEFAULT_BUDGET_SECS = 60.0
 def changed_since(ref):
     """Set of paths whose working-tree content differs from <ref> (staged and unstaged edits, adds and
     deletes; a rename counts as both paths). None when git cannot tell: the caller must then treat
-    every file as changed. Untracked files are not listed, and a base file is never untracked-only."""
+    every file as changed. Untracked files are not listed, and a base file is never untracked-only.
+    Files marked assume-unchanged or skip-worktree count as changed: git diff does not look at them."""
     p = subprocess.run(["git", "diff", "--name-only", "--no-renames", "--no-ext-diff", "-z", ref, "--"],
                        capture_output=True, text=True, encoding="utf-8", errors="replace")
     if p.returncode != 0:
         return None
-    return {f for f in p.stdout.split("\0") if f}
+    changed = {f for f in p.stdout.split("\0") if f}
+    flags = subprocess.run(["git", "ls-files", "-v", "-z", "--full-name", ":/"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if flags.returncode != 0:
+        return None
+    # "<tag> <path>": a lower-case tag is assume-unchanged, S is skip-worktree.
+    changed.update(e[2:] for e in flags.stdout.split("\0") if e and (e[0].islower() or e[0] == "S"))
+    return changed
 
 
 class PhaseWatch(object):

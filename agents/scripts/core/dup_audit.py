@@ -465,10 +465,19 @@ def _is_comment_line(line):
 
 
 def _is_whole_dup_deviation(line):
-    """A duplication marker whose fields all sit on this line. A wrapped marker's first line names the
-    rule but not its owner and revisit, and must not count."""
-    return (_has_dup_deviation(line)
-            and all(re.search(r"[(;]\s*%s=" % k, line) for k in ("owner", "revisit")))
+    """A duplication marker with all four fields and its closing `)` on this line. The first line of a
+    wrapped marker, wherever it wraps, must not count."""
+    if not _has_dup_deviation(line):
+        return False
+    body = line[line.index("SMATCHET_DEVIATION(") + len("SMATCHET_DEVIATION("):]
+    depth = 1
+    for i, ch in enumerate(body):
+        depth += (ch == "(") - (ch == ")")
+        if depth == 0:
+            fields = ";" + body[:i]
+            return all(re.search(r";\s*%s=\s*[^;\s]" % k, fields)
+                       for k in ("rule", "reason", "owner", "revisit"))
+    return False
 
 
 def _suppressing_lines(path, start_line, end_line):
@@ -492,7 +501,8 @@ def _suppressing_lines(path, start_line, end_line):
     if 0 <= idx < len(lines) and _has_dup_deviation(lines[idx]):
         found.append(idx + 1)
     else:
-        while 0 <= idx < len(lines) and (lines[idx].strip() == "" or _is_comment_line(lines[idx])):
+        # A blank line ends the block: a marker beyond it belongs to other code, possibly deleted.
+        while 0 <= idx < len(lines) and _is_comment_line(lines[idx]):
             if _is_whole_dup_deviation(lines[idx]):
                 found.append(idx + 1)
                 break
@@ -863,8 +873,10 @@ def run_selftest():
             print("SELFTEST FAIL: single-line deviation directly above the clone did not suppress",
                   file=sys.stderr)
             miss = 1
-        # A comment line between a whole marker and the code keeps the exemption; a code line ends it.
-        for between, want in (("// clang-format on\n", True), ("\n// prose\n", True), ("int g;\n", False)):
+        # A comment line between a whole marker and the code keeps the exemption; a code line, or a blank
+        # line above that comment, ends it.
+        for between, want in (("// clang-format on\n", True), ("// prose\n\n", True),
+                              ("\n// prose\n", False), ("int g;\n", False)):
             with open(single, "w", encoding="utf-8") as fh:
                 fh.write("// SMATCHET_DEVIATION(rule=duplication; reason=r; owner=o; revisit=2099-12-31)\n"
                          + between + "void f() { int a = 1; }\n")

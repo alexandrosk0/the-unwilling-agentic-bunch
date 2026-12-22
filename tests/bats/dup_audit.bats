@@ -267,6 +267,24 @@ PY
     [ "$status" -eq 1 ]
 }
 
+@test "--diff: a marker wrapped at any field, one missing a field, or one past a blank line does not suppress" {
+    repo="$BATS_TEST_TMPDIR/wrap"
+    _mk_repo "$repo"
+    _block clone v > "$repo/Source/Core/src/Tracker/B.cpp"
+    cd "$repo"
+    local head
+    for head in \
+        $'// SMATCHET_DEVIATION(rule=duplication; reason=r; owner=t; revisit=when the\n// builder lands)' \
+        $'// SMATCHET_DEVIATION(rule=duplication; reason=r; revisit=never; owner=a\n// team)' \
+        $'// SMATCHET_DEVIATION(rule=duplication; reason=see (x); owner=t; revisit=\n// never)' \
+        $'// SMATCHET_DEVIATION(rule=duplication; owner=t; revisit=never)\n// note' \
+        $'// SMATCHET_DEVIATION(rule=duplication; reason=r; owner=t; revisit=never)\n\n// other'; do
+        { echo "struct Preamble { int a; double b; char c; };"; echo "$head"; _block clone v; } > Source/Core/src/Tracker/A.cpp
+        run "$PY" "$AUD" --diff HEAD
+        [ "$status" -eq 1 ] || { echo "suppressed by: $head"; false; }
+    done
+}
+
 # ---------- base side read only for changed files; phases announced (tooling 2026-12-08) ----------
 
 # git_shim <dir> — a `git` that logs its subcommand, first on PATH.
@@ -276,7 +294,25 @@ git_shim() {
     chmod +x "$1/git"
 }
 
+@test "--diff sees an edit in a file git was told to assume unchanged (both audits)" {
+    repo="$BATS_TEST_TMPDIR/assume"
+    _mk_repo "$repo"
+    cd "$repo"
+    echo "int a() { return 0; }" > Source/Core/src/Tracker/A.cpp
+    _block clone v > Source/Core/src/Tracker/B.cpp
+    git add -A && git commit -qm files
+    git update-index --assume-unchanged Source/Core/src/Tracker/A.cpp
+    { _block clone v; echo "int big() {"; seq 150 | sed 's/.*/  use(&);/'; echo "}"; } > Source/Core/src/Tracker/A.cpp
+    [ -z "$(git status --porcelain)" ]
+    run "$PY" "$AUD" --diff HEAD
+    [ "$status" -eq 1 ]
+    run "$PY" "$REPO_ROOT/agents/scripts/core/function_size_audit.py" --diff HEAD
+    [ "$status" -eq 1 ]
+}
+
 @test "--diff reads one base file per CHANGED file, not one per file (both audits)" {
+    # Python on Windows starts git.exe and never the bash shim that counts the reads.
+    case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) skip "the git shim needs a POSIX exec" ;; esac
     repo="$BATS_TEST_TMPDIR/reads"
     _mk_repo "$repo"
     cd "$repo"
