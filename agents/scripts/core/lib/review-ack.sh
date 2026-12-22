@@ -65,9 +65,8 @@
 # ----------------------------------------------------------------------------
 
 # The C++ trees whose diff content the fingerprint covers. Every gate primitive
-# below reads this array. The host's scripts/dev/pre-ship.sh still keeps its
-# own copy of the list for its clang-format targets (without the Unreal plugin
-# entries); keep the two in sync until it reuses this array.
+# below reads this array. The host's scripts/dev/pre-ship.sh formats
+# the same trees.
 #
 # Git pathspecs: `*` also matches `/`, so each entry covers its whole subtree.
 # Unreal plugins are covered only under <plugin>/Source/**. Their
@@ -83,6 +82,7 @@ RA_CPP_GLOBS=(
     'Source/Core/*.cpp' 'Source/Core/*.h'
     'Source/Plugins/*.cpp' 'Source/Plugins/*.h'
     'Source/Standalone/*.cpp' 'Source/Standalone/*.h'
+    'Source/Mobile/*.cpp' 'Source/Mobile/*.h'
     'Source/UnrealPlugins/*/Source/*.cpp' 'Source/UnrealPlugins/*/Source/*.h'
     'tests/*.cpp' 'tests/*.h'
 )
