@@ -826,3 +826,32 @@ _sam_pp_rollup() {
     [[ "$output" == *"cannot run the plan CI-proof gate"* ]]
     [ ! -f "$MERGE_SENTINEL" ]
 }
+
+# ---------- override_labels_csv: the ledger's label projection ----------
+
+# known_labels <config> <label>... — the projection of a PR carrying <label>s.
+known_labels() {
+    local cfg="$1" view; shift
+    view="$(printf '%s\n' "$@" | jq -R '{name: .}' | jq -sc '{labels: .}')"
+    run env SAFE_ADMIN_MERGE_CONFIG_FILE="$cfg" bash -c '. "$SCRIPT"; override_labels_csv "$1"' _ "$view"
+}
+
+@test "override labels: bugbot-out-of-band survives an unreadable config and one that omits it" {
+    known_labels "$BATS_TEST_TMPDIR/absent.json" cr-out-of-band bugbot-out-of-band type:docs
+    [ "$output" = "cr-out-of-band,bugbot-out-of-band" ]
+    echo '{"merge_gates": {"override_labels": ["cr-out-of-band"]}}' > "$BATS_TEST_TMPDIR/omits.json"
+    known_labels "$BATS_TEST_TMPDIR/omits.json" cr-out-of-band bugbot-out-of-band type:docs
+    [ "$output" = "cr-out-of-band,bugbot-out-of-band" ]
+}
+
+@test "override labels: every label a merge gate honours is in the config-blind fallback set" {
+    # Read from the gate code itself, so a new override label cannot reach a gate
+    # without also reaching the ledger.
+    local core="$REPO_ROOT/agents/scripts/core" honoured
+    honoured="$(grep -v '^[[:space:]]*#' -h "$core"/merge-gates.sh "$core"/merge-gates.d/*.sh \
+        | grep -oE '[a-z]+(-[a-z]+)*-out-of-band' | sort -u)"
+    [ "$(wc -l <<< "$honoured")" -ge 7 ]
+    mapfile -t labels <<< "$honoured"
+    known_labels "$BATS_TEST_TMPDIR/absent.json" "${labels[@]}"
+    [ "$(tr ',' '\n' <<< "$output" | sort -u)" = "$honoured" ]
+}

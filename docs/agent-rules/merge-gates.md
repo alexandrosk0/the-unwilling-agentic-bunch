@@ -170,7 +170,7 @@ Step 1 without step 2 leaves a CI-green, gate-waived PR still BLOCKED on the ope
 - `MERGE_GATES_BB_GRACE_POLLS` — polls to wait for Cursor Bugbot to re-review the current head when its only review is on a prior commit (`bb_state == STALE`) before grace-expiry pass (default 10). A `TERMINAL` (couldn't-run / usage-limit) or `ABSENT` (no Bugbot artefact) state is never waited on; this knob only bounds the `STALE` re-review window so a mid-re-review Bugbot can't be merged under, while a stuck Bugbot can't wedge the loop past the window.
 - `MERGE_GATES_STALE_REREVIEW_POLLS` — consecutive blocking-STALE polls on the same HEAD before the poller auto-posts `@coderabbitai review` once per HEAD (default `0` = disabled; set > 0 to re-enable). Off by default because on a shared login the nudge posts as the operator, and the comment re-runs comment-triggered gates: on the host repo #2379 lost a green CR finding gate to one. A clean re-review passes via `STALE+checkrun-clean` without a nudge. (No longer gates the CR=NONE early-nudge — that moved to the separate `MERGE_GATES_NONE_NUDGE_POLLS` knob below, `reduce-coderabbit-review-spend` Slice 2.)
 - `MERGE_GATES_NONE_NUDGE_POLLS` — consecutive blocking-NONE polls on the same HEAD before the poller auto-posts `@coderabbitai review` once per HEAD (default **0 = disabled**). Decoupled from the STALE knob so the redundant first-poll NONE nudge can stay off — `auto_review` already reviews every push — while the STALE backstop stays on. Set > 0 to re-enable after an N-poll grace that lets auto_review post first. Carries across `MAX_POLLS=1` watcher cycles via `MERGE_GATES_PRIOR_NONE_STREAK` / `MERGE_GATES_PRIOR_NONE_HEAD` (mirror of the STALE carry, emitted on the `GATE_CARRY` line). Shares the once-per-HEAD guard with the STALE trigger, so at most one `@coderabbitai review` is posted per head SHA.
-- `MERGE_GATES_FRESHNESS` — gate-logic self-freshness guard (`off` / **`warn` default** / `block`; #1428). The default was `off` until `gate-tooling-run-from-stale-session-branch`: with only `merge-watcher.py` ever setting it, the caveat reached the one caller that is never stale and never reached the human-invoked poll it was built for. In `block` mode `poll_merge_gates` refuses `GATES_PASSED` when this `merge-gates.sh`'s on-disk blob differs from `origin/develop`'s (fail-closed; unverifiable also blocks) — so an unattended merger running a STALE checkout can't enforce out-of-date gate logic (the #1428 escape: a host tree parked behind develop merged a PR past a RED non-required `Intent section` its old allow-list lacked). `smatchet-merge-watcher` sets `block`; `warn` prints the divergence without blocking; test-only `MERGE_GATES_FRESH_RUN_BLOB` / `MERGE_GATES_FRESH_DEV_BLOB` bypass the git compare. **An invalid value returns 3 (never passes)** so a typo can't silently weaken enforcement.
+- `MERGE_GATES_FRESHNESS` — gate-logic self-freshness guard (`off` / `warn` / **`block` default**; #1428). In `block` mode `poll_merge_gates` refuses `GATES_PASSED` when the on-disk `merge-gates.sh`, a `merge-gates.d/` module or `lib/script-freshness.sh` differs from `origin/develop`'s, and when the comparison cannot be made (fail-closed). The default was `warn` until four PRs (#2490, #2494, #2496, #2515) merged from a stale checkout whose warning nobody read. Set `warn` for a status poll that will not merge, or offline; it prints the divergence without blocking. **A submodule mount is current when it matches the layer commit pinned by the host's `origin/develop`**, even if the layer's own `develop` has moved on: the host's pin decides which gate logic is in force. Test-only `MERGE_GATES_FRESH_RUN_BLOB` / `MERGE_GATES_FRESH_DEV_BLOB` / `MERGE_GATES_FRESH_PIN_BLOB` bypass the git compare. **An invalid value returns 3 (never passes)** so a typo can't silently weaken enforcement.
   - **Watcher-side complement** (`agents/scripts/core/merge-watcher.py` `maybe_self_resync`, `MERGE_WATCH_AUTO_RESYNC` default `on`): the fail-closed guard preserves correctness but *wedges* a drifted daemon at zero throughput. To self-heal, at startup + every `MERGE_WATCH_RESYNC_EVERY_CYCLES` cycles (default 30) the daemon checks whether its checkout drifted behind `origin/develop` on any gate-logic file (`merge-gates.sh` / `.graphql` / `merge-watcher*.py`); on a **SAFE** fast-forward (clean tree, on `develop`, no divergence) it `git pull --ff-only`s develop so the on-disk `merge-gates.sh` goes fresh (the next poll re-reads it → the guard passes again) and re-execs **on POSIX only** when the daemon's own code changed (Windows would detach the process from its Scheduled Task, so it logs a restart-needed WARN instead). The **unsafe-tree** case — the #1428 feature-branch park, a dirty tree, or a diverged HEAD — is **never auto-mutated** (the banned shared-tree rug-pull): it warns + waits for a human, the fail-closed guard still blocking any stale merge. `MERGE_WATCH_AUTO_RESYNC=off` disables the self-resync, leaving only the fail-closed guard.
 - `MERGE_GATES_OUTAGE_POLLS` — consecutive unexplained required-absent polls on the same HEAD before the poller probes repo-wide `actions/runs` creation since the absence streak began (default 15). Zero runs created → a second probe reads the head's own runs (`actions/runs?head_sha=<head>`): one still queued or in progress can create the absent contexts (a job behind `needs:` has no check run until its parent ends), so it re-anchors the streak and keeps polling; a failed probe or a full 100-row page with none active also keeps polling. Only a head with no active run **returns 7** (`ESCALATE: ACTIONS UNAVAILABLE`, halt-prompt Row 7 — no skip option). A nonzero created-count re-anchors the streak + probe window (backlogged-but-alive Actions keeps creating runs). Must be a **positive** integer — `0` (like any non-numeric value) is rejected with return 3, because a disable switch would let an env var silently downgrade the no-skip exit-7 state to skippable rc 1/2 (same fail-closed posture as `MERGE_GATES_FRESHNESS`); a conflict-explained (`DIRTY`) absence never counts. Carries across `MAX_POLLS=1` watcher cycles via `MERGE_GATES_PRIOR_OUTAGE_HEAD` / `MERGE_GATES_PRIOR_OUTAGE_STREAK` / `MERGE_GATES_PRIOR_OUTAGE_SINCE` (emitted on the `GATE_CARRY` line, persisted by the watcher registry; the watcher maps exit 7 to its `ACTIONS_UNAVAILABLE` notify/agent-event state).
 - `MERGE_GATES_CONV_RES_REQUIRED` — test-only override for the base-branch `required_conversation_resolution` probe behind the silent-`BLOCKED` cause naming (`true` / `false` / `unknown`). Unset in production: the poller reads the PR's actual base branch (`pulls/<n>` `.base.ref`, config fallback) and that branch's protection. Mirrors `pr-blocked-why.sh`'s `PR_BLOCKED_WHY_CONV_RES_REQUIRED`.
@@ -299,6 +299,35 @@ blocking `FAILURE`). For those, edit the PR body — the `edited` event fires a 
 run against current state. Every such workflow must list `edited` in its
 `pull_request` types, or it has no re-trigger short of a new commit (pinned by
 the host's `tests/bats/workflow_event_payload.bats`).
+
+### Suites the check list does not show
+
+`mergeStateStatus` can stay `BLOCKED` with every named check green because of a
+check **suite** that has no visible entry: the rollup keeps one run per name, and a
+suite with no check run has none. When `BLOCKED` is the only thing left, the gate
+lists the head's GitHub Actions suites and prints the command for each:
+
+| Shape | Seen on | Printed fix |
+|---|---|---|
+| `completed` / `cancelled`, a later attempt green under the same name | #2483 | `gh run rerun <run-id>`, one at a time |
+| `completed` / `cancelled` with zero check runs (cancelled before any job started) | #2402 | the same |
+| `queued` with zero check runs, 5+ minutes old | #2401, #2408, #2412 | `gh pr update-branch <pr>`: GitHub refuses to cancel or re-run it |
+
+By hand:
+
+```bash
+gh api "repos/OWNER/REPO/commits/HEAD_SHA/check-suites?per_page=100" \
+  --jq '.check_suites[] | select(.app.slug == "github-actions" and .conclusion != "success")
+        | [.id, .status, .conclusion, .latest_check_runs_count] | @tsv'
+gh api "repos/OWNER/REPO/actions/runs?check_suite_id=SUITE_ID" --jq '.workflow_runs[].id'
+```
+
+The payload carve-out above applies here too: for a cancelled `Intent section` run,
+edit the PR body instead.
+
+**Re-running one failed job leaves `All checks green (block-on-any-red)` red.** That
+check ended on its first verdict, and a job re-run does not start it again. Re-run it
+as well once the other checks are green (#2523).
 
 Provenance: [`merge-gate-duplicate-check-name-drift`](../self-improvement/categories/applied.md).
 Pinned by `tests/bats/merge_gates.bats` (six dedup cases plus two for the WARN).
