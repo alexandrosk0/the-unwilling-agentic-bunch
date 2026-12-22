@@ -24,7 +24,7 @@ teardown() { rm -rf "$D"; }
 @test "--help prints usage and exits 0; unknown or extra arguments exit 2; nothing runs" {
     local before s
     before="$(git hash-object "$A")"
-    for s in sort-applied-md rotate-applied-md setup-branch-protection setup-locks-ruleset lock-staleness-sweep; do
+    for s in sort-applied-md rotate-applied-md setup-branch-protection setup-locks-ruleset lock-staleness-sweep develop-tip-required-green; do
         run bash "$CORE/$s.sh" --help
         [ "$status" -eq 0 ] || { echo "$s --help: rc $status: $output"; false; }
         [[ "$output" == "usage: "*"$s.sh"* ]] || { echo "$s: $output"; false; }
@@ -32,6 +32,9 @@ teardown() { rm -rf "$D"; }
         [ "$status" -eq 2 ] || { echo "$s --chekc: rc $status"; false; }
     done
     run bash "$CORE/sort-applied-md.sh" --check extra
+    [ "$status" -eq 2 ]
+    # Its write mode is a flag, so the case that matters is a second argument after it.
+    run bash "$CORE/develop-tip-required-green.sh" --sweep --help
     [ "$status" -eq 2 ]
     [ "$(git hash-object "$A")" = "$before" ]
     [ -z "$(git status --porcelain | grep -v 'bin/\|docs/' || true)" ]

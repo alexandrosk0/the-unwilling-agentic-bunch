@@ -553,9 +553,13 @@ sweep() {
     return "$rc"
 }
 
+usage="usage: $0 [--nudge|--sweep|--selftest]"
+# --sweep writes Issues, so an argument it does not know must not start it.
+if [ "$#" -gt 1 ]; then echo "$usage" >&2; exit 2; fi
 case "${1:-}" in
+    -h | --help) echo "$usage"; exit 0 ;;
     --sweep) sweep; exit $? ;;
     --selftest) run_selftest; exit $? ;;
     --nudge | "") gather_and_nudge; exit 0 ;;
-    *) echo "usage: $0 [--nudge|--sweep|--selftest]" >&2; exit 2 ;;
+    *) echo "$usage" >&2; exit 2 ;;
 esac
