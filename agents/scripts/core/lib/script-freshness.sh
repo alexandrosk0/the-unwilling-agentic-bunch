@@ -310,6 +310,31 @@ EOF
     return 0
 }
 
+# Is the running copy the version the HOST pins? For a checkout mounted as a
+# submodule, its own origin/develop is ahead of the pin whenever a layer change has
+# landed and the host has not adopted it yet, and the host's develop is what decides
+# which gate logic is in force. rc 0 only when every <relpath> on disk equals the
+# blob in the commit that the superproject's origin/develop (freshly fetched) pins
+# for this mount. Anything else is rc 1: not a submodule, a failed fetch, a pinned
+# commit not present locally, one differing or missing file. Literal paths only.
+# Like the rest of this file it prints nothing.
+script_freshness_matches_host_pin() {  # <relpath>...
+    local _root _super _pin _rp _rh _ph
+    [ "$#" -gt 0 ] || return 1
+    _root="$(git -C "${SCRIPT_FRESHNESS_ROOT_HINT:-.}" rev-parse --show-toplevel 2>/dev/null)" || return 1
+    _super="$(git -C "$_root" rev-parse --show-superproject-working-tree 2>/dev/null)" || return 1
+    [ -n "$_super" ] || return 1
+    case "$_root" in "$_super"/*) ;; *) return 1 ;; esac
+    script_freshness_fetch "$_super" || return 1
+    _pin="$(git -C "$_super" rev-parse -q --verify "origin/develop:${_root#"$_super"/}" 2>/dev/null)" || return 1
+    for _rp in "$@"; do
+        _rh="$(git -C "$_root" hash-object "$_root/$_rp" 2>/dev/null)" || return 1
+        _ph="$(git -C "$_root" rev-parse -q --verify "$_pin:$_rp" 2>/dev/null)" || return 1
+        if [ -z "$_rh" ] || [ "$_rh" != "$_ph" ]; then return 1; fi
+    done
+    return 0
+}
+
 # Advisory one-liner for gates that only ever WARN (pre-ship.sh and friends).
 # Prints to stderr and always returns 0 — a freshness note must never be the
 # reason a lint gate fails, only the reason its GREEN is not taken on faith.

@@ -62,6 +62,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import audit_delta
 import comment_lib as cl
 import layer_paths
 
@@ -391,10 +392,15 @@ def extract_functions(text):
 
 
 def violations_for(path, text):
-    """Yield (rule, line, name, arity, lines, branches) for each HARD-cap-oversized function in
+    """Iterate (rule, line, name, arity, lines, branches) for each HARD-cap-oversized function in
     `text`. The line cap is tiered by UI classification (120 non-UI / 200 ImGui-draw); the branch
     cap is 30 for all. Soft-warning-tier functions are NOT yielded here — see warnings_for()."""
-    for fn in extract_functions(text):
+    return violations_in(path, extract_functions(text))
+
+
+def violations_in(path, funcs):
+    """violations_for over already extracted functions."""
+    for fn in funcs:
         if fn.lines > line_limit_for(path, fn.name):
             yield (RULE_LONG, fn.start_line, fn.name, fn.arity, fn.lines, fn.branches)
         if fn.branches > BRANCH_LIMIT:
@@ -402,10 +408,15 @@ def violations_for(path, text):
 
 
 def warnings_for(path, text):
-    """Yield (line, name, arity, lines, branches, why) for each function in the ADVISORY soft tier
+    """Iterate (line, name, arity, lines, branches, why) for each function in the ADVISORY soft tier
     (> 100 lines OR > 20 branches) that is NOT already a hard-cap violation. Never affects exit
     code — the nudge toward the 40-80-line ideal."""
-    for fn in extract_functions(text):
+    return warnings_in(path, extract_functions(text))
+
+
+def warnings_in(path, funcs):
+    """warnings_for over already extracted functions."""
+    for fn in funcs:
         hard_long = fn.lines > line_limit_for(path, fn.name)
         hard_branchy = fn.branches > BRANCH_LIMIT
         if hard_long or hard_branchy:
@@ -465,59 +476,63 @@ def _read_head(path):
         return ""
 
 
-def scan_head():
-    """{(rule, basename, name, arity): (path, line, lines, branches)} for the working tree.
+def scan_files(files, read):
+    """{path: (hard, soft)} for each non-empty file: the violations_for() and warnings_for() rows, from
+    one parse per file. `read` maps a path to its text."""
+    out = {}
+    for f in files:
+        text = read(f)
+        if text:
+            funcs = extract_functions(text)
+            out[f] = (list(violations_in(f, funcs)), list(warnings_in(f, funcs)))
+    return out
+
+
+def scan_tree():
+    """scan_files over the working tree."""
+    return scan_files(list_head_files(), _read_head)
+
+
+def scan_ref_tree(ref, head_scan):
+    """scan_files at <ref>. A file git reports as unchanged since <ref> reuses its `head_scan` rows
+    instead of being read and parsed again (audit_delta.py)."""
+    changed = audit_delta.changed_since(ref)
+    files = list_ref_files(ref)
+    same = {f for f in files if changed is not None and f not in changed and f in head_scan}
+    out = {f: head_scan[f] for f in same}
+    out.update(scan_files([f for f in files if f not in same],
+                          lambda f: _git_ok(["show", "%s:%s" % (ref, f)])))
+    return out
+
+
+def hard_keys(scan):
+    """{(rule, basename, name, arity): (path, line, lines, branches)} of the hard-cap violations.
     arity is in the key so same-named overloads in one file don't collapse / mis-grandfather."""
     out = {}
-    for f in list_head_files():
-        text = _read_head(f)
-        if not text:
-            continue
-        base = os.path.basename(f)
-        for rule, line, name, arity, ln, br in violations_for(f, text):
-            out.setdefault((rule, base, name, arity), (f, line, ln, br))
+    for f in sorted(scan):
+        for rule, line, name, arity, ln, br in scan[f][0]:
+            out.setdefault((rule, os.path.basename(f), name, arity), (f, line, ln, br))
     return out
+
+
+def soft_keys(scan):
+    """{(basename, name, arity): (path, line, lines, branches, why)} of the soft-tier functions
+    (advisory; never gates), keyed like hard_keys so pre-existing ones stay grandfathered."""
+    out = {}
+    for f in sorted(scan):
+        for line, name, arity, ln, br, why in scan[f][1]:
+            out.setdefault((os.path.basename(f), name, arity), (f, line, ln, br, why))
+    return out
+
+
+def scan_head():
+    """hard_keys of the working tree."""
+    return hard_keys(scan_tree())
 
 
 def scan_head_warnings():
-    """{(basename, name, arity): (path, line, lines, branches, why)} of soft-tier functions in the
-    working tree (advisory; never gates). Keyed like scan_head so the delta logic grandfathers
-    pre-existing soft-tier functions — only new/changed ones warn."""
-    out = {}
-    for f in list_head_files():
-        text = _read_head(f)
-        if not text:
-            continue
-        base = os.path.basename(f)
-        for line, name, arity, ln, br, why in warnings_for(f, text):
-            out.setdefault((base, name, arity), (f, line, ln, br, why))
-    return out
-
-
-def scan_ref_warnings(ref):
-    """Set of (basename, name, arity) keys in the soft-warning tier at <ref>."""
-    keys = set()
-    for f in list_ref_files(ref):
-        text = _git_ok(["show", "%s:%s" % (ref, f)])
-        if not text:
-            continue
-        base = os.path.basename(f)
-        for _line, name, arity, _ln, _br, _why in warnings_for(f, text):
-            keys.add((base, name, arity))
-    return keys
-
-
-def scan_ref(ref):
-    """Set of (rule, basename, name, arity) keys oversized at <ref>."""
-    keys = set()
-    for f in list_ref_files(ref):
-        text = _git_ok(["show", "%s:%s" % (ref, f)])
-        if not text:
-            continue
-        base = os.path.basename(f)
-        for rule, line, name, arity, ln, br in violations_for(f, text):
-            keys.add((rule, base, name, arity))
-    return keys
+    """soft_keys of the working tree."""
+    return soft_keys(scan_tree())
 
 
 # --- delta gate ---------------------------------------------------------------
@@ -559,9 +574,14 @@ def _suppressed(path, sig_line, rule_id):
 
 
 def run_diff(ref):
-    base = _merge_base_or_ref(ref)
-    head = scan_head()
-    base_keys = scan_ref(base)
+    with audit_delta.PhaseWatch("function_size_audit") as watch:
+        base = _merge_base_or_ref(ref)
+        watch.phase("parsing the working tree")
+        head_scan = scan_tree()
+        watch.phase("reading the base tree")
+        base_scan = scan_ref_tree(base, head_scan)
+    head = hard_keys(head_scan)
+    base_keys = hard_keys(base_scan)
     violations = []
     for key in sorted(head):
         if key in base_keys:
@@ -576,8 +596,8 @@ def run_diff(ref):
     # Advisory soft-warning tier (NEVER affects exit code): new/changed functions over the soft
     # caps (100 lines / 20 branches) but under the hard caps. Delta-gated like the hard rules so
     # pre-existing soft-tier functions don't spam every run.
-    warn_head = scan_head_warnings()
-    warn_base = scan_ref_warnings(base)
+    warn_head = soft_keys(head_scan)
+    warn_base = soft_keys(base_scan)
     for key in sorted(warn_head):
         if key in warn_base:
             continue

@@ -54,6 +54,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import audit_delta
 import comment_lib as cl
 import layer_paths
 
@@ -398,9 +399,15 @@ def streams_head():
     return out
 
 
-def streams_ref(ref):
+def streams_ref(ref, head_streams=None):
+    """{path: stream} at <ref>. With `head_streams` (the working tree's), a file git reports as unchanged
+    since <ref> reuses its stream instead of being read and tokenized again (audit_delta.py)."""
+    changed = audit_delta.changed_since(ref) if head_streams is not None else None
     out = {}
     for f in list_ref_files(ref):
+        if changed is not None and f not in changed and f in head_streams:
+            out[f] = head_streams[f]
+            continue
         text = _git_ok(["show", "%s:%s" % (ref, f)])
         if text:
             out[f] = normalized_stream(text)
@@ -437,8 +444,8 @@ def _ineffective_dup_deviation(path, start_line):
     lines above `start_line`, else 0. Callers use this ONLY to explain a FAIL that already happened:
     if _suppressed said no while a well-formed marker sits right there, the marker's PLACEMENT is
     the fault, not its text. The usual cause is a wrapped comment — `_has_dup_deviation` is a
-    per-LINE test, so a marker whose reason prose spills onto following comment lines leaves prose
-    as the nearest non-blank line above the clone, and prose carries no token. Purely diagnostic:
+    per-LINE test, so a marker whose reason prose spills onto following comment lines is never whole
+    on one line. Purely diagnostic:
     this never affects the pass/fail decision."""
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
@@ -452,10 +459,32 @@ def _ineffective_dup_deviation(path, start_line):
     return 0
 
 
+def _is_comment_line(line):
+    t = line.strip()
+    return t.startswith("//") or (t.startswith("/*") and t.find("*/", 2) == len(t) - 2)
+
+
+def _is_whole_dup_deviation(line):
+    """A duplication marker with all four fields and its closing `)` on this line. The first line of a
+    wrapped marker, wherever it wraps, must not count."""
+    if not _has_dup_deviation(line):
+        return False
+    body = line[line.index("SMATCHET_DEVIATION(") + len("SMATCHET_DEVIATION("):]
+    depth = 1
+    for i, ch in enumerate(body):
+        depth += (ch == "(") - (ch == ")")
+        if depth == 0:
+            fields = ";" + body[:i]
+            return all(re.search(r";\s*%s=\s*[^;\s]" % k, fields)
+                       for k in ("rule", "reason", "owner", "revisit"))
+    return False
+
+
 def _suppressing_lines(path, start_line, end_line):
     """1-based lines of every `// SMATCHET_DEVIATION(rule=duplication; ...)` that exempts the clone
-    occurrence [start_line, end_line] of `path`: the nearest non-blank line ABOVE the clone, plus any
-    marker ANYWHERE WITHIN the span. The span scan is needed because the maximal-token-run boundary
+    occurrence [start_line, end_line] of `path`: the nearest non-blank line ABOVE the clone, or a whole
+    one-line marker higher in the comment block that ends there (prose or `// clang-format on` may sit
+    between the marker and the code), plus any marker ANYWHERE WITHIN the span. The span scan is needed because the maximal-token-run boundary
     can drift above the human-meaningful start (a stripped comment line doesn't bound the token
     stream), so an above-the-block marker would otherwise be missed. Mirrors
     function_size_audit._suppressed's grammar (comma-separated ids)."""
@@ -471,6 +500,13 @@ def _suppressing_lines(path, start_line, end_line):
         idx -= 1
     if 0 <= idx < len(lines) and _has_dup_deviation(lines[idx]):
         found.append(idx + 1)
+    else:
+        # A blank line ends the block: a marker beyond it belongs to other code, possibly deleted.
+        while 0 <= idx < len(lines) and _is_comment_line(lines[idx]):
+            if _is_whole_dup_deviation(lines[idx]):
+                found.append(idx + 1)
+                break
+            idx -= 1
     # Anywhere inside the cloned span.
     for i in range(max(0, start_line - 1), min(end_line, len(lines))):
         if _has_dup_deviation(lines[i]):
@@ -539,8 +575,14 @@ def new_clones_vs(base, head_streams, base_streams):
 
 
 def run_diff(ref):
-    base = _merge_base_or_ref(ref)
-    new = new_clones_vs(base, streams_head(), streams_ref(base))
+    with audit_delta.PhaseWatch("dup_audit") as watch:
+        base = _merge_base_or_ref(ref)
+        watch.phase("tokenizing the working tree")
+        head_streams = streams_head()
+        watch.phase("reading the base tree")
+        base_streams = streams_ref(base, head_streams)
+        watch.phase("matching clones")
+        new = new_clones_vs(base, head_streams, base_streams)
     # BLOCKING (graduated 2026-06-21, ADR-0015 calibration complete): each NEW non-exempt clone is a
     # hard FAIL; the gate exits 1 so test-lint-rules.sh / CI fail CLOSED. Exempt with a
     # SMATCHET_DEVIATION(rule=duplication) marker on/above either clone occurrence (cheap exemption).
@@ -555,10 +597,10 @@ def run_diff(ref):
             ln = _ineffective_dup_deviation(p, s)
             if ln:
                 print("[dup] hint: %s:%d is a rule=duplication deviation that did NOT suppress this "
-                      "clone — the marker must be a SINGLE line on the nearest non-blank line above "
-                      "the clone (or inside it). Wrapped reason prose leaves a comment line with no "
-                      "token as the nearest line; keep SMATCHET_DEVIATION(...) on one line and put "
-                      "extra prose on comment lines ABOVE it."
+                      "clone — the marker must be a SINGLE line, whole, in the comment block directly "
+                      "above the clone (no code in between), or inside it. Keep all of "
+                      "SMATCHET_DEVIATION(...) on one line and put extra prose on its own "
+                      "comment lines."
                       % (os.path.basename(p), ln), file=sys.stderr)
     return 1 if new else 0
 
@@ -804,8 +846,7 @@ def run_selftest():
               "not grandfathered", file=sys.stderr)
         miss = 1
     # Deviation SHAPE: suppression is a per-LINE test, so a marker whose reason prose wraps onto
-    # following comment lines does NOT suppress (the nearest non-blank line above the clone is
-    # prose, which carries no token). That silent shape error is what the [dup] hint explains, so
+    # following comment lines does NOT suppress (no line of it is a whole marker). That silent shape error is what the [dup] hint explains, so
     # pin both halves: the wrapped marker must still FAIL to suppress, and it must be detected as
     # an ineffective-but-present marker. A single-line marker must suppress and produce no hint.
     with tempfile.TemporaryDirectory() as td:
@@ -832,6 +873,18 @@ def run_selftest():
             print("SELFTEST FAIL: single-line deviation directly above the clone did not suppress",
                   file=sys.stderr)
             miss = 1
+        # A comment line between a whole marker and the code keeps the exemption; a code line, or a blank
+        # line above that comment, ends it.
+        for between, want in (("// clang-format on\n", True), ("// prose\n\n", True),
+                              ("\n// prose\n", False), ("int g;\n", False)):
+            with open(single, "w", encoding="utf-8") as fh:
+                fh.write("// SMATCHET_DEVIATION(rule=duplication; reason=r; owner=o; revisit=2099-12-31)\n"
+                         + between + "void f() { int a = 1; }\n")
+            start = 2 + between.count("\n")
+            if _suppressed(single, start, start) != want:
+                print("SELFTEST FAIL: marker with %r before the clone: suppressed should be %s"
+                      % (between, want), file=sys.stderr)
+                miss = 1
         # A deviation for a DIFFERENT rule must never draw the duplication hint — otherwise the
         # hint fires on unrelated markers and trains readers to ignore it.
         other = os.path.join(td, "other.cpp")

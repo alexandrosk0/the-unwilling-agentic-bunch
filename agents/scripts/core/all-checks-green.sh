@@ -57,7 +57,14 @@
 #     stale-override freshness conjunct is NOT ported: the two label-reactive
 #     checks it guards are themselves required contexts, so GitHub still waits on
 #     their post-label re-run directly, and the settle re-poll below sees a re-run
-#     that lands after the label.
+#     that lands after the label;
+#   * usage-capped Bugbot: a "Cursor Bugbot" check run left `queued` after
+#     cursor[bot] commented that it hit its usage limit will never finish (#2410),
+#     so it is reported as CAPPED and does not hold the verdict: the poller's
+#     no-wedge rule. The comment must be about this run (posted at or after its
+#     start, less a minute), the run must be older than ACG_SETTLE_SECONDS, and it
+#     must not be a required context. A comment list that cannot be read leaves it
+#     pending.
 #
 # LIVE MODE (default — the workflow): env ACG_REPO (owner/name), ACG_PR, ACG_SHA
 # (the PR head the run is attached to); GH_TOKEN for `gh api`. Polls every
@@ -185,7 +192,9 @@ unset _acg_fn
 #     {kind, name, id, cancelled, state, detail};
 #   acg_planlock_waiver_id($self) — the id of the red "Plan-lock gate" run that
 #     plan-lock-out-of-band + a plan-lock-disposition would waive (empty when no
-#     waiver is in play). The per-slug rule reads that run's annotations.
+#     waiver is in play). The per-slug rule reads that run's annotations;
+#   acg_bugbot_queued($self) — the "Cursor Bugbot" run when it is still queued
+#     (empty otherwise), with its start time.
 # shellcheck disable=SC2016  # single-quoted jq program — $-refs are jq variables
 ACG_DEFS="$_MG_JQ_DISPOSITION_DEF"'
 def acg_labels: [.labels[]? | if type == "object" then (.name // "") else . end];
@@ -196,13 +205,15 @@ def acg_runs($self):
         | $g[-1] + {staleTwin: ((($g[-1].conclusion // "") == "cancelled")
                                 and ($g[0:-1] | any((.check_suite.id // 0) != ($g[-1].check_suite.id // 0)
                                                     and (.conclusion // "") != "cancelled")))})
-  | map({kind: "check", name: (.name // ""), id: (.id // 0), cancelled: ((.conclusion // "") == "cancelled"),
+  | map({kind: "check", name: (.name // ""), id: (.id // 0), cancelled: ((.conclusion // "") == "cancelled"), started: (.started_at // ""),
          state: (if (.status // "") != "completed" then "pending"
                  elif ((.conclusion // "") | IN("failure", "timed_out", "cancelled", "action_required", "startup_failure")) then "fail"
                  else "pass" end),
          detail: (if (.status // "") != "completed" then (.status // "queued")
                   elif .staleTwin then "cancelled in a newer workflow run, which GitHub evaluates; re-run that run: \(.details_url // "its details page"), see merge-gates.md § The 405 ... is cancelled recovery"
                   else (.conclusion // "none") end)});
+def acg_bugbot_queued($self):
+  acg_runs($self) | map(select(.name == "Cursor Bugbot" and .state == "pending" and .detail == "queued")) | .[0] // empty;
 def acg_planlock_waiver_id($self):
   acg_labels as $labels
   | if ($labels | any(. == "plan-lock-out-of-band"))
@@ -226,6 +237,7 @@ acg_labels as $labels
 | disposition($labels; .body; "cr-disposition") as $crdisp
 | disposition($labels; .body; "plan-lock-disposition") as $planlockdisp
 | ([$req[] | select(. != $self)]) as $reqNames
+| ((.bugbot_capped_run // "") | tostring) as $bbcapped
 | acg_runs($self) as $runs
 | ([.statuses[]? | select((.context // "") != $self)]
    | group_by(.context // "")
@@ -248,9 +260,11 @@ acg_labels as $labels
                   or ($intent and .kind == "check" and .name == "Intent section")
                   or ($planlock and $planlockdisp and $plnamed and .kind == "check" and .name == "Plan-lock gate")
                   or crwaived;
+  def capped: $bbcapped != "" and .kind == "check" and .name == "Cursor Bugbot" and .detail == "queued"
+              and ((.id | tostring) == $bbcapped) and ((.name as $n | $reqNames | any(. == $n)) | not);
   def show: "\(.name) (\(.detail))";
   ([$all[] | select(.state == "fail" and (exempt | not) and (downgraded | not))]) as $failing
-| ([$all[] | select(.state == "pending" and (exempt | not) and (crwaived | not))]) as $pending
+| ([$all[] | select(.state == "pending" and (exempt | not) and (crwaived | not) and (capped | not))]) as $pending
 | {verdict: (if ($failing | length) > 0 then "failure"
              elif (($pending | length) + ($absent | length)) > 0 then "pending"
              else "success" end),
@@ -258,6 +272,7 @@ acg_labels as $labels
    pending: [$pending[] | show],
    absent: $absent,
    downgraded: [$all[] | select(.state == "fail" and (exempt | not) and downgraded) | show],
+   capped: [$all[] | select(.state == "pending" and (exempt | not) and capped) | show],
    exempt: [$all[] | select(.state != "pass" and exempt) | show],
    cancel_grace_fp: (if ($failing | length) > 0 and ($failing | all(.cancelled == true))
                      then ([$failing[] | "\(.name)|\(.id)"] | sort | join("\n")) else "" end),
@@ -330,6 +345,7 @@ report() {
            (.pending[] | "  PENDING     \(.)"),
            (.absent[] | "  NOT-YET     \(.) (required context, not reported)"),
            (.downgraded[] | "  DOWNGRADED  \(.) (out-of-band label)"),
+           (.capped[] | "  CAPPED      \(.) (Bugbot hit its usage limit; the run will never finish)"),
            (.exempt[] | "  ADVISORY    \(.) (advisory-named, never blocks)")' <<<"$1"
 }
 
@@ -583,8 +599,9 @@ planlock_waiver_id() {
 # covers now; otherwise null (unreadable), which the per-slug rule refuses.
 assemble_doc() {
     local id
-    jq -n --slurpfile r "$WORK/runs.json" --slurpfile s "$WORK/stats.json" --slurpfile p "$WORK/pr.json" \
-        '{check_runs: $r[0], statuses: $s[0], labels: $p[0].labels, body: $p[0].body, planlock_annotations: null}' \
+    jq -n --slurpfile r "$WORK/runs.json" --slurpfile s "$WORK/stats.json" --slurpfile p "$WORK/pr.json" --arg bb "$bugbot_capped" \
+        '{check_runs: $r[0], statuses: $s[0], labels: $p[0].labels, body: $p[0].body, planlock_annotations: null,
+          bugbot_capped_run: $bb}' \
         > "$WORK/doc.json" || return 1
     id="$(planlock_waiver_id "$WORK/doc.json")" || return 1
     [ -n "$id" ] || return 0
@@ -612,6 +629,34 @@ fetch_planlock_annotations() {
         "$WORK/cache/ann.$id.body" > "$WORK/planlock_ann.json" || return 1
 }
 
+# fetch_bugbot_cap — set $bugbot_capped to the id of a queued Cursor Bugbot run
+# that cursor[bot] said it cannot serve (its usage-limit comment), "" otherwise.
+# Reads the comments only while that run is queued and past the settle window; an
+# id once established is kept while the same run stays queued. rc 0 ok · 1 cannot
+# read the fetched runs · 3 rate-limited.
+fetch_bugbot_cap() {
+    local run id since rc=0
+    run="$(jq -n --slurpfile r "$WORK/runs.json" '{check_runs: $r[0]}' \
+        | jq -r --arg self "$SELF_NAME" --argjson settle "$SETTLE" "$ACG_DEFS"'
+            acg_bugbot_queued($self) | (.started | fromdateiso8601? // null) as $t
+            | select($t != null and (now - $t) >= $settle)
+            | "\(.id) \($t - 60 | todateiso8601)"')" || return 1
+    id="${run%% *}"
+    if [ -z "$id" ]; then bugbot_capped=""; return 0; fi
+    [ "$id" != "$bugbot_capped" ] || return 0
+    bugbot_capped=""
+    since="${run#* }"
+    rest_get bugbot "repos/$REPO/issues/$PR/comments?since=$since&per_page=100" || rc=$?
+    # Only a rate limit is passed on. Any other failure leaves the run pending: a
+    # shortcut that cannot be read must not cost the verdict an API failure.
+    [ "$rc" -ne 3 ] || return 3
+    [ "$rc" -eq 0 ] || return 0
+    if jq -e --arg since "$since" 'any(.[]?; .user.login == "cursor[bot]" and .created_at >= $since
+            and ((.body // "") | test("usage limit"; "i")))' "$WORK/cache/bugbot.body" >/dev/null; then
+        bugbot_capped="$id"
+    fi
+}
+
 # judge — assemble the poll's document and set $v (verdict object) + $verdict.
 judge() {
     assemble_doc || die "cannot assemble poll $poll"
@@ -625,6 +670,7 @@ poll=0
 api_fail=0
 settle_fp=""
 cancel_grace_fp=""
+bugbot_capped=""   # id of a queued Cursor Bugbot run its usage cap will never let finish
 echo "all-checks-green: PR #$PR head ${SHA:0:12} — every other check must end green (poll ${POLL}s, settle ${SETTLE}s, budget ${MAX_WAIT}s)."
 while :; do
     poll=$(( poll + 1 ))
@@ -633,6 +679,7 @@ while :; do
     fetch_rc=0
     fetch_checks || fetch_rc=$?
     if [ "$fetch_rc" -eq 0 ] && [ "$pr_fresh" -eq 1 ]; then fetch_pr || fetch_rc=$?; fi
+    if [ "$fetch_rc" -eq 0 ]; then fetch_bugbot_cap || fetch_rc=$?; fi
     if [ "$fetch_rc" -eq 0 ]; then fetch_planlock_annotations || fetch_rc=$?; fi
     if [ "$fetch_rc" -eq 3 ]; then
         # Rate-limited: not an API failure — wait for the reset, within budget.

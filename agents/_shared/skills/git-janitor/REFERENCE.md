@@ -318,6 +318,12 @@ if [ -n "$wt" ]; then
     if [ -n "$(git -C "$wt" status --porcelain)" ]; then
         echo "DIRTY worktree $wt holds $b — skip, surface to user"; continue
     fi
+    bash agents/scripts/core/merge-snapshot-holes.sh --stranded "$wt"; rows=$?
+    case "$rows" in
+        0) ;;
+        3) echo "UNSAVED SNAPSHOT ROWS in $wt — commit them to develop's ledger first; skip"; continue ;;
+        *) echo "$wt may hold unsaved snapshot rows (exit $rows, reason above) — skip, surface to user"; continue ;;
+    esac
     git -C "$MAIN_REPO" worktree remove "$wt"
 fi
 git -C "$MAIN_REPO" branch -D "$b"
@@ -345,12 +351,13 @@ fi
 
 ### Post-squash-merge fast path
 
-The 5-step destructive-op pre-flight does not apply to a branch squash-merged this session and untouched by another agent: it holds nothing at risk. Confirm (a) `gh pr view <N> --json state` is `MERGED` and (b) the PR's `mergeCommit.oid` is reachable from `origin/<base>`, then delete with `-D` (the squash commit has a different sha, so `-d` refuses). The 5-step still binds for any branch whose merge you have not confirmed.
+The 5-step destructive-op pre-flight does not apply to a branch squash-merged this session and untouched by another agent: it holds nothing at risk. Confirm (a) `gh pr view <N> --json state` is `MERGED` and (b) the PR's `mergeCommit.oid` is reachable from `origin/<base>`, then delete with `-D` (the squash commit has a different sha, so `-d` refuses). Remove the worktree only when `merge-snapshot-holes.sh --stranded` exits 0: a merge row written there and never committed exists nowhere else. The 5-step still binds for any branch whose merge you have not confirmed.
 
 ```bash
 git -C "$MAIN_REPO" branch -D <branch-name>
 [ -n "${WORKTREE:-}" ] && git -C "$WORKTREE" branch -D <branch-name>
-git -C "$MAIN_REPO" worktree remove "$WORKTREE"        # from the main repo: removing from inside the worktree fails
+bash agents/scripts/core/merge-snapshot-holes.sh --stranded "$WORKTREE" \
+    && git -C "$MAIN_REPO" worktree remove "$WORKTREE"        # from the main repo: removing from inside the worktree fails
 ```
 
 ## Orphan-scenario sweep
