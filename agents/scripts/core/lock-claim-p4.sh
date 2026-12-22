@@ -55,7 +55,7 @@ fi
 # A claim with no owner branch protects nothing (the coverage matcher treats it
 # as unattributable), so a detached HEAD must name the branch.
 branch="${LOCK_BRANCH:-$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)}"
-[ -n "$branch" ] || { echo "lock-claim-p4: HEAD is detached — set LOCK_BRANCH=<branch>; nothing claimed" >&2; exit 2; }
+[ -n "$branch" ] || { echo "lock-claim-p4: HEAD is detached, or this is not a git checkout — set LOCK_BRANCH=<branch>; nothing claimed" >&2; exit 2; }
 # "detached" is the legacy placeholder the coverage matcher skips: a real branch of
 # that name would hold a lock that blocks nobody.
 [ "$branch" != detached ] || { echo "lock-claim-p4: branch name 'detached' is reserved (its locks protect nothing) — rename the branch, or set LOCK_BRANCH to the owning branch; nothing claimed" >&2; exit 2; }
