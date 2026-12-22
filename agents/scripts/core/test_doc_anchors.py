@@ -35,8 +35,13 @@ Strategy:
      files answer to the name (a sibling and a root README.md, or the same
      basename in two rule-doc directories) the citation resolves against all of
      them: an ambiguous path never fails a section any candidate has.
+     A tier-less plan path (`docs/plans/<slug>.md`) names the plan in whichever
+     tier holds it (active/, shipped/, deferred/), as test-markdown-links.sh
+     resolves it.
      A path that names no existing file is skipped and counted, never failed:
-     a dangling path is test-markdown-links.sh's finding, not this one.
+     a dangling link is test-markdown-links.sh's finding. That script does not see
+     a plain or backticked path, so one on a line this branch adds (vs the
+     merge-base with DOC_ANCHORS_BASE, default origin/develop) prints a WARN.
 
 Bucket A (CLI). Zero manual steps. Invoked from agents/scripts/core/test-doc-anchors.sh,
 which runs --selftest (synthetic tree, asserts a pass and a failure) first.
@@ -100,6 +105,8 @@ EXCLUDE_GLOBS = (
 # several citations, so this is iterated, not searched once.
 REFERENCE_RE = re.compile(r"(?<![\w./\-])((?:[\w.\-]+/)*[\w.\-]+\.md)(`?\)?|\)?`?)\s*§\s*(?=[A-Za-z])")
 AGENT_LAYER_PREFIX = "agent-layer/"
+PLAN_TIERLESS_RE = re.compile(r"(?:^|/)docs/plans/([\w.\-]+\.md)$")
+PLAN_TIERS = ("active", "shipped", "deferred")
 
 # Terminators that end a section-name reference: opening + closing punctuation,
 # quotes, brackets, markdown-table pipes. Section names never contain these.
@@ -276,6 +283,13 @@ def cited_files(path: str, ref_file: str, is_href: bool, repo_root: Path, scan_r
                 out.append(cand)
         return out
 
+    plan = PLAN_TIERLESS_RE.search(path)
+    if plan:
+        # The host's plans first: the layer keeps only its own.
+        roots = [layer] if path.startswith(AGENT_LAYER_PREFIX) else [scan, layer]
+        found = existing([r / "docs" / "plans" / tier / plan.group(1) for r in roots for tier in PLAN_TIERS])
+        if found:
+            return tuple(found[:1])
     if path.startswith(AGENT_LAYER_PREFIX):
         rest = path[len(AGENT_LAYER_PREFIX):]
         return tuple(existing([layer / rest, scan / "agent-layer" / rest])[:1])
@@ -314,6 +328,39 @@ def resolves(name: str, anchors: list[str]) -> str | None:
     return None
 
 
+def added_lines(scan_root: Path, env: dict[str, str] | None = None) -> set[tuple[str, int]] | None:
+    """(file, line) of every line the working tree adds over the merge-base with
+    DOC_ANCHORS_BASE (default origin/develop); None when there is no such base (a
+    shallow or remote-less clone)."""
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-c", "core.quotePath=false", *args], cwd=scan_root, env=env, check=True,
+                              capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
+
+    try:
+        base = git("merge-base", os.environ.get("DOC_ANCHORS_BASE") or "origin/develop", "HEAD").strip()
+        diff = git("diff", "-U0", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/",
+                   base, "--", *SCAN_GLOBS)
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    out: set[tuple[str, int]] = set()
+    path = ""
+    left = line = 0
+    for row in diff.splitlines():
+        # Count the hunk's own lines down, so an added line that looks like a
+        # header ("++ b/x") is never taken for one.
+        if left > 0 and row.startswith("+"):
+            out.add((path, line))
+            line += 1
+            left -= 1
+        elif left <= 0 and row.startswith("+++ b/"):
+            path = row[len("+++ b/"):].rstrip("\t")
+        else:
+            hunk = re.match(r"@@ -\S+ \+(\d+)(?:,(\d+))? @@", row)
+            if hunk:
+                line, left = int(hunk.group(1)), int(hunk.group(2) or "1")
+    return out
+
+
 def display_path(path: Path, scan_root: Path) -> str:
     """`path` relative to the scan root when it lies inside it, else absolute."""
     try:
@@ -337,7 +384,7 @@ def run(repo_root: Path, scan_root: Path, env: dict[str, str] | None = None) -> 
     by_key: dict[tuple[str, str], tuple[str, int]] = {}
     leaves: dict[str, Path] = {}
     cited: dict[str, Path] = {}
-    unresolved_paths = 0
+    unresolved: list[tuple[str, str, int]] = []
     for name, file_path, line_no, path, is_href in refs:
         target_key = ""
         if path.rsplit("/", 1)[-1] == "AGENTS.md":
@@ -349,7 +396,7 @@ def run(repo_root: Path, scan_root: Path, env: dict[str, str] | None = None) -> 
         else:
             found = cited_files(path, file_path, is_href, repo_root, scan_root)
             if not found:
-                unresolved_paths += 1
+                unresolved.append((path, file_path, line_no))
                 continue
             target_key = " or ".join(display_path(t, scan_root) for t in found)
             cited[target_key] = list(found)
@@ -380,7 +427,11 @@ def run(repo_root: Path, scan_root: Path, env: dict[str, str] | None = None) -> 
     print(f"  Distinct references:    {total}")
     print(f"  Resolved:               {resolved_count}")
     print(f"  Broken:                 {len(failed)}")
-    print(f"  Skipped (path names no existing file): {unresolved_paths}")
+    print(f"  Skipped (path names no existing file): {len(unresolved)}")
+    added = added_lines(scan_root, env) if unresolved else None
+    for path, file_path, line_no in unresolved:
+        if added is not None and (file_path, line_no) in added:
+            print(f"  WARN: {file_path}:{line_no} cites {path}, which names no existing file (advisory)")
 
     if failed:
         print()
