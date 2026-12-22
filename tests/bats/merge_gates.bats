@@ -38,12 +38,11 @@ setup() {
     # required-absent tests opt into a fixture-matching set explicitly.
     export MERGE_GATES_REQUIRED_CONTEXTS=""
 
-    # Freshness guard OFF for the suite. The production default is "warn"
-    # (gate-tooling-run-from-stale-session-branch — a human-invoked poll must never
-    # print a BLOCK without a staleness caveat), but the guard's data layer is a real
+    # Freshness guard OFF for the suite. The production default is "block"
+    # (a caller about to merge does not reliably read a warning), but the guard's data layer is a real
     # `git fetch origin develop` + blob compare against the CHECKOUT UNDER TEST. Left
     # at the default, every one of the ~170 tests below would attempt a network fetch
-    # and then legitimately WARN that the working tree differs from origin/develop —
+    # and then legitimately BLOCK because the working tree differs from origin/develop —
     # which is true of any branch mid-development, including the one adding these
     # tests. That is unrelated I/O and unrelated output in every unrelated test.
     # The dedicated freshness tests drive the guard explicitly via
@@ -451,6 +450,19 @@ set_fixture() {
     [[ "$output" == *"differs from origin/develop"* ]]
     [[ "$output" == *"Refusing GATES_PASSED"* ]]
     [[ "$output" == *"MERGE_GATES_FRESHNESS=warn"* ]]
+}
+
+@test "freshness BLOCK ends the poll after one round: waiting cannot make a stale checkout current" {
+    set_fixture "$FIXTURES_DIR/merge_gates_pass.json"
+    unset MERGE_GATES_FRESHNESS
+    export MERGE_GATES_FRESH_RUN_BLOB="aaaaaaaaaaaa1111" MERGE_GATES_FRESH_DEV_BLOB="bbbbbbbbbbbb2222"
+    export MERGE_GATES_MAX_POLLS=4 MERGE_GATES_POLL_INTERVAL=0
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [ "$(grep -c '^Poll ' <<<"$output")" -eq 1 ]
+    [[ "$output" == *"BLOCK: not polling again"* ]]
+    # The single-poll caller's carry line still comes out.
+    [[ "$output" == *"GATE_CARRY "* ]]
 }
 
 @test "freshness: behind the layer's develop but equal to the host's pin -> current, passes" {

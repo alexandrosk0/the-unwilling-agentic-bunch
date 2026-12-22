@@ -2506,6 +2506,13 @@ poll_merge_gates() {
             fi
         fi
 
+        # The freshness verdict is computed once, before the loop, so no later poll of
+        # this process can pass: end after one full poll instead of spending the budget.
+        if [ "$self_stale" = true ]; then
+            echo "BLOCK: not polling again: this checkout's merge-gates copy is stale or unverifiable (reason above), and waiting cannot change that. Refresh the checkout, then poll again. Do not skip the gates for this." >&2
+            break
+        fi
+
         local elapsed=$(( $(date +%s) - start ))
         if [ "$elapsed" -ge "$TIMEOUT_SECONDS" ]; then
             echo "GATES_TIMEOUT"

@@ -51,7 +51,7 @@ fi
 
 # ----------------------------------------------------------------------------
 # _mg_head_runs <owner> <repo> <head sha> — the head's workflow runs, first page,
-# one "id<TAB>status<TAB>conclusion<TAB>name" line per run. Non-zero on a probe
+# one "id<TAB>status<TAB>conclusion<TAB>name<TAB>check-suite id" line per run. Non-zero on a probe
 # failure.
 # _mg_active_run_count <those lines> — how many are queued or running, i.e. can
 # still create check runs on the head.
@@ -112,7 +112,7 @@ _mg_phantom_blockers() {
             }' <(printf '%s\n' "$runs") <(printf '%s\n' "$cancelled")
     fi
     if [ -n "$stuck" ]; then
-        echo "BLOCK: check suite(s) queued with no check run for over 5 minutes on head ${sha:0:8}: ${stuck}. GitHub can neither cancel nor re-run a run that never started; give the PR a new head: gh pr update-branch ${pr}"
+        echo "BLOCK: check suite(s) queued with no check run for over 5 minutes on head ${sha:0:8}: ${stuck}. GitHub can neither cancel nor re-run a run that never started; give the PR a new head: gh pr update-branch ${pr} (no effect when the branch is already up to date with its base; then only its next commit clears this)"
     fi
     return 0
 }

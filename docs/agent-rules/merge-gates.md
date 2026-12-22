@@ -106,7 +106,7 @@ Ship-loop: this is pause-exception (6) material when the helper exits 2 (cannot 
 
 | Code | Meaning | `AskUserQuestion` options |
 |---|---|---|
-| 1 | Gates still blocked at MAX_POLLS | "Skip gates and merge anyway" / "Keep waiting (extend poll)" / "Abandon" |
+| 1 | Gates still blocked at MAX_POLLS, or at once when the checkout's own gate scripts are stale (`BLOCK: not polling again`) | "Skip gates and merge anyway" / "Keep waiting (extend poll)" / "Abandon". For a stale checkout: refresh it and poll again; neither waiting nor skipping is an answer |
 | 2 | Wall-clock timeout (≥`MERGE_GATES_TIMEOUT_SECONDS`) | "Skip gates and merge anyway" / "Keep waiting" / "Abandon" |
 | 3 | `gh` API failed 3 consecutive polls | "Retry now" / "Skip gates and merge anyway" / "Abandon" |
 | 4 | PR `CLOSED` or `MERGED` externally | "Abandon (PR no longer mergeable)" — no skip option |
@@ -311,7 +311,7 @@ lists the head's GitHub Actions suites and prints the command for each:
 |---|---|---|
 | `completed` / `cancelled`, a later attempt green under the same name | #2483 | `gh run rerun <run-id>`, one at a time |
 | `completed` / `cancelled` with zero check runs (cancelled before any job started) | #2402 | the same |
-| `queued` with zero check runs, 5+ minutes old | #2401, #2408, #2412 | `gh pr update-branch <pr>`: GitHub refuses to cancel or re-run it |
+| `queued` with zero check runs, 5+ minutes old | #2401, #2408, #2412 | `gh pr update-branch <pr>`: GitHub refuses to cancel or re-run it. It does nothing when the branch is already up to date with its base; then only the branch's next commit clears it |
 
 By hand:
 
