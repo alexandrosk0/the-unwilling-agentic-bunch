@@ -336,6 +336,24 @@ claim_on_feature_then_detach() { # $1 = LOCK_BRANCH recorded by the claim
     [ "$(git -C "$BARE" rev-parse refs/locks/upd-slug)" = "$bad" ]
 }
 
+@test "lock-claim-update: a detached HEAD keeps the recorded owner without tr" {
+    claim_on_feature_then_detach feat/mine
+    mkdir -p "$SANDBOX/no-tr"
+    printf '#!/bin/sh\nexit 127\n' > "$SANDBOX/no-tr/tr"
+    chmod +x "$SANDBOX/no-tr/tr"
+    run bash -c "cd '$CLONE' && PATH='$SANDBOX/no-tr':\"\$PATH\" bash '$SCRIPTS_DIR/lock-claim-update.sh' upd-slug '$SANDBOX/upd-ws.txt'"
+    [ "$status" -eq 0 ]
+    [ "$(remote_branch upd-slug)" = "feat/mine" ]
+}
+
+# A released slug is free for anyone, so the recovery steps must settle the
+# owner branch before they tell the holder to release.
+@test "lock-claim-update: the p4-counter steps name LOCK_BRANCH before the release" {
+    run bash -c "cd '$CLONE' && SMATCHET_LOCK_BACKEND=p4-counter bash '$SCRIPTS_DIR/lock-claim-update.sh' upd-slug '$WS_FILE'"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"BEFORE you release"*"lock-release.sh <slug>"*"LOCK_BRANCH=<owning-branch>"* ]]
+}
+
 @test "lock-claim: a detached HEAD with no LOCK_BRANCH is refused, nothing claimed" {
     git -C "$CLONE" checkout -q --detach
     unset LOCK_BRANCH

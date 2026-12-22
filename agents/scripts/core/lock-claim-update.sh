@@ -54,10 +54,13 @@ lock-claim-update: not supported in the p4-counter backend.
 
 The Perforce backend (lock-claim-p4.sh + lock-release-p4.sh) ships claim
 + release only. To grow an existing lock's write-set, run release then a
-fresh claim:
+fresh claim. Know the owning branch BEFORE you release: the claim refuses a
+detached HEAD (mid-rebase), and a released slug is free for anyone to take.
 
     bash agents/scripts/core/lock-release.sh <slug>
-    bash agents/scripts/core/lock-claim.sh <slug> <new-write-set-file>
+    LOCK_BRANCH=<owning-branch> bash agents/scripts/core/lock-claim.sh <slug> <new-write-set-file>
+
+If the claim fails, fix the cause and re-run only the claim; do not release again.
 
 Backlog: implement lock-claim-update-p4.sh as a follow-up. Filed in
 docs/self-improvement/categories/tooling.md.
@@ -164,7 +167,8 @@ while : ; do
             exit 4
         fi
         branch=$(printf '%s\n' "$prev_claim" \
-            | "$PYBIN" "$HELPER" read-field branch 2>/dev/null | tr -d '\r' || true)
+            | "$PYBIN" "$HELPER" read-field branch 2>/dev/null || true)
+        branch="${branch//$'\r'/}"   # Windows python writes CRLF
         if [ -z "$branch" ] || [ "$branch" = "detached" ]; then
             echo "lock-claim-update: HEAD is detached and $ref records no branch to keep — set LOCK_BRANCH=<branch>; nothing written" >&2
             exit 2
