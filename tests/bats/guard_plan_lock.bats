@@ -129,6 +129,17 @@ run_hook_abs() { # $1 = absolute path
     [ -z "$output" ]
 }
 
+@test "contended + a generated path is ALLOWED, whoever's write set lists it" {
+    reg "$REGDIR" sib1
+    printf '{"plan_locks": {"generated_paths": ["docs/plans/INDEX.md"]}}\n' > "$PROJ/project.config.json"
+    printf 'feat/x\t1781049600\tother\tdocs/plans/INDEX.md\n' >> "$ROWS"
+    run run_hook "docs/plans/INDEX.md"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+    run run_hook "docs/plans/other.md"
+    [[ "$output" == *'"permissionDecision":"deny"'* ]]
+}
+
 @test "branch-key canary: an OTHER-branch lock is NOT my cover -> DENY" {
     reg "$REGDIR" sibling-a
     run run_hook "Source/Core/src/Tracker/Bar.cpp"

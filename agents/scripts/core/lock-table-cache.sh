@@ -41,6 +41,8 @@
 #   LTC_COUNT_TTL      sibling-count cache TTL secs (default 15; 0 = never serve)
 #   LTC_ROWS_OVERRIDE  file of pre-flattened TSV lock rows -> bypass locks-show
 #                      (bats inject synthetic lock tables without the network)
+#   LTC_GENERATED_OVERRIDE  newline-separated generated paths -> bypass the
+#                      project config (set but empty = none)
 #
 # No side effects at source time beyond sourcing session-registry-lib.sh (which
 # only defines functions). Run directly with --selftest to self-verify.
@@ -246,6 +248,39 @@ ltc_lock_rows() {
   return 0
 }
 
+# --- generated paths ---------------------------------------------------------
+# A generated file (the plan index, the rendered lock table) loses nothing to a
+# concurrent change: whoever lands second reruns its generator. So no lock can
+# hold one, or every PR that touches a plan collides with every open plan's
+# lock. The list is project data: `plan_locks.generated_paths` in the project's
+# project.config.json, exact repo-relative paths. An absent key, an unreadable
+# config or no Python means no generated paths, so every path stays lockable.
+#
+# ltc_generated_paths — the list, one path per line, memoised in _LTC_GENERATED
+# for this shell. A caller that then looks paths up in $( ) subshells runs it
+# once first, so each lookup inherits the memo instead of re-reading the config.
+unset _LTC_GENERATED
+ltc_generated_paths() {
+  if [ -n "${LTC_GENERATED_OVERRIDE+x}" ]; then
+    _LTC_GENERATED="$LTC_GENERATED_OVERRIDE"
+  elif [ -z "${_LTC_GENERATED+x}" ]; then
+    _LTC_GENERATED="$("$(_ltc_pybin)" "$_LTC_DIR/_lock-json.py" generated-paths "$(_ltc_proj)/project.config.json" 2>/dev/null)" \
+      || _LTC_GENERATED=""
+  fi
+  printf '%s' "$_LTC_GENERATED"
+}
+ltc_is_generated_path() { # $1 = repo-relative path; rc 0 generated, 1 not
+  local p
+  p="$(_ltc_norm_path "$1")"
+  [ -n "$p" ] || return 1
+  ltc_generated_paths >/dev/null
+  # Whole-line match on the memo. A path holding a newline is never generated:
+  # it could otherwise match two adjacent list entries.
+  case "$p" in *$'\n'*) return 1 ;; esac
+  case $'\n'"$_LTC_GENERATED"$'\n' in *$'\n'"$p"$'\n'*) return 0 ;; esac
+  return 1
+}
+
 # Coverage primitive — the shared exact-path-or-dir-prefix match.
 #   $1 repo-relative path          $2 mode: same|same-slug|other
 #   $3 my branch                   $4 (optional) stale-cutoff epoch
@@ -259,6 +294,8 @@ ltc_lock_rows() {
 # (bias-to-allow; the stale sweep ages it out). A stale-cutoff (B/C) skips locks
 # older than it; Layer A passes none so its own seed always covers (no
 # self-denial of long-running work — the F3 nuance).
+# A generated path (ltc_is_generated_path) is never covered in mode=other,
+# whatever a write set lists, so no layer blocks on one.
 # exit 0 covered | 1 not covered | 2 undetermined (fail-open).
 #   ltc_covering_slug  prints the FIRST covering lock's slug (table order) —
 #                      enough for an allow/deny and a message naming a lock.
@@ -272,6 +309,7 @@ _ltc_cover() { # $1 = first|all, then ltc_covering_slug's arguments
   rows="$(ltc_lock_rows)" || return 2
   path="$(_ltc_norm_path "$path")"
   [ -n "$path" ] || return 1
+  if [ "$mode" = other ] && ltc_is_generated_path "$path"; then return 1; fi
   local br ep slug lp
   while IFS="$(printf '\t')" read -r br ep slug lp; do
     [ -n "$lp" ] || continue
@@ -406,6 +444,10 @@ _ltc_selftest() {
   # staleness cutoff (F3): a cutoff newer than the lock's epoch hides it from "other"
   ltc_covering_slug 'Source/Core/src/Tracker/B.cpp' other develop 9999999999 >/dev/null; rc=$?
   [ "$rc" -eq 1 ] && _t_ok "stale: lock older than cutoff is non-blocking (F3)" || _t_fail "stale: cutoff got rc=$rc"
+
+  # a generated path is never another branch's to hold
+  out="$(LTC_GENERATED_OVERRIDE='Source/Core/src/Tracker/B.cpp' ltc_covering_slug 'Source/Core/src/Tracker/B.cpp' other develop)"; rc=$?
+  { [ "$rc" -eq 1 ] && [ -z "$out" ]; } && _t_ok "other: a generated path is never covered" || _t_fail "other: generated path (rc=$rc out=$out)"
 
   # undetermined -> fail-open signal (rc 2) when the table is unavailable.
   unset LTC_ROWS_OVERRIDE

@@ -453,6 +453,255 @@ planlock_repo_teardown() { rm -rf "$PROJ" 2>/dev/null || true; }
     planlock_repo_teardown
 }
 
+# ---- what the CI entry point relaxes to a WARN: merge-clean overlaps and
+# abandoned locks (against a fixture with a real remote) ----------------------
+
+# $PROJ clones $PROJ/../remote.git: develop has Source/shared.cpp (20 lines);
+# my-feature (checked out) edits line 2 of it. Lock `holder-lock` (feat/holder)
+# claims that file.
+relax_repo() {
+    planlock_repo
+    REMOTE="$PROJ.remote.git"
+    git init -q --bare -b develop "$REMOTE"
+    mkdir -p "$PROJ/Source"
+    seq 1 20 > "$PROJ/Source/shared.cpp"
+    git -C "$PROJ" add -A; git -C "$PROJ" commit -qm shared
+    git -C "$PROJ" remote add origin "$REMOTE"
+    git -C "$PROJ" push -q origin develop
+    git -C "$PROJ" fetch -q origin
+    git -C "$PROJ" checkout -q -b my-feature
+    sed -i.bak 's/^2$/two/' "$PROJ/Source/shared.cpp"; rm -f "$PROJ/Source/shared.cpp.bak"
+    git -C "$PROJ" commit -qam mine
+    printf 'feat/holder\t%s\tholder-lock\tSource/shared.cpp\n' "$(date -u +%s)" > "$ROWS"
+}
+relax_repo_teardown() { rm -rf "$REMOTE"; planlock_repo_teardown; }
+# Push feat/holder = develop + one commit made by running $1 in its tree.
+push_holder() {
+    git -C "$PROJ" checkout -q -b feat/holder develop
+    ( cd "$PROJ" && eval "$1" && git add -A && git commit -qm holder ) || return 1
+    git -C "$PROJ" push -q origin feat/holder
+    git -C "$PROJ" checkout -q my-feature
+    git -C "$PROJ" branch -qD feat/holder
+    git -C "$PROJ" update-ref -d refs/remotes/origin/feat/holder
+}
+run_gate() { # env assignments as args; PR_BODY, when set, is the event's PR body
+    local ev="$PROJ/.git/event.json"
+    rm -f "$ev"
+    [ -z "${PR_BODY+x}" ] || jq -n --arg b "$PR_BODY" '{pull_request: {body: $b}}' > "$ev"
+    run bash -c 'cd "$1" && shift && exec env GITHUB_EVENT_PATH=.git/event.json PLAN_LOCK_BASE_REF=develop PLAN_LOCK_HEAD_REF=my-feature "$@"' _ \
+        "$PROJ" "LTC_ROWS_OVERRIDE=$ROWS" "$@" bash "$GATE"
+}
+
+@test "main: a disjoint edit to a claimed file merges clean -> WARN naming slug, file and both heads, green" {
+    relax_repo
+    push_holder "sed -i.bak 's/^19\$/nineteen/' Source/shared.cpp; rm -f Source/shared.cpp.bak"
+    theirs="$(git -C "$REMOTE" rev-parse feat/holder)"
+    mine="$(git -C "$PROJ" rev-parse HEAD)"
+    run_gate
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"::warning::plan-lock-gate: 1 changed file(s) (Source/shared.cpp) are in the write set of plan-lock 'holder-lock', and merge clean with its branch 'feat/holder' (PR $mine, lock branch $theirs)"* ]]
+    [ "$(grep -c '^::error' <<<"$output")" -eq 0 ]
+    relax_repo_teardown
+}
+
+@test "main: an overlapping hunk in the claimed file stays red" {
+    relax_repo
+    push_holder "sed -i.bak 's/^2\$/zwei/' Source/shared.cpp; rm -f Source/shared.cpp.bak"
+    run_gate
+    [ "$status" -eq 1 ]
+    [[ "$(grep '^::error' <<<"$output" | head -n1)" == "::error::plan-lock-gate: plan-lock-slugs: 1 [holder-lock]"* ]]
+    [ "$(grep -c '^::warning' <<<"$output")" -eq 0 ]
+    relax_repo_teardown
+}
+
+@test "main: a holder that has not changed the claimed file yet keeps it red (its edit is still to come)" {
+    relax_repo
+    push_holder "echo plan > plan.md"
+    run_gate
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"plan-lock-slugs: 1 [holder-lock]"* ]]
+    [[ "$output" == *"has no edit of the file outstanding yet"* ]]
+    relax_repo_teardown
+}
+
+@test "main: a merge=union attribute does not make an overlapping hunk look clean" {
+    relax_repo
+    printf '* merge=union\n' > "$PROJ/.gitattributes"
+    ( cd "$PROJ" && git add -A && git commit -qm attrs )
+    push_holder "printf '* merge=union\n' > .gitattributes; sed -i.bak 's/^2\$/zwei/' Source/shared.cpp; rm -f Source/shared.cpp.bak"
+    run_gate
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"plan-lock-slugs: 1 [holder-lock]"* ]]
+    relax_repo_teardown
+}
+
+@test "main: a holder whose only edit of the file already landed keeps it red" {
+    relax_repo
+    push_holder "sed -i.bak 's/^19\$/nineteen/' Source/shared.cpp; rm -f Source/shared.cpp.bak"
+    # Its edit reaches develop as a squash, and this PR merges develop in.
+    ( cd "$PROJ" && git checkout -q develop && sed -i.bak 's/^19$/nineteen/' Source/shared.cpp && rm -f Source/shared.cpp.bak \
+        && git commit -qam squash && git push -q origin develop && git checkout -q my-feature && git merge -q -m sync develop )
+    run_gate
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"no edit of the file outstanding yet"* ]]
+    relax_repo_teardown
+}
+
+@test "main: a holder stacked on this PR, with no edit of its own, keeps the file red" {
+    relax_repo
+    # develop moves, the holder branches from this PR and merges develop: two merge bases.
+    ( cd "$PROJ" && git checkout -q develop && echo d > d.txt && git add -A && git commit -qm d && git push -q origin develop \
+        && git checkout -q -b feat/holder my-feature && git merge -q -m sync develop && git push -q origin feat/holder \
+        && git checkout -q my-feature && git branch -qD feat/holder && git merge -q -m sync2 develop )
+    run_gate
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"plan-lock-slugs: 1 [holder-lock]"* ]]
+    relax_repo_teardown
+}
+
+@test "decide: a sort that fails before the relax pass keeps the collision red" {
+    run bash -c ". '$LIB' >/dev/null 2>&1; . '$GATE' >/dev/null 2>&1
+        ltc_covering_slugs() { echo otherslug; }
+        _PLG_PR_COMMIT=deadbeef; sort() { return 1; }
+        printf 'Source/Core/src/Sync/Foo.cpp\n' | plan_lock_gate_decide my-feature"
+    [ "$status" -eq 1 ]
+}
+
+@test "main: a relaxed overlap lists its files in the job summary" {
+    relax_repo
+    push_holder "sed -i.bak 's/^19\$/nineteen/' Source/shared.cpp; rm -f Source/shared.cpp.bak"
+    run_gate GITHUB_STEP_SUMMARY=.git/sum.md
+    [ "$status" -eq 0 ]
+    grep -qxF '### plan-lock `holder-lock`: overlaps that do not block' "$PROJ/.git/sum.md"
+    grep -qxF -- '- `Source/shared.cpp`' "$PROJ/.git/sum.md"
+    relax_repo_teardown
+}
+
+@test "main: the merge test judges per file: a conflict elsewhere keeps only its own file red" {
+    relax_repo
+    ( cd "$PROJ" && echo mine > Source/other.cpp && git add -A && git commit -qm other )
+    printf 'feat/holder\t%s\tholder-lock\tSource/other.cpp\n' "$(date -u +%s)" >> "$ROWS"
+    push_holder "sed -i.bak 's/^19\$/nineteen/' Source/shared.cpp; rm -f Source/shared.cpp.bak; echo theirs > Source/other.cpp"
+    run_gate
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"::warning::plan-lock-gate: 1 changed file(s) (Source/shared.cpp) are"* ]]
+    [[ "$output" == *"::error::plan-lock-gate: 1 changed file(s) (Source/other.cpp) — each overlaps"* ]]
+    relax_repo_teardown
+}
+
+@test "main: a claimed file this PR renamed, with the holder's edit in conflict, is not excused under its old name" {
+    relax_repo
+    ( cd "$PROJ" && git mv Source/shared.cpp Source/moved.cpp && git commit -qm move )
+    push_holder "sed -i.bak 's/^2\$/zwei/' Source/shared.cpp; rm -f Source/shared.cpp.bak"
+    run_gate
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"::error::plan-lock-gate: 1 changed file(s) (Source/shared.cpp) — each overlaps"* ]]
+    relax_repo_teardown
+}
+
+@test "main: a lock whose branch is not on the remote blocks while fresh, warns past the grace period" {
+    relax_repo
+    run_gate
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"plan-lock-slugs: 1 [holder-lock]"* ]]
+    [[ "$output" == *"not on the remote yet"* ]]
+    printf 'feat/holder\t%s\tholder-lock\tSource/shared.cpp\n' "$(( $(date -u +%s) - 25 * 3600 ))" > "$ROWS"
+    run_gate
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"::warning::plan-lock-gate: plan-lock 'holder-lock' covers 1 changed file(s) (Source/shared.cpp), but its branch 'feat/holder' is not on the remote and the lock was last claimed 25 h ago"* ]]
+    # The grace period is a knob, and a malformed one is the default.
+    run_gate PLAN_LOCK_ABSENT_GRACE_SECS=360000
+    [ "$status" -eq 1 ]
+    run_gate PLAN_LOCK_ABSENT_GRACE_SECS=soon
+    [ "$status" -eq 0 ]
+    relax_repo_teardown
+}
+
+@test "main: a remote that does not answer never reads as an absent branch (stays red)" {
+    relax_repo
+    printf 'feat/holder\t%s\tholder-lock\tSource/shared.cpp\n' "$(( $(date -u +%s) - 48 * 3600 ))" > "$ROWS"
+    git -C "$PROJ" remote set-url origin "$PROJ/no-such-remote.git"
+    run_gate
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"the remote did not answer"* ]]
+    relax_repo_teardown
+}
+
+@test "decide: a sourced caller (no PR commit) relaxes nothing, even past the grace period" {
+    printf 'feat/holder\t%s\tholder-lock\tSource/shared.cpp\n' "$(( $(date -u +%s) - 48 * 3600 ))" > "$ROWS"
+    run run_decide my-feature "Source/shared.cpp"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"plan-lock-slugs: 1 [holder-lock]"* ]]
+}
+
+@test "main: a live lock of this PR's own branch with no body marker is a WARN, never a red" {
+    relax_repo
+    printf 'my-feature\t%s\tmy-lock\tSource/shared.cpp\n' "$(date -u +%s)" > "$ROWS"
+    PR_BODY="## Intent" run_gate
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"::warning::plan-lock-gate: this PR's branch holds plan-lock(s) my-lock, but the PR body has no bare 'lock-slug: <slug>' line"* ]]
+    # A commented-out marker releases nothing, so it does not count.
+    PR_BODY="<!-- lock-slug: my-lock -->" run_gate
+    [[ "$output" == *"::warning::"* ]]
+    PR_BODY=$'x\r\nlock-slug: my-lock\r\n' run_gate
+    [ "$status" -eq 0 ]
+    [ "$(grep -c '^::warning' <<<"$output")" -eq 0 ]
+    PR_BODY=$'x\nholds-lock: my-lock' run_gate
+    [ "$(grep -c '^::warning' <<<"$output")" -eq 0 ]
+    # No body passed (not a PR run), and a branch that holds nothing: silent.
+    run_gate
+    [ "$(grep -c '^::warning' <<<"$output")" -eq 0 ]
+    printf 'feat/holder\t%s\tholder-lock\tSource/free.cpp\n' "$(date -u +%s)" > "$ROWS"
+    PR_BODY="## Intent" run_gate
+    [ "$status" -eq 0 ]
+    [ "$(grep -c '^::warning' <<<"$output")" -eq 0 ]
+    relax_repo_teardown
+}
+
+# ---- generated paths: no lock can hold one ----------------------------------
+
+@test "main: a lock claiming a generated path does not red a PR that regenerates it; a real overlap still does" {
+    planlock_repo
+    printf '{"plan_locks": {"generated_paths": ["docs/plans/INDEX.md"]}}\n' > "$PROJ/project.config.json"
+    git -C "$PROJ" add -A; git -C "$PROJ" commit -qm config
+    git -C "$PROJ" update-ref refs/remotes/origin/develop develop
+    local t; t="$(date -u +%s)"
+    {
+        printf 'feat/other\t%s\tplan-lock-a\tdocs/plans/INDEX.md\n' "$t"
+        printf 'feat/other\t%s\tplan-lock-b\tdocs/plans/\n' "$t"
+    } > "$ROWS"
+    ( cd "$PROJ" && git checkout -q -b my-feature && mkdir -p docs/plans \
+        && echo x > docs/plans/INDEX.md && git add -A && git commit -qm index )
+    run bash -c "cd '$PROJ' && SMATCHET_PROJECT_ROOT_OVERRIDE=1 AGENT_LAYER_ROOT='$REPO_ROOT' PROJECT_ROOT='$PROJ' PLAN_LOCK_BASE_REF=develop PLAN_LOCK_HEAD_REF=my-feature LTC_ROWS_OVERRIDE='$ROWS' bash '$GATE'"
+    [ "$status" -eq 0 ]
+    [ "$(grep -c '^::' <<<"$output")" -eq 0 ]
+    ( cd "$PROJ" && echo y > docs/plans/real.md && git add -A && git commit -qm real )
+    run bash -c "cd '$PROJ' && SMATCHET_PROJECT_ROOT_OVERRIDE=1 AGENT_LAYER_ROOT='$REPO_ROOT' PROJECT_ROOT='$PROJ' PLAN_LOCK_BASE_REF=develop PLAN_LOCK_HEAD_REF=my-feature LTC_ROWS_OVERRIDE='$ROWS' bash '$GATE'"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"plan-lock-slugs: 1 [plan-lock-b]"* ]]
+    [[ "$output" == *"(docs/plans/real.md)"* ]]
+    planlock_repo_teardown
+}
+
+@test "ltc_is_generated_path: exact entries only; a missing, malformed or keyless config lists none" {
+    local d; d="$BATS_TEST_TMPDIR"
+    is_gen() { LTC_PROJ="$d" bash -c '. "$1" >/dev/null 2>&1; ltc_is_generated_path "$2"' _ "$LIB" "$1"; }
+    run is_gen docs/INDEX.md; [ "$status" -eq 1 ]
+    printf '{"plan_locks": {"generated_paths": ["docs/INDEX.md", "docs/t.md"]}}\n' > "$d/project.config.json"
+    run is_gen docs/INDEX.md; [ "$status" -eq 0 ]
+    run is_gen ./docs/t.md; [ "$status" -eq 0 ]
+    run is_gen docs/INDEX.md.bak; [ "$status" -eq 1 ]
+    run is_gen docs/; [ "$status" -eq 1 ]
+    run is_gen $'docs/INDEX.md\ndocs/t.md'; [ "$status" -eq 1 ]
+    run is_gen 'docs/*'; [ "$status" -eq 1 ]
+    printf '{"plan_locks": {"generated_paths": "docs/INDEX.md"}}\n' > "$d/project.config.json"
+    run is_gen docs/INDEX.md; [ "$status" -eq 1 ]
+    printf '{"plan_locks"' > "$d/project.config.json"
+    run is_gen docs/INDEX.md; [ "$status" -eq 1 ]
+    printf '{}' > "$d/project.config.json"
+    run is_gen docs/INDEX.md; [ "$status" -eq 1 ]
+}
+
 # ---- _lock-json.py encoding: lock paths stay UTF-8 bytes whatever the
 # interpreter's default encoding (Windows: the ANSI code page) ---------------
 
