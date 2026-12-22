@@ -26,7 +26,8 @@
 # API
 #   ra_marker_path                       -> absolute path of the .review-ack marker
 #   ra_resolve_python                    -> prints a WORKING python, or empty + rc 1
-#   ra_fingerprint <mode> [base_ref]     -> sha256 of the mode's first-party C++ diff
+#   ra_fingerprint <mode> [base_ref]     -> sha256 of the mode's first-party C++ +
+#                                           review-enforcement-surface diff
 #   ra_changed_lines <mode> [base_ref]   -> added+deleted first-party C++ line count
 #   ra_strict_hit <mode> [base_ref]      -> prints the first strict-zone path hit (or empty)
 #   ra_is_substantive <mode> [base_ref]  -> rc 0 when the diff requires a review
@@ -37,6 +38,8 @@
 #   ra_verdict_from_json <aggregate.json> -> verdict fields from a sidecar result
 #   ra_findings_path                     -> absolute path of the .review-findings.json artifact
 #   ra_findings_fingerprint              -> the artifact's "fingerprint" field, or empty + rc 1
+#   ra_findings_criteria_skipped         -> the artifact's skipped review criteria, one per
+#                                           line; rc 1 when it carries no such field
 #   ra_touches_enforcement_surface <mode> [base_ref] -> prints the first changed gate/hook
 #                                           script path; rc 0 when there is one (advisory)
 #   ra_enforcement_fingerprint <mode> [base_ref] -> sha256 of that surface's diff
@@ -64,9 +67,11 @@
 #   blocks forever).
 # ----------------------------------------------------------------------------
 
-# The C++ trees whose diff content the fingerprint covers. Every gate primitive
-# below reads this array. The host's scripts/dev/pre-ship.sh formats
-# the same trees.
+# The C++ trees. They decide whether a diff needs a review at all (line count,
+# strict zones), and the fingerprint covers their diff together with
+# RA_ENFORCEMENT_GLOBS below. A host whose scripts/dev/pre-ship.sh keeps its own
+# list of clang-format targets, instead of reading this array, has to keep that
+# list in sync.
 #
 # Git pathspecs: `*` also matches `/`, so each entry covers its whole subtree.
 # Unreal plugins are covered only under <plugin>/Source/**. Their
@@ -92,9 +97,10 @@ RA_CPP_GLOBS=(
 # A diff touching ONLY these is never substantive under the C++-only test above,
 # so the scripts that enforce review could rewrite themselves with a hand-written
 # `n/a` verdict (process 2026-09-14 review-gate-substantive-check-is-cpp-only).
-# Deliberately a SEPARATE set, not part of RA_CPP_GLOBS: that set drives
-# ra_fingerprint and the staged pre-commit gate, which stay unchanged while this
-# trigger runs WARN-first (pre-ship advisory only) through its calibration window.
+# Deliberately a SEPARATE set, not part of RA_CPP_GLOBS: that set decides whether a
+# diff is substantive, and this one does not (its own trigger is WARN-first, a
+# pre-ship advisory). ra_fingerprint covers both, so an edit here after a C++ review
+# makes that review's ack stale.
 # In CI it is enforced separately: check-pr-intent.sh --independent-review requires
 # a PR touching this set to record an `independent-review:` line naming a reviewer
 # other than the author (.github/workflows/independent-review.yml).
@@ -216,7 +222,10 @@ _ra_branch_base() {
 }
 
 # ra_fingerprint <mode> [base_ref] — hash the diff CONTENT (not just the file list)
-# so any change, including a clang-format reflow, re-arms the gate.
+# so any change, including a clang-format reflow, re-arms the gate. The enforcement
+# surface is hashed too: a review also read the gate scripts, workflows and layer
+# pointer in the diff, and an edit to one of them afterwards was not reviewed
+# (Smatchet#2389). Docs outside both sets are not pinned.
 ra_fingerprint() {
     local mode="$1" base="${2:-origin/develop}"
     {
@@ -225,6 +234,7 @@ ra_fingerprint() {
         else
             git diff "$(_ra_branch_base "$base")" -- "${RA_CPP_GLOBS[@]}" 2>/dev/null || true
         fi
+        _ra_enforcement_diff "$mode" "$base"
     } | sha256sum | cut -d' ' -f1
 }
 
@@ -312,14 +322,22 @@ ra_is_substantive() {
 }
 
 # _ra_enforcement_diff <mode> <base_ref> [git-diff-args...] — the mode's git diff
-# over RA_ENFORCEMENT_GLOBS, with any extra args (e.g. --name-only).
+# over RA_ENFORCEMENT_GLOBS, with any extra args (e.g. --name-only). The layer
+# pointer is read from the index in both modes: it is what the branch commits. The
+# mount's own checkout is not part of this repo's diff, and `git submodule update`,
+# or an edit inside the mount, must not change the answer.
 _ra_enforcement_diff() {
     local mode="$1" base="$2"
     shift 2
     if [ "$mode" = "staged" ]; then
         git diff --cached "$@" -- "${RA_ENFORCEMENT_GLOBS[@]}" 2>/dev/null || true
     else
-        git diff "$@" "$(_ra_branch_base "$base")" -- "${RA_ENFORCEMENT_GLOBS[@]}" 2>/dev/null || true
+        local mb g
+        local -a files=()
+        mb="$(_ra_branch_base "$base")"
+        for g in "${RA_ENFORCEMENT_GLOBS[@]}"; do [ "$g" = agent-layer ] || files+=("$g"); done
+        git diff "$@" "$mb" -- "${files[@]}" 2>/dev/null || true
+        git diff --cached "$@" "$mb" -- agent-layer 2>/dev/null || true
     fi
 }
 
@@ -486,4 +504,29 @@ ra_findings_fingerprint() {
         head -n 1 | grep -oE '[0-9a-f]{64}' || true)"
     [ -n "$fp" ] || return 1
     printf '%s\n' "$fp"
+}
+
+# ra_findings_criteria_skipped — the "criteria_skipped" list of .review-findings.json,
+# one criterion per line, nothing when it is empty; rc 1 when the file or the field is
+# absent (an artifact written before the field existed). A field that is not a list of
+# strings, or that appears twice, prints one "unreadable" line, and a blank name prints
+# "(unnamed criterion)", so a caller that refuses a non-empty answer
+# also refuses that. Same no-parser reasoning as ra_findings_fingerprint: the key is
+# matched with its own quotes, which an escaped mention inside a finding text lacks.
+ra_findings_criteria_skipped() {
+    local path flat list
+    path="$(ra_findings_path)"
+    [ -n "$path" ] && [ -r "$path" ] || return 1
+    flat="$(tr '\r\n\t' '   ' < "$path")"
+    local keys
+    keys="$(grep -oE '(^|[^\\])"criteria_skipped" *:' <<< "$flat" | wc -l)" || keys=0
+    [ "$keys" -gt 0 ] || return 1
+    list="$(grep -oE '(^|[^\\])"criteria_skipped" *: *\[ *("([^"\\]|\\.)*" *(, *"([^"\\]|\\.)*" *)*)?\]' <<< "$flat" | head -n 1 || true)"
+    if [ -z "$list" ] || [ "$keys" -gt 1 ]; then
+        printf '%s\n' "(criteria_skipped is not one list of strings: unreadable)"
+        return 0
+    fi
+    # Drop the key, then print each quoted string without its quotes.
+    list="${list#*\[}"
+    grep -oE '"([^"\\]|\\.)*"' <<< "$list" | sed 's/^"//; s/"$//; s/^ *$/(unnamed criterion)/' || true
 }

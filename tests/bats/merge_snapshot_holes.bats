@@ -218,6 +218,77 @@ JSON
     [[ "$output" != *"PR #2310"* ]]
 }
 
+# stranded_host — a host repo whose origin/develop ledger holds #1, and a linked worktree
+# ($HOLES_DATA/wt) whose uncommitted ledger adds #2 and a half-written line.
+stranded_host() {
+    HOST="$HOLES_DATA/host"
+    local l=docs/self-improvement/merge-snapshots.jsonl
+    git init -q -b develop "$HOST"
+    git -C "$HOST" config user.email t@t
+    git -C "$HOST" config user.name t
+    mkdir -p "$HOST/docs/self-improvement"
+    echo '{"pr":1,"mergeCommit":"aaa1"}' > "$HOST/$l"
+    git -C "$HOST" add -A
+    git -C "$HOST" commit -qm base
+    git -C "$HOST" update-ref refs/remotes/origin/develop HEAD
+    git -C "$HOST" worktree add -q -b feat "$HOLES_DATA/wt"
+    WT_LEDGER="$HOLES_DATA/wt/$l"
+    printf '%s\n' '{"pr":2,"mer' '{"pr":2,"mergeCommit":"bbb2"}' >> "$WT_LEDGER"
+    unset MERGE_SNAPSHOT_LEDGER
+    export PROJECT_ROOT="$HOST" SMATCHET_PROJECT_ROOT_OVERRIDE=1
+}
+
+@test "a row only a worktree's uncommitted ledger holds is reported as stranded, without the network" {
+    stranded_host
+    STUB_GH_FAIL=1 run bash "$SCRIPT" --nudge
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"merge-snapshot rows not on develop (1)"* ]]
+    [[ "$output" == *"PR #2 (bbb2) — row only in "*"/wt/docs/self-improvement/merge-snapshots.jsonl"* ]]
+    [[ "$output" != *"PR #1 "* ]]
+}
+
+@test "one malformed row on develop does not hide the stranded ones" {
+    stranded_host
+    printf '%s\n' '{"pr":7,"bad' >> "$HOST/docs/self-improvement/merge-snapshots.jsonl"
+    git -C "$HOST" commit -qam bad
+    git -C "$HOST" update-ref refs/remotes/origin/develop HEAD
+    run bash "$SCRIPT" --stranded "$HOST"
+    [ "$status" -eq 0 ]
+    run bash "$SCRIPT" --stranded "$HOLES_DATA/wt"
+    [ "$status" -eq 3 ]
+}
+
+@test "--stranded <worktree>: exit 3 when it holds a stranded row, 0 when it does not, 4 when unknown" {
+    stranded_host
+    run bash "$SCRIPT" --stranded "$HOLES_DATA/wt"
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"PR #2 (bbb2)"* ]]
+    run bash "$SCRIPT" --stranded "$HOST"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+    # A relative path, a subdirectory and the ledger seam still read that worktree.
+    cd "$HOLES_DATA/wt/docs"
+    run bash "$SCRIPT" --stranded .
+    [ "$status" -eq 3 ]
+    MERGE_SNAPSHOT_LEDGER="$HOST/x" run bash "$SCRIPT" --stranded ..
+    [ "$status" -eq 3 ]
+    # A row it cannot read, or a path that is no worktree, is unknown and never "none".
+    sed -i.bak '/bbb2/d' "$WT_LEDGER"
+    run bash "$SCRIPT" --stranded "$HOLES_DATA/wt"
+    [ "$status" -eq 4 ]
+    [[ "$output" == *"does not parse"* ]]
+    run bash "$SCRIPT" --stranded "$HOLES_DATA/absent"
+    [ "$status" -eq 4 ]
+    git -C "$HOST" update-ref -d refs/remotes/origin/develop
+    # Nothing to lose in a worktree without a ledger, whatever develop holds.
+    mv "$WT_LEDGER" "$WT_LEDGER.off"
+    run bash "$SCRIPT" --stranded "$HOLES_DATA/wt"
+    [ "$status" -eq 0 ]
+    mv "$WT_LEDGER.off" "$WT_LEDGER"
+    run bash "$SCRIPT" --stranded "$HOLES_DATA/wt"
+    [ "$status" -eq 4 ]
+}
+
 @test "the SessionStart template wires --nudge" {
     # The template launches SessionStart scripts through layer-run.sh: `layer-run.sh" agents/scripts/core/<script> --nudge`.
     grep -q 'agents/scripts/core/merge-snapshot-holes.sh --nudge' "$REPO_ROOT/docs/harness/claude-code/settings.json.tmpl"

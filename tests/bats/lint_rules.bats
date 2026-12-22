@@ -1082,6 +1082,21 @@ _resolve_py() {
     [[ "$output" == *$'deviation-cohort\t2099-01-01\t3 markers'* ]]
 }
 
+@test "deviation-undated names an ADDED marker whose revisit is neither a date nor never" {
+    tmp="$(mktemp -d)"
+    ( cd "$tmp" && git init -q && git config user.email t@t && git config user.name t ) >/dev/null
+    mkdir -p "$tmp/Source/Core/src"
+    m() { printf '// SMATCHET_DEVIATION(rule=duplication; reason=r; owner=o; revisit=%s)\nint %s = 0;\n' "$1" "$2"; }
+    m "when the old builder lands" old > "$tmp/Source/Core/src/Old.cpp"
+    ( cd "$tmp" && git add -A && git commit -qm base && git branch develop ) >/dev/null
+    { m "when a shared builder lands" a; m 2099-01-01 b; m 2099-Q2 c; m never d; m 2099-1-1 e; } > "$tmp/Source/Core/src/New.cpp"
+    ( cd "$tmp" && git add -A && git commit -qm new ) >/dev/null
+    run bash -c "cd '$tmp' && source '$REPO_ROOT/agents/scripts/project/lint-rules.d/00-common.sh' && source '$REPO_ROOT/agents/scripts/project/lint-rules.d/10-line-rules.sh' && deviation_undated_hits develop"
+    rm -rf "$tmp"
+    [ "$status" -eq 0 ]
+    [ "$output" = $'deviation-undated\tSource/Core/src/New.cpp\trevisit=when a shared builder lands' ]
+}
+
 # ---------- known-good ----------
 
 @test "known-good fixture produces no findings" {

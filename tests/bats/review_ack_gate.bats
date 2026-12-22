@@ -324,7 +324,7 @@ staged_fp() {
 # ---- enforcement-surface advisory trigger (WARN-first, process 2026-09-14) ----
 # ra_touches_enforcement_surface flags a diff to the gate/hook scripts themselves,
 # which the C++-only substantive test never sees. It is a SEPARATE glob set: the
-# staged commit gate (RA_CPP_GLOBS / ra_fingerprint) must stay N/A for it.
+# staged commit gate (ra_is_substantive, C++ only) must stay N/A for it.
 
 @test "ra_touches_enforcement_surface flags a staged gate-script edit; the commit gate stays N/A" {
     printf '#!/usr/bin/env bash\nexit 0\n' > "$REPO_TMP/scripts/git-hooks/extra-gate.sh"

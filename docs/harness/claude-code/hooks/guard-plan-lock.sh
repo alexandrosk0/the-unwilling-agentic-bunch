@@ -622,7 +622,7 @@ fi
 claim_sha=""
 printf '%s\n' "$rel" >"$ws" || fail_open "could not write the write-set file"
 out="$(LOCK_BRANCH="$mybr" LOCK_NOTES="auto-claimed by the guard-plan-lock.sh edit hook" LOCK_REMOTE="$remote" \
-  LOCK_RETRY_MAX=1 run_bounded bash "$_claim" "$aslug" "$ws" 2>&1)"; rc=$?
+  LOCK_PR_OVERLAP=off LOCK_RETRY_MAX=1 run_bounded bash "$_claim" "$aslug" "$ws" 2>&1)"; rc=$?
 case "$rc" in
   0)
     claim_sha="$(printf '%s\n' "$out" | sed -n 's/.* claimed at \([0-9a-f]\{40,64\}\) (owner=.*/\1/p' | tail -n 1)"

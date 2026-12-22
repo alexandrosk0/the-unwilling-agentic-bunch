@@ -61,9 +61,12 @@ run_decide() { # $1 = head ref, $2 = newline-separated changed paths
 }
 
 @test "decide: an empty/detached lock branch is unattributable (non-blocking)" {
-    printf '\t%s\tnobr\tSource/Core/src/Sync/Foo.cpp\n' "$(date -u +%s)" > "$ROWS"
-    run run_decide my-feature "Source/Core/src/Sync/Foo.cpp"
-    [ "$status" -eq 0 ]
+    # "detached" is the literal lock-claim.sh used to record from a detached HEAD.
+    for br in '' detached; do
+        printf '%s\t%s\tnobr\tSource/Core/src/Sync/Foo.cpp\n' "$br" "$(date -u +%s)" > "$ROWS"
+        run run_decide my-feature "Source/Core/src/Sync/Foo.cpp"
+        [ "$status" -eq 0 ]
+    done
 }
 
 @test "decide: an UNDETERMINED lock table (rc=2) FAILS CLOSED (hard-net contract)" {
