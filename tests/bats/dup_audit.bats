@@ -250,3 +250,71 @@ PY
     [[ "$output" == *"Source/Core/src/Tracker/A.cpp:3"* ]]
     [[ "$output" != *"Source/Core/src/Tracker/A.cpp:1"* ]]
 }
+
+# ---------- marker separated from the clone by comment lines (tooling 2026-11-27) ----------
+
+@test "--diff: a whole marker above a // clang-format on line still suppresses; code in between does not" {
+    repo="$BATS_TEST_TMPDIR/sep"
+    _mk_repo "$repo"
+    _block clone v > "$repo/Source/Core/src/Tracker/B.cpp"
+    marker="// SMATCHET_DEVIATION(rule=duplication; reason=r; owner=t; revisit=never)"
+    cd "$repo"
+    { echo "struct Preamble { int a; double b; char c; };"; echo "$marker"; echo "// clang-format on"; _block clone v; } > Source/Core/src/Tracker/A.cpp
+    run "$PY" "$AUD" --diff HEAD
+    [ "$status" -eq 0 ]
+    { echo "$marker"; echo "struct Preamble { int a; double b; char c; };"; echo "// clang-format on"; _block clone v; } > Source/Core/src/Tracker/A.cpp
+    run "$PY" "$AUD" --diff HEAD
+    [ "$status" -eq 1 ]
+}
+
+# ---------- base side read only for changed files; phases announced (tooling 2026-12-08) ----------
+
+# git_shim <dir> — a `git` that logs its subcommand, first on PATH.
+git_shim() {
+    mkdir -p "$1"
+    printf '#!/usr/bin/env bash\necho "$1" >> "%s/log"\nexec "%s" "$@"\n' "$1" "$(command -v git)" > "$1/git"
+    chmod +x "$1/git"
+}
+
+@test "--diff reads one base file per CHANGED file, not one per file (both audits)" {
+    repo="$BATS_TEST_TMPDIR/reads"
+    _mk_repo "$repo"
+    cd "$repo"
+    for i in 1 2 3 4 5 6; do echo "int f$i() { return $i; }" > "Source/Core/src/Tracker/F$i.cpp"; done
+    git add -A && git commit -qm files
+    echo "int g() { return 0; }" >> Source/Core/src/Tracker/F1.cpp
+    git_shim "$BATS_TEST_TMPDIR/shim"
+    for audit in dup_audit.py function_size_audit.py; do
+        : > "$BATS_TEST_TMPDIR/shim/log"
+        PATH="$BATS_TEST_TMPDIR/shim:$PATH" run "$PY" "$REPO_ROOT/agents/scripts/core/$audit" --diff HEAD
+        [ "$status" -eq 0 ]
+        [ "$(grep -cx show "$BATS_TEST_TMPDIR/shim/log")" -eq 1 ]
+    done
+}
+
+@test "a run over its time budget names the phase it is in; budget 0 names every phase" {
+    run "$PY" - "$REPO_ROOT/agents/scripts/core" <<'EOF'
+import os, sys, time
+sys.path.insert(0, sys.argv[1])
+os.environ["SMATCHET_AUDIT_BUDGET_SECS"] = "0.05"
+import audit_delta
+with audit_delta.PhaseWatch("tool") as w:
+    w.phase("slow part")
+    time.sleep(0.5)
+for bad in ("nan", "inf", "-1", "x"):
+    os.environ["SMATCHET_AUDIT_BUDGET_SECS"] = bad
+    with audit_delta.PhaseWatch("bad"):
+        pass
+EOF
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"tool: still running after "*"phase: slow part"* ]]
+    [[ "$output" != *"bad:"* ]]
+    repo="$BATS_TEST_TMPDIR/phase"
+    _mk_repo "$repo"
+    cd "$repo"
+    for audit in dup_audit function_size_audit; do
+        SMATCHET_AUDIT_BUDGET_SECS=0 run "$PY" "$REPO_ROOT/agents/scripts/core/$audit.py" --diff HEAD
+        [ "$status" -eq 0 ]
+        [[ "$output" == *"$audit: phase: reading the base tree"* ]]
+    done
+}
