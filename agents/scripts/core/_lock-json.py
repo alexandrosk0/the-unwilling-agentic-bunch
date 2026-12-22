@@ -4,7 +4,13 @@
 Subcommands:
   build-claim   — emit a claim.json on stdout from environment + WS_FILE.
                   Env: SLUG (required), WS_FILE (required), OWNER, BRANCH,
-                  PLAN, STARTED, UPDATED, NOTES.
+                  PLAN, STARTED, UPDATED, NOTES. The write set is cleaned
+                  first (clean_write_set), each change named on stderr;
+                  generated paths come from the project.config.json at the
+                  top of the current checkout.
+  generated-paths — print `plan_locks.generated_paths` of the given
+                  project.config.json, one per line. Usage:
+                  generated-paths <config>. Exits 1 when it is unreadable.
   read-field    — read a JSON object from stdin, print one field's value.
                   Usage: read-field <field>
   latest-ts     — read a claim.json from stdin, print
@@ -37,6 +43,8 @@ from __future__ import print_function
 import datetime
 import json
 import os
+import re
+import subprocess
 import sys
 
 # Windows text-mode stdout maps every "\n" to "\r\n", and the trailing CR of a
@@ -73,6 +81,74 @@ def _utc_now_z():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def generated_paths(config_path):
+    """`plan_locks.generated_paths` of a project config, as a list of paths.
+
+    An absent key is an empty list. Raises OSError / ValueError when the file
+    cannot be read or parsed, or the value is not a list of one-line strings.
+    """
+    with open(config_path, encoding=_IO_ENCODING, errors=_IO_ERRORS) as f:
+        config = json.load(f)
+    section = config.get("plan_locks") if isinstance(config, dict) else None
+    paths = section.get("generated_paths", []) if isinstance(section, dict) else []
+    if not isinstance(paths, list) or not all(
+        isinstance(p, str) and p.strip() and "\n" not in p for p in paths
+    ):
+        raise ValueError("plan_locks.generated_paths is not a list of paths")
+    return paths
+
+
+def _checkout_generated_paths():
+    """The current checkout's generated paths; none when they cannot be read."""
+    try:
+        top = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
+        ).stdout.decode(_IO_ENCODING, _IO_ERRORS).rstrip("\r\n")
+        return generated_paths(os.path.join(top, "project.config.json"))
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        return []
+
+
+# A session's linked worktree lives inside the main checkout. A path spelled
+# through it (".claude/worktrees/<id>/Source/a.cpp") matches no repo path.
+_WORKTREE_PREFIX = re.compile(r"^(?:\./)?\.claude/worktrees/[^/]+(?:/|$)")
+
+
+def clean_write_set(paths, generated):
+    """Return (cleaned paths, notes) for a claim's write set.
+
+    A linked-worktree prefix is stripped, a generated path is dropped (no lock
+    can hold one, see ltc_is_generated_path in lock-table-cache.sh), and a
+    repeat is folded into its first occurrence, order kept.
+    """
+    kept, notes, seen = [], [], set()
+    generated = set(generated)
+    for path in paths:
+        slashed = path.replace("\\", "/")
+        match = _WORKTREE_PREFIX.match(slashed)
+        if match:
+            rest = slashed[match.end():]
+            notes.append(
+                "'%s' is a linked-worktree path; claiming '%s'" % (path, rest)
+                if rest
+                else "'%s' is a whole linked worktree; dropped" % path
+            )
+            path = slashed = rest
+        if not path:
+            continue
+        if slashed.startswith("./"):
+            slashed = slashed[2:]
+        if slashed in generated:
+            notes.append("'%s' is generated, so no lock can hold it; dropped" % path)
+            continue
+        if slashed in seen:
+            continue
+        seen.add(slashed)
+        kept.append(path)
+    return kept, notes
+
+
 def build_claim():
     ws_path = os.environ.get("WS_FILE")
     slug = os.environ.get("SLUG")
@@ -86,6 +162,9 @@ def build_claim():
             if not line or line.startswith("#"):
                 continue
             paths.append(line)
+    paths, notes = clean_write_set(paths, _checkout_generated_paths())
+    for note in notes:
+        print("lock %s: %s" % (slug, note), file=sys.stderr)
     started = os.environ.get("STARTED") or _utc_now_z()
     claim = {
         "schema": "smatchet-plan-lock/1",
@@ -100,6 +179,19 @@ def build_claim():
     }
     json.dump(claim, sys.stdout, separators=(",", ":"), sort_keys=True)
     sys.stdout.write("\n")
+
+
+def print_generated_paths():
+    if len(sys.argv) < 3:
+        print("usage: _lock-json.py generated-paths <config>", file=sys.stderr)
+        sys.exit(2)
+    try:
+        paths = generated_paths(sys.argv[2])
+    except (OSError, ValueError) as err:
+        print("generated-paths: %s" % err, file=sys.stderr)
+        sys.exit(1)
+    for path in paths:
+        sys.stdout.write(path + "\n")
 
 
 def read_field():
@@ -261,13 +353,15 @@ def lock_rows():
 def main():
     if len(sys.argv) < 2:
         print(
-            "usage: _lock-json.py <build-claim|read-field|latest-ts|iso-to-epoch|format-table|format-json|lock-rows>",
+            "usage: _lock-json.py <build-claim|generated-paths|read-field|latest-ts|iso-to-epoch|format-table|format-json|lock-rows>",
             file=sys.stderr,
         )
         sys.exit(2)
     cmd = sys.argv[1]
     if cmd == "build-claim":
         build_claim()
+    elif cmd == "generated-paths":
+        print_generated_paths()
     elif cmd == "read-field":
         read_field()
     elif cmd == "latest-ts":

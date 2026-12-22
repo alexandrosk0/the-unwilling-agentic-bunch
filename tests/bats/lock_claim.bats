@@ -273,6 +273,134 @@ remote_ws() { # $1 = slug -> the write set on the remote, one path per line
     [ -z "$(git -C "$BARE" for-each-ref refs/locks/)" ]
 }
 
+# A mid-rebase worktree has a detached HEAD. Recording that as the literal
+# branch "detached" handed the lock to a branch nobody is on, and pre-push then
+# refused every push from the real owner (Smatchet PR #2781).
+remote_branch() { # $1 = slug -> the owner branch recorded on the remote
+    git -C "$BARE" cat-file blob "refs/locks/$1:claim.json" | jq -r '.branch'
+}
+set_owner() { # $1 = slug, $2 = branch -> rewrite the remote claim's branch
+    local blob tree commit
+    blob="$(git -C "$BARE" cat-file blob "refs/locks/$1:claim.json" | jq -c --arg b "$2" '.branch = $b' | git -C "$BARE" hash-object -w --stdin)"
+    tree="$(printf '100644 blob %s\tclaim.json\n' "$blob" | git -C "$BARE" mktree)"
+    commit="$(git -C "$BARE" -c user.email=t@t -c user.name=t commit-tree "$tree" -m set-owner)"
+    git -C "$BARE" update-ref "refs/locks/$1" "$commit"
+}
+claim_on_feature_then_detach() { # $1 = LOCK_BRANCH recorded by the claim
+    git -C "$CLONE" checkout -qb feat/mine
+    bash -c "cd '$CLONE' && LOCK_BRANCH='$1' bash '$SCRIPTS_DIR/lock-claim.sh' upd-slug '$WS_FILE'" >/dev/null 2>&1
+    git -C "$CLONE" checkout -q --detach
+    unset LOCK_BRANCH
+    update_ws Source/A.cpp
+}
+
+@test "lock-claim-update: a detached HEAD keeps the recorded owner branch" {
+    claim_on_feature_then_detach feat/mine
+    run bash -c "cd '$CLONE' && bash '$SCRIPTS_DIR/lock-claim-update.sh' upd-slug '$SANDBOX/upd-ws.txt'"
+    [ "$status" -eq 0 ]
+    [ "$(remote_branch upd-slug)" = "feat/mine" ]
+    [ "$(remote_ws upd-slug)" = "Source/A.cpp" ]
+}
+
+@test "lock-claim-update: LOCK_BRANCH wins on a detached HEAD" {
+    claim_on_feature_then_detach feat/mine
+    run bash -c "cd '$CLONE' && LOCK_BRANCH=feat/next bash '$SCRIPTS_DIR/lock-claim-update.sh' upd-slug '$SANDBOX/upd-ws.txt'"
+    [ "$status" -eq 0 ]
+    [ "$(remote_branch upd-slug)" = "feat/next" ]
+}
+
+@test "lock-claim-update: a detached HEAD with no recorded owner to keep is refused, nothing written" {
+    for recorded in detached ''; do
+        git -C "$BARE" update-ref -d refs/locks/upd-slug
+        git -C "$CLONE" checkout -q -B develop
+        git -C "$CLONE" branch -qD feat/mine 2>/dev/null || true
+        # Neither value can be claimed any more: rewrite the claim to a legacy one.
+        claim_on_feature_then_detach feat/mine
+        set_owner upd-slug "$recorded"
+        before="$(git -C "$BARE" rev-parse refs/locks/upd-slug)"
+        run bash -c "cd '$CLONE' && bash '$SCRIPTS_DIR/lock-claim-update.sh' upd-slug '$SANDBOX/upd-ws.txt'"
+        [ "$status" -eq 2 ]
+        [[ "$output" == *"set LOCK_BRANCH"* ]]
+        [ "$(git -C "$BARE" rev-parse refs/locks/upd-slug)" = "$before" ]
+    done
+}
+
+@test "lock-claim-update: a detached HEAD with an unreadable claim is exit 4, nothing written" {
+    claim_on_feature_then_detach feat/mine
+    tree="$(git -C "$BARE" mktree </dev/null)"
+    bad="$(git -C "$BARE" -c user.email=t@t -c user.name=t commit-tree "$tree" -m no-claim)"
+    git -C "$BARE" update-ref refs/locks/upd-slug "$bad"
+    run bash -c "cd '$CLONE' && bash '$SCRIPTS_DIR/lock-claim-update.sh' upd-slug '$SANDBOX/upd-ws.txt'"
+    [ "$status" -eq 4 ]
+    [[ "$output" == *"cannot read the claim"* ]]
+    [ "$(git -C "$BARE" rev-parse refs/locks/upd-slug)" = "$bad" ]
+}
+
+@test "lock-claim-update: a detached HEAD keeps the recorded owner without tr" {
+    claim_on_feature_then_detach feat/mine
+    mkdir -p "$SANDBOX/no-tr"
+    printf '#!/bin/sh\nexit 127\n' > "$SANDBOX/no-tr/tr"
+    chmod +x "$SANDBOX/no-tr/tr"
+    run bash -c "cd '$CLONE' && PATH='$SANDBOX/no-tr':\"\$PATH\" bash '$SCRIPTS_DIR/lock-claim-update.sh' upd-slug '$SANDBOX/upd-ws.txt'"
+    [ "$status" -eq 0 ]
+    [ "$(remote_branch upd-slug)" = "feat/mine" ]
+}
+
+# A released slug is free for anyone, so the recovery steps must settle the
+# owner branch before they tell the holder to release.
+@test "lock-claim-update: the p4-counter steps name LOCK_BRANCH before the release" {
+    run bash -c "cd '$CLONE' && SMATCHET_LOCK_BACKEND=p4-counter bash '$SCRIPTS_DIR/lock-claim-update.sh' upd-slug '$WS_FILE'"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"BEFORE you release"*"lock-release.sh <slug>"*"LOCK_BRANCH=<owning-branch>"* ]]
+}
+
+@test "lock-claim: a detached HEAD with no LOCK_BRANCH is refused, nothing claimed" {
+    git -C "$CLONE" checkout -q --detach
+    unset LOCK_BRANCH
+    run bash -c "cd '$CLONE' && bash '$SCRIPTS_DIR/lock-claim.sh' det-slug '$WS_FILE'"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"set LOCK_BRANCH"* ]]
+    [ -z "$(git -C "$BARE" for-each-ref refs/locks/)" ]
+}
+
+# The coverage matcher skips "detached" as a legacy placeholder, so a claim owned
+# by a real branch of that name would report success and protect nothing.
+@test "lock-claim: a branch named detached is refused, nothing claimed" {
+    git -C "$CLONE" checkout -qb detached
+    unset LOCK_BRANCH
+    for lock_branch in '' detached; do
+        run bash -c "cd '$CLONE' && LOCK_BRANCH='$lock_branch' bash '$SCRIPTS_DIR/lock-claim.sh' det-slug '$WS_FILE'"
+        [ "$status" -eq 2 ]
+        [[ "$output" == *"'detached' is reserved"* ]]
+        [ -z "$(git -C "$BARE" for-each-ref refs/locks/)" ]
+    done
+}
+
+@test "lock-claim-update: a branch named detached is refused, nothing written" {
+    claim_on_feature_then_detach feat/mine
+    git -C "$CLONE" checkout -qb detached
+    before="$(git -C "$BARE" rev-parse refs/locks/upd-slug)"
+    for lock_branch in '' detached; do
+        run bash -c "cd '$CLONE' && LOCK_BRANCH='$lock_branch' bash '$SCRIPTS_DIR/lock-claim-update.sh' upd-slug '$SANDBOX/upd-ws.txt'"
+        [ "$status" -eq 2 ]
+        [[ "$output" == *"'detached' is reserved"* ]]
+        [ "$(git -C "$BARE" rev-parse refs/locks/upd-slug)" = "$before" ]
+    done
+}
+
+@test "lock-claim-p4: a branch named detached is refused before any p4 call" {
+    printf '#!/bin/sh\ntouch "%s"\nexit 1\n' "$SANDBOX/p4-called" > "$SANDBOX/p4"
+    chmod +x "$SANDBOX/p4"
+    git -C "$CLONE" checkout -qb detached
+    unset LOCK_BRANCH
+    for lock_branch in '' detached; do
+        run bash -c "cd '$CLONE' && P4PORT=x P4USER=x P4_BIN='$SANDBOX/p4' LOCK_BRANCH='$lock_branch' bash '$SCRIPTS_DIR/lock-claim-p4.sh' det-slug '$WS_FILE'"
+        [ "$status" -eq 2 ]
+        [[ "$output" == *"'detached' is reserved"* ]]
+        [ ! -e "$SANDBOX/p4-called" ]
+    done
+}
+
 # ---------- lock-release.sh ----------
 
 @test "lock-release: deletes a held lock, and an absent one is a no-op" {
@@ -367,4 +495,31 @@ print("rows=%d cr-free" % data.count(b"\n"))
 PYEOF
     [ "$status" -eq 0 ]
     [[ "$output" == *"rows=2 cr-free"* ]]
+}
+
+@test "lock-claim: generated paths and worktree prefixes never reach the write set, and it says so" {
+    printf '{"project": {"name": "x"}, "plan_locks": {"generated_paths": ["docs/plans/INDEX.md"]}}\n' > "$CLONE/project.config.json"
+    printf '%s\n' docs/plans/INDEX.md Source/a.cpp .claude/worktrees/w1/Source/a.cpp \
+        .claude/worktrees/w1/Source/b.cpp .claude/worktrees/w1/docs/plans/INDEX.md .claude/worktrees/w1/ > "$WS_FILE"
+    run bash -c "cd '$CLONE' && bash '$SCRIPTS_DIR/lock-claim.sh' clean-set '$WS_FILE'"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"lock clean-set: 'docs/plans/INDEX.md' is generated, so no lock can hold it; dropped"* ]]
+    [[ "$output" == *"'.claude/worktrees/w1/Source/b.cpp' is a linked-worktree path; claiming 'Source/b.cpp'"* ]]
+    [[ "$output" == *"'.claude/worktrees/w1/' is a whole linked worktree; dropped"* ]]
+    claim="$(git -C "$BARE" show refs/locks/clean-set:claim.json)"
+    [ "$(jq -c .write_set <<<"$claim")" = '["Source/a.cpp","Source/b.cpp"]' ]
+    # The update path builds its claim the same way.
+    printf '%s\n' docs/plans/INDEX.md Source/c.cpp > "$WS_FILE"
+    run bash -c "cd '$CLONE' && bash '$SCRIPTS_DIR/lock-claim-update.sh' clean-set '$WS_FILE'"
+    [ "$status" -eq 0 ]
+    claim="$(git -C "$BARE" show refs/locks/clean-set:claim.json)"
+    [ "$(jq -c .write_set <<<"$claim")" = '["Source/c.cpp"]' ]
+}
+
+@test "lock-claim: a malformed generated_paths drops nothing" {
+    printf '{"plan_locks": {"generated_paths": [7]}}\n' > "$CLONE/project.config.json"
+    printf '%s\n' docs/plans/INDEX.md > "$WS_FILE"
+    run bash -c "cd '$CLONE' && bash '$SCRIPTS_DIR/lock-claim.sh' keep-set '$WS_FILE'"
+    [ "$status" -eq 0 ]
+    [ "$(git -C "$BARE" show refs/locks/keep-set:claim.json | jq -c .write_set)" = '["docs/plans/INDEX.md"]' ]
 }

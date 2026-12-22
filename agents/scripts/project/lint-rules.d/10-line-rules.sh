@@ -233,19 +233,28 @@ compute_revisit_cohorts() {
     return 0
 }
 
+# Marker lines that this diff (vs merge-base $1) ADDS to first-party C++, as `<path>\t<line text>`.
+added_marker_lines() {
+    local mb="$1" changed f row
+    changed="$(git diff --name-only --diff-filter=d "$mb" 2>/dev/null \
+        | grep -E '^Source/(Core|Plugins|Standalone)/.*\.(cpp|h|hpp)$' | grep -vE '(^|/)ThirdParty/' || true)"
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        while IFS= read -r row; do
+            printf '%s\t%s\n' "$f" "${row#+}"
+        done < <(git diff -U0 "$mb" -- "$f" 2>/dev/null | grep -E '^\+[^+]' | grep -F 'SMATCHET_DEVIATION(' || true)
+    done <<< "$changed"
+    return 0
+}
+
 # deviation-cohort, delta form: for each calendar revisit date on a marker that this diff (vs merge-base
 # $1) ADDS to first-party C++, print `deviation-cohort\t<date>\t<count> markers` when the date now
 # holds more than DEVIATION_COHORT_MAX markers. The count is the current tree's, so it includes the
 # markers this diff adds: taking a date from the cap to one over it warns, which is how a cliff grows.
 # Existing crowded dates stay quiet until added to.
 deviation_cohort_hits() {
-    local mb="$1" changed dates cohorts d n
-    changed="$(git diff --name-only --diff-filter=d "$mb" 2>/dev/null \
-        | grep -E '^Source/(Core|Plugins|Standalone)/.*\.(cpp|h|hpp)$' | grep -vE '(^|/)ThirdParty/' || true)"
-    [ -n "$changed" ] || return 0
-    dates="$(while IFS= read -r f; do
-            [ -n "$f" ] && git diff -U0 "$mb" -- "$f" 2>/dev/null
-        done <<< "$changed" | grep -E '^\+[^+]' | grep -F 'SMATCHET_DEVIATION(' | marker_revisit_dates | sort -u)"
+    local mb="$1" dates cohorts d n
+    dates="$(added_marker_lines "$mb" | cut -f2- | marker_revisit_dates | sort -u)"
     [ -n "$dates" ] || return 0
     cohorts="$(compute_revisit_cohorts)"
     while IFS= read -r d; do
@@ -253,6 +262,29 @@ deviation_cohort_hits() {
         n="$(printf '%s\n' "$cohorts" | awk -F'\t' -v d="$d" '$2 == d { print $1 }')"
         if [ -n "$n" ]; then printf 'deviation-cohort\t%s\t%s markers\n' "$d" "$n"; fi
     done <<< "$dates"
+    return 0
+}
+
+# deviation-undated (WARN) — a marker this diff ADDS whose revisit= is neither a date nor `never`. A
+# condition or slug (`when a shared builder lands`) never falls due, so nothing brings the marker back
+# for review; `never` says the same thing on purpose. A date attempt that is not a legal date is
+# deviation-overdue's to report, and a missing or blank revisit= is deviation-malformed's or its.
+# Emits `deviation-undated\t<path>\trevisit=<value>`.
+deviation_undated_hits() {
+    local f line kv v kvs
+    while IFS=$'\t' read -r f line; do
+        [[ "$line" =~ $DEV_RE ]] || continue
+        IFS=';' read -ra kvs <<< "${BASH_REMATCH[1]}"
+        for kv in "${kvs[@]}"; do
+            dev_trim "$kv"
+            case "$DEV_TRIMMED" in revisit=*) ;; *) continue ;; esac
+            dev_trim "${DEV_TRIMMED#revisit=}"; v="$DEV_TRIMMED"
+            case "$v" in
+                ''|never|[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]|[0-9][0-9][0-9][0-9]-Q[1-4]) ;;
+                *) revisit_datelike_but_invalid "$v" || printf 'deviation-undated\t%s\trevisit=%s\n' "$f" "$v" ;;
+            esac
+        done
+    done < <(added_marker_lines "$1")
     return 0
 }
 

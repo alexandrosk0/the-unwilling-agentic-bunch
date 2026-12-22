@@ -281,6 +281,22 @@ _MG_GATE_FILTER_TEMPLATE="$_MG_JQ_DISPOSITION_DEF"'
    else (([$crall[] | select(.commit.oid == $sha)]) as $cur
          | if ($cur | length) > 0 then ($cur | sort_by(.submittedAt) | .[-1].body // "")
            else ($crall | sort_by(.submittedAt) | .[-1].body // "") end) end) as $crbody
+# $croutside — the count of findings CR could only put in a review body, under
+# "Outside diff range comments (N)": GitHub refuses an inline comment on a line
+# outside the diff, so such a finding opens no thread, and a body holding only
+# these has no "Actionable comments posted" header either. Read as a clean
+# COMMENTED, four of them (two Major) passed the CR gate on the layer repo PR #5.
+# Every CR review on the head counts, not only the latest: the largest count
+# wins, so a later review of the same head cannot hide an earlier one, and one
+# that repeats the section is not counted twice. With no review on the head, the
+# stale body the verdict is read from. The heading is matched only at the start
+# of a line, behind the quote marks and markup CR puts there, so finding text
+# that quotes the phrase does not count.
+| ([$crall[] | select(.commit.oid == $sha) | .body // ""]) as $crheadbodies
+| ([(if ($crheadbodies | length) > 0 then $crheadbodies[] else $crbody end)
+    | ([split("\n")[]
+        | capture("^[>[:space:]]*(<details>)?[[:space:]]*(<summary>)?(<strong>)?(\\*\\*)?[[:space:]]*(\u26a0\ufe0f?)?[[:space:]]*Outside diff range comments? \\((?<n>[0-9]{1,6})\\)"; "i")
+        | .n | tonumber] | add // 0)] | max // 0) as $croutside
 # $crcommentbodies — every coderabbitai-authored PR conversation comment body,
 # bound once and shared by the three skip classifiers below ($crskip,
 # $crreviewskipped, $crratelimited).
@@ -542,10 +558,12 @@ _MG_GATE_FILTER_TEMPLATE="$_MG_JQ_DISPOSITION_DEF"'
     # crRunClean — the newest coderabbitai CodeRabbit check run on the head is SUCCESS
     ($crrunclean | tostring),
     # planLockReasons — every accepted plan-lock-disposition reason, control
-    # characters blanked and space-joined, behind an "r:" sentinel so the field
-    # is never empty. Read by the plan-lock slug check (a waiver needs a
+    # characters blanked and space-joined, behind an "r:" sentinel so the
+    # field is never empty. Read by the plan-lock slug check (a waiver needs a
     # reason naming each colliding lock slug).
     ("r:" + planlock_disposition_subjects($labels; $pr.body)),
+    # crOutsideDiff — CR findings posted only in a review body (always numeric)
+    $croutside,
     # crReviewedCommit — the commit of the newest CodeRabbit review, behind a "c:"
     # sentinel (empty when CR never reviewed). Read only to size the unreviewed delta.
     ("c:" + (if ($crall | length) == 0 then "" else ($crall | sort_by(.submittedAt) | .[-1].commit.oid // "") end))

@@ -38,12 +38,11 @@ setup() {
     # required-absent tests opt into a fixture-matching set explicitly.
     export MERGE_GATES_REQUIRED_CONTEXTS=""
 
-    # Freshness guard OFF for the suite. The production default is "warn"
-    # (gate-tooling-run-from-stale-session-branch — a human-invoked poll must never
-    # print a BLOCK without a staleness caveat), but the guard's data layer is a real
+    # Freshness guard OFF for the suite. The production default is "block"
+    # (a caller about to merge does not reliably read a warning), but the guard's data layer is a real
     # `git fetch origin develop` + blob compare against the CHECKOUT UNDER TEST. Left
     # at the default, every one of the ~170 tests below would attempt a network fetch
-    # and then legitimately WARN that the working tree differs from origin/develop —
+    # and then legitimately BLOCK because the working tree differs from origin/develop —
     # which is true of any branch mid-development, including the one adding these
     # tests. That is unrelated I/O and unrelated output in every unrelated test.
     # The dedicated freshness tests drive the guard explicitly via
@@ -118,6 +117,19 @@ case "$1" in
                     *)   echo "gh: stub transient error (no HTTP code)" >&2; exit 1 ;;
                 esac
                 ;;
+            */commits/*/check-suites)
+                # Phantom-blocker listing. The caller's real --jq filter runs over
+                # MERGE_GATES_STUB_HEAD_SUITES, a JSON array of REST check suites
+                # (unset -> []; "fail" -> list error).
+                [ "${MERGE_GATES_STUB_HEAD_SUITES:-}" = fail ] && { echo "gh: stub check-suites error" >&2; exit 1; }
+                _filter=""; _prev=""
+                for _a in "$@"; do
+                    if [ "$_prev" = "--jq" ]; then _filter="$_a"; break; fi
+                    _prev="$_a"
+                done
+                printf '{"check_suites": %s}' "${MERGE_GATES_STUB_HEAD_SUITES:-[]}" \
+                    | "${MERGE_GATES_STUB_JQ:-jq}" -r "$_filter"; exit $?
+                ;;
             */actions/runs)
                 # Two probes share this path; the cancelled-pending probe is
                 # the one that passes a head_sha=<sha> field.
@@ -129,7 +141,7 @@ case "$1" in
                     # Cancelled-pending probe: gh api .../actions/runs -X GET
                     #   -f head_sha=<sha> -f per_page=100 --jq '... @tsv'
                     #   MERGE_GATES_STUB_HEAD_RUNS — final TSV output, one run
-                    #     per line: id<TAB>status<TAB>conclusion<TAB>name
+                    #     per line: id<TAB>status<TAB>conclusion<TAB>name[<TAB>suite id]
                     #     (unset/empty → no runs on head); "fail" → probe error
                     case "${MERGE_GATES_STUB_HEAD_RUNS:-}" in
                         fail) echo "gh: stub head-runs error" >&2; exit 1 ;;
@@ -367,8 +379,8 @@ teardown() {
     unset MERGE_GATES_CR_INSTALLED MERGE_GATES_CR_GRACE_POLLS MERGE_GATES_STALE_REREVIEW_POLLS
     unset MERGE_GATES_NONE_NUDGE_POLLS MERGE_GATES_PRIOR_NONE_STREAK MERGE_GATES_PRIOR_NONE_HEAD
     unset MERGE_GATES_REQUIRED_CONTEXTS MERGE_GATES_CONFIG_FILE MERGE_GATES_IGNORE_MERGESTATE
-    unset MERGE_GATES_FRESHNESS MERGE_GATES_FRESH_RUN_BLOB MERGE_GATES_FRESH_DEV_BLOB
-    unset MERGE_GATES_OUTAGE_POLLS MERGE_GATES_STUB_RUNS_CREATED MERGE_GATES_STUB_HEAD_RUNS
+    unset MERGE_GATES_FRESHNESS MERGE_GATES_FRESH_RUN_BLOB MERGE_GATES_FRESH_DEV_BLOB MERGE_GATES_FRESH_PIN_BLOB
+    unset MERGE_GATES_OUTAGE_POLLS MERGE_GATES_STUB_RUNS_CREATED MERGE_GATES_STUB_HEAD_RUNS MERGE_GATES_STUB_HEAD_SUITES
     unset MERGE_GATES_PRIOR_OUTAGE_HEAD MERGE_GATES_PRIOR_OUTAGE_STREAK MERGE_GATES_PRIOR_OUTAGE_SINCE
     unset MERGE_GATES_STUB_ARGV_FILE MERGE_GATES_STUB_JQ MERGE_GATES_STUB_PR_DIFF LTC_ROWS_OVERRIDE
     unset MERGE_GATES_STUB_PLANLOCK_RUN_ID MERGE_GATES_STUB_PLANLOCK_ANNOTATIONS
@@ -431,21 +443,68 @@ set_fixture() {
 # MERGE_GATES_FRESH_RUN_BLOB / _DEV_BLOB test overrides bypass git so the guard is
 # exercised deterministically (no git/network dependency in the bats sandbox).
 
-@test "freshness WARN by default -> divergent blobs warn but do NOT block" {
+@test "freshness BLOCK by default -> divergent blobs refuse GATES_PASSED" {
     set_fixture "$FIXTURES_DIR/merge_gates_pass.json"
-    # Unset the suite-wide off (setup()) to exercise the PRODUCTION default, which is
-    # "warn" (gate-tooling-run-from-stale-session-branch, process P1): a human-invoked
-    # poll out of a long-lived session tree must not be able to print a verdict without
-    # the staleness caveat. Verdict is unchanged — warn never sets self_stale.
+    # Unset the suite-wide off (setup()) to exercise the PRODUCTION default. It was
+    # "warn" until four merges in one session were judged by a stale checkout whose
+    # warning the caller dropped (#2490, #2494, #2496, #2515).
     unset MERGE_GATES_FRESHNESS
     export MERGE_GATES_FRESH_RUN_BLOB="aaaaaaaaaaaa1111"
     export MERGE_GATES_FRESH_DEV_BLOB="bbbbbbbbbbbb2222"
     run poll_merge_gates org repo 1
+    [ "$status" -ne 0 ]
+    [[ "$output" != *"GATES_PASSED"$'\n'* && "$output" != *$'\n'"GATES_PASSED" ]]
+    [[ "$output" == *"differs from origin/develop"* ]]
+    [[ "$output" == *"Refusing GATES_PASSED"* ]]
+    [[ "$output" == *"MERGE_GATES_FRESHNESS=warn"* ]]
+}
+
+@test "freshness BLOCK ends the poll after one round: waiting cannot make a stale checkout current" {
+    set_fixture "$FIXTURES_DIR/merge_gates_pass.json"
+    unset MERGE_GATES_FRESHNESS
+    export MERGE_GATES_FRESH_RUN_BLOB="aaaaaaaaaaaa1111" MERGE_GATES_FRESH_DEV_BLOB="bbbbbbbbbbbb2222"
+    export MERGE_GATES_MAX_POLLS=4 MERGE_GATES_POLL_INTERVAL=0
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [ "$(grep -c '^Poll ' <<<"$output")" -eq 1 ]
+    [[ "$output" == *"BLOCK: not polling again"* ]]
+    # The single-poll caller's carry line still comes out.
+    [[ "$output" == *"GATE_CARRY "* ]]
+}
+
+@test "freshness: behind the layer's develop but equal to the host's pin -> current, passes" {
+    set_fixture "$FIXTURES_DIR/merge_gates_pass.json"
+    unset MERGE_GATES_FRESHNESS
+    export MERGE_GATES_FRESH_RUN_BLOB="aaaaaaaaaaaa1111"
+    export MERGE_GATES_FRESH_DEV_BLOB="bbbbbbbbbbbb2222"
+    export MERGE_GATES_FRESH_PIN_BLOB="aaaaaaaaaaaa1111"
+    run poll_merge_gates org repo 1
     [ "$status" -eq 0 ]
     [[ "$output" == *"GATES_PASSED"* ]]
-    [[ "$output" == *"WARN"* ]]
-    [[ "$output" == *"differs from origin/develop"* ]]
-    [[ "$output" != *"Refusing GATES_PASSED"* ]]
+    [[ "$output" == *"matches the version the host's origin/develop pins"* ]]
+    [[ "$output" != *"differs from origin/develop"* ]]
+}
+
+@test "freshness: behind both the layer's develop and the host's pin -> refuses GATES_PASSED" {
+    set_fixture "$FIXTURES_DIR/merge_gates_pass.json"
+    unset MERGE_GATES_FRESHNESS
+    export MERGE_GATES_FRESH_RUN_BLOB="aaaaaaaaaaaa1111"
+    export MERGE_GATES_FRESH_DEV_BLOB="bbbbbbbbbbbb2222"
+    export MERGE_GATES_FRESH_PIN_BLOB="cccccccccccc3333"
+    run poll_merge_gates org repo 1
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"Refusing GATES_PASSED"* ]]
+}
+
+@test "freshness: a pin match never rescues an unverifiable comparison" {
+    set_fixture "$FIXTURES_DIR/merge_gates_pass.json"
+    unset MERGE_GATES_FRESHNESS
+    export MERGE_GATES_FRESH_RUN_BLOB="aaaaaaaaaaaa1111"
+    export MERGE_GATES_FRESH_DEV_BLOB=""
+    export MERGE_GATES_FRESH_PIN_BLOB="aaaaaaaaaaaa1111"
+    run poll_merge_gates org repo 1
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"freshness unverifiable"* ]]
 }
 
 @test "freshness explicit OFF -> divergent blobs are fully inert (no warn, no block)" {
@@ -951,6 +1010,86 @@ set_fixture() {
     run poll_merge_gates org repo 1
     [ "$status" -eq 0 ]
     [[ "$output" == *"CodeRabbit: APPROVED"* ]]
+    rm -f "$f"
+}
+
+# CodeRabbit's own shape for findings it cannot post inline (layer PR #5, head
+# 6a2fb92): no Actionable header, no review thread, only this block.
+_outside_body() { # $1 = count
+    printf '\n\n> [!CAUTION]\n> Some comments are outside the diff and can’t be posted inline due to GitHub limitations.\n> \n> **⚠️ Outside diff range comments (%s)**\n> \n> <details>\n> <summary>🟠 Major</summary>\n' "$1" | jq -Rs .
+}
+_set_cr_body() { # $1 = fixture, $2 = JSON string
+    F_OUT="$(fixture_override "$FIXTURES_DIR/$1" "data.repository.pullRequest.reviews.nodes.0.body" "$2")"
+    set_fixture "$F_OUT"
+}
+
+@test "CR review whose findings are all outside the diff -> block; the same body without the block passes" {
+    _set_cr_body merge_gates_cr_current_clean.json "$(_outside_body 4)"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"COMMENTED (4 actionable, 4 outside the diff — block)"* ]]
+    rm -f "$F_OUT"
+    _set_cr_body merge_gates_cr_current_clean.json "$(_outside_body 4 | sed 's/> \*\*[^*]*\*\*//')"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"COMMENTED (no Actionable header)"* ]]
+    rm -f "$F_OUT"
+}
+
+@test "CR review with an Actionable header AND an outside-diff block counts both, a zero header included" {
+    _set_cr_body merge_gates_cr_current_clean.json '"**Actionable comments posted: 1**\n\n<details>\n<summary>⚠️ Outside diff range comments (2)</summary><blockquote>"'
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"COMMENTED (3 actionable, 2 outside the diff — block)"* ]]
+    rm -f "$F_OUT"
+    _set_cr_body merge_gates_cr_current_clean.json '"**Actionable comments posted: 0**\n\n> **⚠️ Outside diff range comments (1)**"'
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"COMMENTED (1 actionable, 1 outside the diff — block)"* ]]
+    rm -f "$F_OUT"
+}
+
+@test "CR outside-diff heading quoted in finding text, or with a zero count, is not a finding" {
+    _set_cr_body merge_gates_cr_current_clean.json '"**Actionable comments posted: 0**\n\n- the parser misses `Outside diff range comments (3)` here\n+    b=\"Outside diff range comments (2)\"\n> **⚠️ Outside diff range comments (0)**"'
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"COMMENTED (0 actionable)"* ]]
+    rm -f "$F_OUT"
+}
+
+@test "CR outside-diff findings of an earlier review survive a later clean review of the same head" {
+    local f
+    f="$(mktemp)"
+    jq --argjson b "$(_outside_body 2)" '.data.repository.pullRequest.reviews.nodes |= ([.[0] | .body = $b | .submittedAt = "2020-01-01T00:00:00Z"] + .)' \
+        "$FIXTURES_DIR/merge_gates_cr_current_clean.json" > "$f"
+    set_fixture "$f"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"2 outside the diff — block"* ]]
+    rm -f "$f"
+}
+
+@test "H16: STALE_RESOLVED does not clear outside-diff findings (they have no thread to resolve)" {
+    local f
+    f="$(mktemp)"
+    jq '.data.repository.pullRequest.reviews.nodes[0].body += "\n\n> **⚠️ Outside diff range comments (2)**"' \
+        "$FIXTURES_DIR/merge_gates_cr_stale_resolved.json" > "$f"
+    set_fixture "$f"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"STALE_WITH_FINDINGS (6 actionable, 2 outside the diff on prior commit"* ]]
+    rm -f "$f"
+}
+
+@test "STALE CR review with a zero header but outside-diff findings -> block" {
+    local f
+    f="$(mktemp)"
+    jq '.data.repository.pullRequest.reviews.nodes[0] |= (.commit.oid = "prior111" | .body = "**Actionable comments posted: 0**\n\n> **⚠️ Outside diff range comments (1)**")' \
+        "$FIXTURES_DIR/merge_gates_cr_current_clean.json" > "$f"
+    set_fixture "$f"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"STALE_WITH_FINDINGS (1 actionable, 1 outside the diff on prior commit"* ]]
     rm -f "$f"
 }
 
@@ -3974,6 +4113,95 @@ blocked_with_bot_threads() {
     rm -f "$f" "$f2"
 }
 
+# suite <id> <status> <conclusion|""> <check runs> <age seconds> [app] — one REST check suite.
+suite() {
+    jq -nc --argjson id "$1" --arg s "$2" --arg c "$3" --argjson n "$4" --argjson age "$5" --arg app "${6:-github-actions}" \
+        '{id: $id, status: $s, conclusion: (if $c == "" then null else $c end), latest_check_runs_count: $n,
+          created_at: ((now - $age) | todateiso8601), app: {slug: $app}}'
+}
+
+# blocked_all_green — a fixture whose only blocker is mergeStateStatus=BLOCKED.
+blocked_all_green() {
+    fixture_override "$FIXTURES_DIR/merge_gates_pass.json" "data.repository.pullRequest.mergeStateStatus" '"BLOCKED"'
+}
+
+@test "phantom BLOCKED: a cancelled suite behind a green check names its run and the rerun (#2483)" {
+    local f; f="$(blocked_all_green)"; set_fixture "$f"
+    export MERGE_GATES_STUB_HEAD_SUITES="[$(suite 122829554677 completed cancelled 3 90000),$(suite 122829554299 completed cancelled 1 90000),$(suite 5 completed success 4 90000)]"
+    export MERGE_GATES_STUB_HEAD_RUNS="$(printf '45394384422\tcompleted\tcancelled\tPerf PR-fast\t122829554677\n45394384325\tcompleted\tcancelled\tAll checks green\t122829554299\n9\tcompleted\tsuccess\tMSVC\t5')"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"gh run rerun 45394384422   # Perf PR-fast (suite 122829554677, cancelled)"* ]]
+    [[ "$output" == *"gh run rerun 45394384325   # All checks green (suite 122829554299, cancelled)"* ]]
+    [[ "$output" != *"gh run rerun 9 "* ]]
+    [[ "$output" != *"update-branch"* ]]
+    rm -f "$f"
+}
+
+@test "phantom BLOCKED: a run cancelled before any job started is named as such (#2402)" {
+    local f; f="$(blocked_all_green)"; set_fixture "$f"
+    export MERGE_GATES_STUB_HEAD_SUITES="[$(suite 77 completed cancelled 0 90000)]"
+    export MERGE_GATES_STUB_HEAD_RUNS="$(printf '42677019167\tcompleted\tcancelled\tPerf PR-fast\t77')"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"gh run rerun 42677019167   # Perf PR-fast (suite 77, cancelled before any job started)"* ]]
+    rm -f "$f"
+}
+
+@test "phantom BLOCKED: an unmapped cancelled suite still prints, with the run lookup" {
+    local f; f="$(blocked_all_green)"; set_fixture "$f"
+    export MERGE_GATES_STUB_HEAD_SUITES="[$(suite 77 completed cancelled 0 90000)]"
+    export MERGE_GATES_STUB_HEAD_RUNS=fail
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *'suite 77 (cancelled before any job started): find its run with gh api "repos/org/repo/actions/runs?check_suite_id=77"'* ]]
+    rm -f "$f"
+}
+
+@test "phantom BLOCKED: a suite queued with no run for minutes needs a new head (#2408)" {
+    local f; f="$(blocked_all_green)"; set_fixture "$f"
+    # Young, started and other apps' suites are not stuck.
+    export MERGE_GATES_STUB_HEAD_SUITES="[$(suite 81 queued "" 0 900),$(suite 82 queued "" 0 30),$(suite 83 queued "" 2 900),$(suite 84 queued "" 0 900 cursor),$(suite 85 queued "" 0 901)]"
+    run poll_merge_gates org repo 7
+    [ "$status" -eq 1 ]
+    [[ "$output" == *": 81, 85. GitHub can neither"* ]]
+    [[ "$output" == *"gh pr update-branch 7"* ]]
+    [[ "$output" != *"gh run rerun"* ]]
+    rm -f "$f"
+}
+
+@test "phantom BLOCKED: no cancelled or stuck suite -> no phantom line" {
+    local f; f="$(blocked_all_green)"; set_fixture "$f"
+    export MERGE_GATES_STUB_HEAD_SUITES="[$(suite 5 completed success 4 90000)]"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"mergeStateStatus=BLOCKED"* ]]
+    [[ "$output" != *"check suite"* ]]
+    rm -f "$f"
+}
+
+@test "phantom BLOCKED: a failed suite listing says so" {
+    local f; f="$(blocked_all_green)"; set_fixture "$f"
+    export MERGE_GATES_STUB_HEAD_SUITES=fail
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"WARN: could not list the head's check suites"* ]]
+    rm -f "$f"
+}
+
+@test "phantom BLOCKED: the MERGE_GATES_IGNORE_MERGESTATE pass still names the suite" {
+    local f; f="$(blocked_all_green)"; set_fixture "$f"
+    export MERGE_GATES_IGNORE_MERGESTATE=true
+    export MERGE_GATES_STUB_HEAD_SUITES="[$(suite 77 completed cancelled 0 90000)]"
+    export MERGE_GATES_STUB_HEAD_RUNS="$(printf '42677019167\tcompleted\tcancelled\tPerf PR-fast\t77')"
+    run poll_merge_gates org repo 1
+    unset MERGE_GATES_IGNORE_MERGESTATE
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"GATES_PASSED"* ]]
+    [[ "$output" == *"gh run rerun 42677019167"* ]]
+    rm -f "$f"
+}
+
 @test "silent-BLOCKED: live probe (no test seam) reads the PR's ACTUAL base branch protection [P2]" {
     # Every other silent-BLOCKED test drives the MERGE_GATES_CONV_RES_REQUIRED
     # seam, so the real read path — pulls/<n> .base.ref, then THAT branch's
@@ -4813,8 +5041,8 @@ blocked_with_bot_threads() {
 }
 
 @test "Bugbot (9) field-count guard fires on a mis-sized tuple (fail-closed canary)" {
-    # An embedded newline in a tuple field inflates the field count past 45; the
-    # -ne 45 fail-closed assertion must catch it (the tuple-order regression guard
+    # An embedded newline in a tuple field inflates the field count past 46; the
+    # -ne 46 fail-closed assertion must catch it (the tuple-order regression guard
     # that the appended Bugbot + selfImpOnly + pureDocs/crRateLimited/crDisposition
     # + thread-count + stale-override + dup-masked fields rely on).
     local f
@@ -4824,7 +5052,7 @@ blocked_with_bot_threads() {
     set_fixture "$f"
     run poll_merge_gates org repo 1
     [ "$status" -ne 0 ]
-    [[ "$output" == *"expected 45"* ]]
+    [[ "$output" == *"expected 46"* ]]
     [[ "$output" != *"GATES_PASSED"* ]]
     rm -f "$f"
 }

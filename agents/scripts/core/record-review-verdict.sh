@@ -26,7 +26,8 @@
 # requires a current, fingerprint-matching `.review-ack` + `.review-findings.json`
 # pair before recording ANY tail, findings-form or "n/a" alike — the same
 # machine-checkable proof `pre-ship.sh --ack-review` requires, reused via
-# agents/scripts/core/lib/review-ack.sh rather than re-implemented here. A
+# agents/scripts/core/lib/review-ack.sh rather than re-implemented here. The
+# artifact's `criteria_skipped` list must also be empty. A
 # genuinely trivial diff (docs, comments, renames, non-C++, or first-party C++
 # under the line threshold) is untouched: "n/a — <reason>" stays a one-liner,
 # no artifact required. This is honest about its limit, same as the artifact
@@ -124,6 +125,20 @@ _require_review_proof() {
     have_fp="$(ra_read_marker branch)"
     findings_fp="$(ra_findings_fingerprint || true)"
     if [ "$have_fp" = "$want_fp" ] && [ -n "$findings_fp" ] && [ "$findings_fp" = "$want_fp" ]; then
+        # A review that skipped one of its own read-first criteria is not a gate
+        # review, however fresh its stamp.
+        local skipped skipped_rc=0
+        skipped="$(ra_findings_criteria_skipped)" || skipped_rc=$?
+        if [ "$skipped_rc" -ne 0 ]; then
+            echo "record-review-verdict: WARN — .review-findings.json has no criteria_skipped list, so a partial review cannot be told from a full one (agents/core/code-review.md § Gate artifacts)." >&2
+        elif [ -n "$skipped" ]; then
+            {
+                echo "record-review-verdict: REFUSED — the review of this diff skipped criteria it must read first:"
+                printf '%s\n' "$skipped" | sed 's/^/    - /'
+                echo "  Have the reviewer read them and finish the review, then record again."
+            } >&2
+            return 1
+        fi
         echo "record-review-verdict: review-artifact proof verified for this diff (fingerprint matches)."
         return 0
     fi
@@ -403,7 +418,7 @@ run_selftest() {
         return 1
     }
     (cd "$tmp2" && printf 'branch\t%s\n' "$fp" > .review-ack &&
-        printf '{"fingerprint":"%s","reviewer":"selftest"}\n' "$fp" > .review-findings.json)
+        printf '{"fingerprint":"%s","reviewer":"selftest","criteria_skipped":[]}\n' "$fp" > .review-findings.json)
     out="$(cd "$tmp2" && bash "$SELF" "0 findings" base)" || {
         rm -rf "$tmpd" "$tmp2"
         echo "record-review-verdict --selftest: FAIL — refused a verdict with a current, matching review-ack + artifact" >&2
@@ -436,7 +451,7 @@ run_selftest() {
         return 1
     }
     (cd "$tmp2" && printf 'branch\t%s\n' "$fp" > .review-ack &&
-        printf '{"fingerprint":"%s","reviewer":"selftest"}\n' "$fp" > .review-findings.json)
+        printf '{"fingerprint":"%s","reviewer":"selftest","criteria_skipped":[]}\n' "$fp" > .review-findings.json)
     if ! (cd "$tmp2" && bash "$SELF" "0 findings" base >/dev/null 2>&1); then
         rm -rf "$tmpd" "$tmp2"
         echo "record-review-verdict --selftest: FAIL — refused a pre-ship-style ack over a diff with an untracked file" >&2
@@ -519,7 +534,7 @@ run_selftest() {
         return 1
     }
     (cd "$tmp3" && printf 'branch\t%s\n' "$fp3" > .review-ack &&
-        printf '{"fingerprint":"%s","reviewer":"selftest"}\n' "$fp3" > .review-findings.json)
+        printf '{"fingerprint":"%s","reviewer":"selftest","criteria_skipped":[]}\n' "$fp3" > .review-findings.json)
     (cd "$tmp3" && git commit -aqm final)
     if ! (cd "$tmp3" && bash "$SELF" "0 findings" base >/dev/null 2>&1); then
         rm -rf "$tmpd" "$tmp2" "$tmp3"

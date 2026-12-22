@@ -113,32 +113,23 @@
 #                                  for the documented admin-merge escape (AGENTS.md
 #                                  § Merge gates: a positively-confirmed STALE-BLOCKED
 #                                  PR where everything is actually green).
-#   MERGE_GATES_FRESHNESS        — gate-logic self-freshness guard. off |
-#                                  warn (default) | block. When "block", refuse GATES_PASSED if
-#                                  THIS script's on-disk blob differs from
-#                                  origin/develop:agents/scripts/core/merge-gates.sh
-#                                  (fail-closed) — an unattended merger running a
-#                                  STALE checkout would otherwise enforce out-of-date
-#                                  gate logic (the #1428 gate escape: a host tree
-#                                  parked behind develop merged past a RED non-required
-#                                  "Intent section" its old allow-list lacked).
-#                                  smatchet-merge-watcher sets "block"; "warn" (the
-#                                  default) prints the divergence without blocking;
-#                                  "off" disables the check entirely.
-#                                  Default is "warn", NOT "off"
-#                                  (gate-tooling-run-from-stale-session-branch, process
-#                                  P1): the failure mode is a HUMAN-invoked poll out of a
-#                                  long-lived session tree, where nothing in the output
-#                                  distinguishes a stale-script BLOCK from a real one. A
-#                                  7-week-old copy hard-blocked PR #1953 on a CR rule
-#                                  that current develop auto-exempts, and the phantom
-#                                  block was written up as a product-gate defect before a
-#                                  fresh-worktree re-run disproved it. Defaulting to off
-#                                  meant only the watcher ever got the caveat — precisely
-#                                  the caller that is never stale. warn never blocks, so
-#                                  offline / detached / no-remote stays usable.
-#                                  Test-only overrides MERGE_GATES_FRESH_RUN_BLOB /
-#                                  MERGE_GATES_FRESH_DEV_BLOB bypass the git compare.
+#   MERGE_GATES_FRESHNESS        — gate-logic self-freshness guard. off | warn |
+#                                  block (default). "block" refuses GATES_PASSED when
+#                                  this script or a module it sources differs from
+#                                  origin/develop, or the comparison cannot be made
+#                                  (fail-closed): a stale checkout enforces out-of-date
+#                                  gate logic (#1428 merged past a red "Intent section"
+#                                  its old allow-list lacked; #2490, #2494, #2496 and
+#                                  #2515 merged without a gate develop already had,
+#                                  while the then-default "warn" printed a line nobody
+#                                  read). "warn" prints the divergence without blocking:
+#                                  for a status poll that will not merge, and offline
+#                                  work. "off" skips the check and its ref refresh.
+#                                  A submodule mount that matches the layer commit
+#                                  pinned by the host's origin/develop counts as
+#                                  current, however far the layer's develop has moved.
+#                                  Test-only MERGE_GATES_FRESH_RUN_BLOB / _DEV_BLOB /
+#                                  _PIN_BLOB bypass the git compare.
 #   MERGE_GATES_CR_GRACE_POLLS   — CR review grace window (default 10 polls)
 #   MERGE_GATES_BB_GRACE_POLLS   — Bugbot re-review grace window for a STALE
 #                                  (prior-commit-only) cursor[bot] review before
@@ -241,7 +232,7 @@ MERGE_GATES_CONFIG_FILE="${MERGE_GATES_CONFIG_FILE:-${PC_CONFIG_FILE:-$SCRIPT_DI
 # (NOT a glob) — mirrors agents/scripts/project/lint-rules.d/. The modules carry:
 #   00-common.sh      — the meant-to-block allow-list constant, the prompt-shim
 #                        lazy-source, and gh_pr_ready_idempotent (top-level).
-#   10-gate-filter.sh — the one giant GATE_FILTER jq program (the 44-field
+#   10-gate-filter.sh — the one giant GATE_FILTER jq program (the 46-field
 #                        projection) as a template emitter; run by standalone
 #                        `jq -f`, or by `gh api graphql --jq` when jq is absent.
 #   20-planlock-slugs.sh — the plan-lock per-slug disposition rule's pure
@@ -793,12 +784,11 @@ poll_merge_gates() {
     # file's on-disk blob to origin/develop's blob; in block mode refuse a pass when
     # they differ OR the comparison can't be made (fail-closed). Computed ONCE here
     # (before the poll loop) and consulted in the GATES_PASSED conjunction below.
-    # Default "warn": a BLOCK must never be readable without a staleness caveat when
-    # the checkout is behind (see the header note). warn never sets self_stale, so no
-    # caller's pass/fail verdict changes — only the operator's ability to distrust a
-    # stale one. The watcher still sets "block"; "off" remains available for callers
-    # that must avoid the ref-refresh entirely.
-    local fresh_mode="${MERGE_GATES_FRESHNESS:-warn}"
+    # Default "block": a caller about to merge does not reliably read a warning
+    # (four merges were judged without a gate develop already had). "warn" is the
+    # opt-out for a status poll that will not merge; "off" for callers that must
+    # avoid the ref-refresh entirely.
+    local fresh_mode="${MERGE_GATES_FRESHNESS:-block}"
     # Reject typos up front — an unrecognised value would otherwise fall through the
     # "!= off" gate into warn-only handling, silently weakening enforcement (#1428 CR).
     case "$fresh_mode" in
@@ -857,16 +847,33 @@ poll_merge_gates() {
             _run_blob=""
             _dev_blob=""
         fi
-        if [ -z "$_run_blob" ] || [ -z "$_dev_blob" ]; then
+        # A checkout mounted as a host's submodule may lag the layer's develop and
+        # still be current: the host's develop decides, by its pin, which gate logic
+        # is in force. Only `stale` is reconsidered, never `unverifiable`, and only
+        # against the pin on the host's origin/develop, so a session whose own mount
+        # is behind that pin stays stale. MERGE_GATES_FRESH_PIN_BLOB is the pin half
+        # of the test seam above.
+        local _pin_current=false
+        if [ "$SCRIPT_FRESHNESS_VERDICT" = "stale" ]; then
+            if [ -n "${MERGE_GATES_FRESH_RUN_BLOB:-}" ]; then
+                if [ "$_run_blob" = "${MERGE_GATES_FRESH_PIN_BLOB:-}" ]; then _pin_current=true; fi
+            elif SCRIPT_FRESHNESS_ROOT_HINT="$SCRIPT_DIR" \
+                    script_freshness_matches_host_pin "${_fresh_relpaths[@]}"; then
+                _pin_current=true
+            fi
+        fi
+        if [ "$_pin_current" = true ]; then
+            echo "INFO: merge-gates.sh is behind its own origin/develop but matches the version the host's origin/develop pins; treating it as current." >&2
+        elif [ -z "$_run_blob" ] || [ -z "$_dev_blob" ]; then
             if [ "$fresh_mode" = "block" ]; then
-                echo "BLOCK: merge-gates freshness unverifiable (no git checkout / no origin/develop:$_self_relpath blob); refusing GATES_PASSED (MERGE_GATES_FRESHNESS=block, fail-closed). See postmortems.md #1428." >&2
+                echo "BLOCK: merge-gates freshness unverifiable (no git checkout / no origin/develop:$_self_relpath blob); refusing GATES_PASSED (MERGE_GATES_FRESHNESS=block, fail-closed). For a status poll that will not merge, set MERGE_GATES_FRESHNESS=warn. See postmortems.md #1428." >&2
                 self_stale=true
             else
                 echo "WARN: merge-gates freshness unverifiable (no git checkout / no origin/develop:$_self_relpath blob); MERGE_GATES_FRESHNESS=warn — not blocking." >&2
             fi
         elif [ "$_run_blob" != "$_dev_blob" ]; then
             if [ "$fresh_mode" = "block" ]; then
-                echo "BLOCK: merge-gates.sh or a merge-gates.d/ gate module differs from origin/develop (combined fingerprint '$_run_blob' != develop '$_dev_blob') — this merger would enforce out-of-date gate logic. Refresh the checkout to origin/develop and restart. Refusing GATES_PASSED (fail-closed). See postmortems.md #1428." >&2
+                echo "BLOCK: merge-gates.sh or a merge-gates.d/ gate module differs from origin/develop (combined fingerprint '$_run_blob' != develop '$_dev_blob') — this merger would enforce out-of-date gate logic. Refresh the checkout to origin/develop (a submodule mount: to the host's pin) and restart. Refusing GATES_PASSED (fail-closed); for a status poll that will not merge, set MERGE_GATES_FRESHNESS=warn. See postmortems.md #1428." >&2
                 self_stale=true
             else
                 echo "WARN: merge-gates.sh or a merge-gates.d/ gate module differs from origin/develop (combined fingerprint '$_run_blob' != develop '$_dev_blob'); gate logic may be out of date (MERGE_GATES_FRESHNESS=warn — not blocking)." >&2
@@ -1114,7 +1121,7 @@ poll_merge_gates() {
     start=$(date +%s)
 
     # One filter computes every gate field and emits them as a fixed-order,
-    # one-per-line stream (45 lines) that the poll loop reads with `mapfile`.
+    # one-per-line stream (46 lines) that the poll loop reads with `mapfile`.
     # It runs under standalone `jq -r -f <file>` when jq is on PATH, else under
     # gh's bundled engine (`gh api --jq`) — see gate_jq_engine below. The exact
     # jq sub-expressions are the same ones the per-field `jq` calls used
@@ -1158,7 +1165,7 @@ poll_merge_gates() {
     # may be empty) · 34 staleOverrideCount (their count).
     # The trailing fields must all be non-empty so the `data=$(gh …)` command
     # substitution (trailing-newline collapse) never strips one and deflates the
-    # 45-field count (tripping the fail-closed assertion). reqAbsentCount (22),
+    # 46-field count (tripping the fail-closed assertion). reqAbsentCount (22),
     # crReviewSkipped (23), bbState (24, ABSENT-default), bbOpen (25, numeric),
     # bbOob (26), selfImpOnly (27), pureDocs (28), crRateLimited (29),
     # crDisposition (30), the two numeric thread counts (31/32) and
@@ -1191,8 +1198,12 @@ poll_merge_gates() {
     # 43 planLockReasons ("r:" + every accepted plan-lock-disposition reason,
     # control characters blanked, space-joined — the per-slug disposition rule
     # checks each colliding lock slug against it; the sentinel keeps it
-    # non-empty, so it is safe as the last field).
-    # GATE_FILTER — the 44-field jq projection (see field-order map above).
+    # non-empty) ·
+    # 44 crOutsideDiff (count of CodeRabbit findings posted only in a review
+    # body, "Outside diff range comments (N)"; always numeric) ·
+    # 45 crReviewedCommit ("c:" + the commit of CodeRabbit's newest review; the
+    # sentinel keeps it non-empty, so it is safe as the last field).
+    # GATE_FILTER — the 46-field jq projection (see field-order map above).
     # Copied byte-for-byte from the _MG_GATE_FILTER_TEMPLATE global that
     # merge-gates.d/10-gate-filter.sh defines (single-quoted literal → no
     # command-substitution newline trim); placeholders spliced below as before.
@@ -1324,7 +1335,7 @@ poll_merge_gates() {
         fi
         gh_fails=0
 
-        # Parse the filter's field stream — 45 fixed-order lines (see GATE_FILTER
+        # Parse the filter's field stream — 46 fixed-order lines (see GATE_FILTER
         # field map above). Filter errors (either engine) already routed through
         # the gh-fail path above; this guards a truncated/partial body → fail
         # closed (retry).
@@ -1334,11 +1345,11 @@ poll_merge_gates() {
         # "OPEN\r" != "OPEN" → spurious return-4).
         data="${data//$'\r'/}"
         mapfile -t fields <<<"$data"
-        if [ "${#fields[@]}" -ne 45 ]; then
-            # Exactly 45 expected. Any other count (a field value with an embedded
+        if [ "${#fields[@]}" -ne 46 ]; then
+            # Exactly 46 expected. Any other count (a field value with an embedded
             # newline would inflate it, misaligning fields[n]) → fail closed (CR #511).
             gh_fails=$((gh_fails+1))
-            echo "Poll $((p+1)): gate filter returned ${#fields[@]} fields (expected 45); transient ($gh_fails/3)"
+            echo "Poll $((p+1)): gate filter returned ${#fields[@]} fields (expected 46); transient ($gh_fails/3)"
             if [ "$gh_fails" -ge 3 ]; then echo "GH_API_DOWN"; return 3; fi
             local elapsed_short=$(( $(date +%s) - start ))
             if [ "$elapsed_short" -ge "$TIMEOUT_SECONDS" ]; then echo "GATES_TIMEOUT"; return 2; fi
@@ -1511,6 +1522,17 @@ poll_merge_gates() {
                 cr_actionable=$(printf '%s' "$match" | grep -oE '[0-9]+')
             fi
         fi
+        # Findings CR could not post inline (field 44). They open no thread and
+        # are not in the header count, so they are added to it: a review with
+        # only these has no header and would read as clean. A value that is not a
+        # number is a filter miss, and blocks as one unseen finding.
+        local cr_outside="${fields[44]:-}" cr_findings="$cr_actionable" cr_outside_note=""
+        case "$cr_outside" in ''|*[!0-9]*) cr_outside=1 ;; esac
+        if [ "$cr_outside" -gt 0 ]; then
+            [ "$cr_findings" -gt 0 ] || cr_findings=0
+            cr_findings=$((cr_findings + cr_outside))
+            cr_outside_note=", ${cr_outside} outside the diff"
+        fi
         # -1 (filter/parse miss) fails closed at the `cr_open -eq 0` pass check.
         local cr_open="${fields[12]:--1}"
         # CR completion signal on the head rollup. CodeRabbit emits this as EITHER a
@@ -1612,8 +1634,8 @@ poll_merge_gates() {
         # head finished SUCCESS. CR posts no review for a clean head, so this is
         # its clean verdict for the head. Empty/parse-miss → false.
         local cr_run_clean="${fields[42]:-false}"
-        # cr_reviewed_commit — commit of CR's newest review (field 44); empty = none.
-        local cr_reviewed_commit="${fields[44]#c:}"
+        # cr_reviewed_commit — commit of CR's newest review (field 45); empty = none.
+        local cr_reviewed_commit="${fields[45]#c:}"
         # dependabot_actions_bump — Dependabot-authored PR on a
         # dependabot/github_actions/* head (field 37). CR never reviews bot PRs,
         # so this is the one shape whose silent CR keeps the grace-then-pass
@@ -1673,12 +1695,13 @@ poll_merge_gates() {
                 cr_state_print="APPROVED"
                 ;;
             COMMENTED)
-                # On-head COMMENTED. Block when CR reported actionable findings (N>0);
-                # pass when CR explicitly said 0 actionable; pass when no Actionable
-                # header found (body is empty / non-CR-shape / older CR template).
-                if [ "$cr_actionable" -gt 0 ]; then
+                # On-head COMMENTED. Block when CR reported actionable findings (N>0),
+                # outside-diff ones included; pass when CR explicitly said 0
+                # actionable; pass when no Actionable header found (body is empty /
+                # non-CR-shape / older CR template).
+                if [ "$cr_findings" -gt 0 ]; then
                     cr_pass=false
-                    cr_state_print="COMMENTED (${cr_actionable} actionable — block)"
+                    cr_state_print="COMMENTED (${cr_findings} actionable${cr_outside_note} — block)"
                 else
                     cr_pass=true
                     if [ "$cr_actionable" = "0" ]; then
@@ -1707,6 +1730,8 @@ poll_merge_gates() {
                 # signals (open=0 AND status=SUCCESS) — open=0 alone could mean the
                 # user manually resolved (no CR judgement); status=SUCCESS alone could
                 # be a stale placeholder. Together they're a CR-driven accept.
+                # Outside-diff findings have no thread, so resolved threads say
+                # nothing about them: this arm needs that count at 0.
                 #
                 # STALE+checkrun-clean — CR's own CodeRabbit check run on the
                 # CURRENT head finished SUCCESS and no CR thread is open: CR
@@ -1715,15 +1740,15 @@ poll_merge_gates() {
                 # in CR's current format) no longer speaks for the head. Without
                 # this arm every clean re-review after a first review read
                 # STALE_UNKNOWN and blocked (#2379 / #2378).
-                if [ "$cr_actionable" -gt 0 ] && [ "$cr_open" -eq 0 ] && [ "$cr_status_state" = "SUCCESS" ]; then
+                if [ "$cr_actionable" -gt 0 ] && [ "$cr_outside" -eq 0 ] && [ "$cr_open" -eq 0 ] && [ "$cr_status_state" = "SUCCESS" ]; then
                     cr_pass=true
                     cr_state_print="STALE_RESOLVED (${cr_actionable} actionable on prior commit, all threads resolved + status SUCCESS — pass)"
                 elif [ "$cr_run_clean" = true ] && [ "$cr_open" -eq 0 ]; then
                     cr_pass=true
                     cr_state_print="STALE+checkrun-clean (CodeRabbit check run SUCCESS on head, no open CR thread — pass)"
-                elif [ "$cr_actionable" -gt 0 ]; then
+                elif [ "$cr_findings" -gt 0 ]; then
                     cr_pass=false
-                    cr_state_print="STALE_WITH_FINDINGS (${cr_actionable} actionable on prior commit — block + surface review)"
+                    cr_state_print="STALE_WITH_FINDINGS (${cr_findings} actionable${cr_outside_note} on prior commit — block + surface review)"
                 elif [ "$cr_actionable" = "0" ]; then
                     cr_pass=true
                     # The pass does not depend on what changed since that review, so
@@ -2402,6 +2427,9 @@ poll_merge_gates() {
             # non-CLEAN/UNSTABLE states (e.g. UNKNOWN handled separately).
             if [ "$gh_merge_state" != "CLEAN" ] && [ "$gh_merge_state" != "UNSTABLE" ] && [ "$gh_merge_state" != "UNKNOWN" ]; then
                 echo "INFO: merge-gates pass; GitHub mergeStateStatus=$gh_merge_state may be stale or branch-protection summary-only (MERGE_GATES_IGNORE_MERGESTATE override active). REST squash-merge contract still applies." >&2
+                if [ "$gh_merge_state" = "BLOCKED" ]; then
+                    _mg_phantom_blockers "$owner" "$repo" "$prNumber" "$head_sha" >&2
+                fi
             fi
             # GATE_SNAPSHOT — emitted ONLY on the PASS path, naming the checks an
             # override label actually bypassed at the decision instant so the
@@ -2468,11 +2496,17 @@ poll_merge_gates() {
             # per run, and a probe miss reports "may require" rather than
             # staying silent (fail toward naming the likely cause — same
             # posture as pr-blocked-why.sh's unknown handling).
-            if [ "$gh_merge_state" = "BLOCKED" ] && [ "${thr_total:-0}" -gt 0 ] && \
+            local only_mergestate=false
+            if [ "$gh_merge_state" = "BLOCKED" ] && \
                [ "$ci_fail" -eq 0 ] && [ "$ci_pend" -eq 0 ] && [ "$req_absent" -eq 0 ] && \
                [ "$cr_pass" = true ] && [ "$cr_open_blocks" = false ] && \
                [ "$bb_block" = false ] && [ "$self_stale" = false ] && \
                [ "$user" -eq 0 ] && [ "$review_pass" = true ]; then
+                only_mergestate=true
+                # The other silent cause: a check suite the rollup does not show.
+                _mg_phantom_blockers "$owner" "$repo" "$prNumber" "$head_sha" >&2
+            fi
+            if [ "$only_mergestate" = true ] && [ "${thr_total:-0}" -gt 0 ]; then
                 if [ -z "$conv_res_cache" ]; then
                     if [ -n "${MERGE_GATES_CONV_RES_REQUIRED+x}" ]; then
                         conv_res_cache="${MERGE_GATES_CONV_RES_REQUIRED:-unknown}"
@@ -2514,6 +2548,13 @@ poll_merge_gates() {
                     echo "BLOCK: mergeStateStatus=BLOCKED with all other gates green; ${thr_total} unresolved review thread(s)${thr_split} and branch protection ${conv_verb} conversation resolution. Bot threads count too — cr-out-of-band waives the poller's CR gate only, never branch protection. Resolve the threads (scripts/dev/pr-blocked-why.sh classifies them vs HEAD) or the merge will never unblock." >&2
                 fi
             fi
+        fi
+
+        # The freshness verdict is computed once, before the loop, so no later poll of
+        # this process can pass: end after one full poll instead of spending the budget.
+        if [ "$self_stale" = true ]; then
+            echo "BLOCK: not polling again: this checkout's merge-gates copy is stale or unverifiable (reason above), and waiting cannot change that. Refresh the checkout, then poll again. Do not skip the gates for this." >&2
+            break
         fi
 
         local elapsed=$(( $(date +%s) - start ))

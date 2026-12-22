@@ -21,7 +21,9 @@
 #
 # Optional environment (mirror of lock-claim.sh):
 #   AGENT_ID         — identity recorded in claim metadata (default: orchestrator)
-#   LOCK_BRANCH      — branch the slice ships on (default: current git HEAD)
+#   LOCK_BRANCH      — branch the slice ships on (default: current git HEAD;
+#                      required on a detached HEAD, else exit 2; the
+#                      name "detached" is reserved, exit 2)
 #   LOCK_PLAN        — originating plan path (default: empty)
 #   LOCK_NOTES       — free-form one-line note (default: empty)
 #   P4_BIN           — p4 executable (default: `p4`)
@@ -30,7 +32,8 @@
 # Exit codes:
 #   0 — claim succeeded; counter set to 1, metadata stored
 #   1 — lock already held; current owner printed to stderr
-#   2 — argument / environment error
+#   2 — argument / environment error, including a detached HEAD with no
+#       LOCK_BRANCH, or the reserved branch name "detached"
 #   3 — transient p4 failure after retries
 
 set -euo pipefail
@@ -49,6 +52,14 @@ if ! printf '%s' "$slug" | grep -qE '^[a-z0-9][a-z0-9-]{0,63}$'; then
 fi
 [ -f "$write_set_file" ] || { echo "lock-claim-p4: write-set file not found: $write_set_file" >&2; exit 2; }
 
+# A claim with no owner branch protects nothing (the coverage matcher treats it
+# as unattributable), so a detached HEAD must name the branch.
+branch="${LOCK_BRANCH:-$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)}"
+[ -n "$branch" ] || { echo "lock-claim-p4: HEAD is detached, or this is not a git checkout — set LOCK_BRANCH=<branch>; nothing claimed" >&2; exit 2; }
+# "detached" is the legacy placeholder the coverage matcher skips: a real branch of
+# that name would hold a lock that blocks nobody.
+[ "$branch" != detached ] || { echo "lock-claim-p4: branch name 'detached' is reserved (its locks protect nothing) — rename the branch, or set LOCK_BRANCH to the owning branch; nothing claimed" >&2; exit 2; }
+
 : "${P4PORT:?lock-claim-p4: P4PORT not set; see docs/perforce/SETUP.md § 1}"
 : "${P4USER:?lock-claim-p4: P4USER not set; see docs/perforce/SETUP.md § 1}"
 export P4PORT P4USER
@@ -64,7 +75,6 @@ fi
 
 # --- collect claim metadata (same shape as git-ref backend uses) ----------
 agent_id="${AGENT_ID:-orchestrator}"
-branch="${LOCK_BRANCH:-$(git symbolic-ref --quiet --short HEAD 2>/dev/null || echo detached)}"
 plan="${LOCK_PLAN:-}"
 notes="${LOCK_NOTES:-}"
 started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
