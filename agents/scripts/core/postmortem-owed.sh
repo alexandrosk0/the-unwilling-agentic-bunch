@@ -323,7 +323,10 @@ is_broken_lane() {
         while IFS= read -r lane; do
             lane="${lane%$'\r'}"   # strip a trailing CR (git-bash jq output on Windows)
             [ -z "$lane" ] && continue
-            if printf '%s' "$name" | grep -qiF "$lane"; then matched=1; break; fi  # fail-open-ok: broken-lane tokens are config-controlled name fragments — substring membership is intended (POSTMORTEM_BROKEN_LANES)
+            # Substring match on purpose: lane tokens are config-controlled name
+            # fragments. No `grep -iF`: Git for Windows' grep aborts on it when
+            # the locale is unset, which read as "no match".
+            if [[ "${name,,}" == *"${lane,,}"* ]]; then matched=1; break; fi
         done <<EOF
 $BROKEN_LANES_RAW
 EOF
@@ -620,6 +623,121 @@ filter_moot_overrides() {
     printf '%s' "$out"
 }
 
+# run_created_after <run-id> <mergedAt> — 0 when the workflow run was created
+# after the merge, 1 when it was not, 2 when GitHub gave no usable answer.
+run_created_after() {
+    local created
+    created="$(gh api "repos/$REPO/actions/runs/$1" --jq '.created_at' 2>/dev/null | tr -d '\r')" || return 2
+    case "$created" in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*Z) ;; *) return 2 ;; esac
+    [[ "$created" > "$2" ]]
+}
+
+# is_required_context <name> — is it in the branch-protection required set?
+is_required_context() {
+    local r
+    for r in ${REQ_NAMES[@]+"${REQ_NAMES[@]}"}; do
+        [ "$r" != "$1" ] || return 0
+    done
+    return 1
+}
+
+# run_had_started <run-id> <mergedAt> — 0 when GitHub shows that a job of this
+# run which started after the merge had also run before it: the run was created
+# by then AND has been re-run since. On a first attempt the job's start time is
+# its first start. No answer is no proof. Cached: one run holds many contexts.
+# This reads the run, not the job: a job still queued at the merge whose run was
+# re-run later passes as one that had started.
+declare -A RUN_FACTS=()
+run_had_started() {
+    local facts
+    [ -n "$1" ] || return 1
+    if [ -z "${RUN_FACTS[$1]+x}" ]; then
+        facts="$(gh api "repos/$REPO/actions/runs/$1" --jq '"\(.created_at) \(.run_attempt)"' 2>/dev/null | tr -d '\r')" || facts=""
+        RUN_FACTS[$1]="$facts"
+    fi
+    facts="${RUN_FACTS[$1]}"
+    case "$facts" in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*Z\ [0-9]*) ;; *) return 1 ;; esac
+    [[ ! "${facts% *}" > "$2" ]] && [ "${facts##* }" -gt 1 ]
+}
+
+# set_present_at_merge <present-column> <mergedAt> <judged-names, one per line>
+# Sets PRESENT_AT_MERGE to the `|||`-joined context names that existed at the
+# merge. An entry `name<US>id,id` has no run that started by then: it counts only
+# if run_had_started proves one of those runs. Judged names (a detector asks
+# whether they are present) are always asked about. Other names are asked about
+# only while nothing else is present, to tell an empty rollup from one holding
+# more than post-merge jobs.
+set_present_at_merge() {
+    local rest="$1" merged="$2" judged=$'\n'"$3"$'\n' entry name id ids pass want
+    local -a late=()
+    PRESENT_AT_MERGE=""
+    while [ -n "$rest" ]; do
+        entry="${rest%%'|||'*}"
+        case "$rest" in *'|||'*) rest="${rest#*'|||'}" ;; *) rest="" ;; esac
+        name="${entry%%$'\x1f'*}"
+        # No judged name at all → no detector asks, so ask GitHub nothing.
+        if [ "$name" = "$entry" ] || [ -z "$3" ]; then
+            PRESENT_AT_MERGE="${PRESENT_AT_MERGE:+$PRESENT_AT_MERGE|||}$name"
+        else
+            late+=("$entry")
+        fi
+    done
+    for pass in judged other; do
+        for entry in ${late[@]+"${late[@]}"}; do
+            [ "$pass" = "judged" ] || [ -z "$PRESENT_AT_MERGE" ] || return 0
+            name="${entry%%$'\x1f'*}"
+            case "$judged" in *$'\n'"$name"$'\n'*) want="judged" ;; *) want="other" ;; esac
+            [ "$want" = "$pass" ] || continue
+            IFS=',' read -r -a ids <<<"${entry#*$'\x1f'}"
+            for id in ${ids[@]+"${ids[@]}"}; do
+                if run_had_started "$id" "$merged"; then
+                    PRESENT_AT_MERGE="${PRESENT_AT_MERGE:+$PRESENT_AT_MERGE|||}$name"
+                    break
+                fi
+            done
+        done
+    done
+}
+
+# resolve_red_checks <red-column> <mergedAt> — print the column's `|||`-joined
+# entries as `name, name`. An entry `name<US>chain` has a red latest run that
+# started after the merge. Walking the chain newest-first, a run whose workflow
+# run was created after the merge did not exist then and is skipped; the first
+# other run decides. A failed lookup keeps the red (an over-nudge, never a silent
+# drop). With no run left the check is post-merge only and is dropped, unless it
+# is required: merging before a required check exists is itself the escape, and
+# required-absent stays silent inside the grace window and for a context it
+# cannot date.
+resolve_red_checks() {
+    local rest="$1" merged="$2" out="" entry name tok toks verdict rc
+    while [ -n "$rest" ]; do
+        entry="${rest%%'|||'*}"
+        case "$rest" in *'|||'*) rest="${rest#*'|||'}" ;; *) rest="" ;; esac
+        name="${entry%%$'\x1f'*}"
+        if [ "$name" != "$entry" ]; then
+            verdict=""
+            IFS=',' read -r -a toks <<<"${entry#*$'\x1f'}"
+            for tok in "${toks[@]}"; do
+                case "$tok" in "="*) verdict="${tok#=}"; break ;; esac
+                rc=0
+                run_created_after "${tok%:*}" "$merged" || rc=$?
+                case "$rc" in
+                    0) ;;
+                    1) verdict="${tok#*:}"; break ;;
+                    *) verdict="R"; break ;;
+                esac
+            done
+            if [ -z "$verdict" ]; then
+                verdict="G"
+                ! is_required_context "$name" || verdict="R"
+            fi
+            [ "$verdict" = "R" ] || continue
+        fi
+        out="${out:+$out, }$name"
+    done
+    printf '%s' "$out"
+}
+
 # --- Lossless merge-time snapshot ledger (PRIMARY source for trigger 1+2) -----
 # docs/self-improvement/merge-snapshots.jsonl is the committed, append-only
 # gate-verdict ledger written by every merge actor at the decision instant
@@ -739,7 +857,7 @@ merged_commits="" # space-delimited set of mergeCommit oids seen this run (trigg
 # `gh pr list --json statusCheckRollup` returns every PR's checks in a single
 # API call — fast enough for a SessionStart hook (no per-PR `gh pr view` loop).
 # Each row: number <TAB> mergeCommit-oid <TAB> space-joined-labels <TAB>
-# comma-joined-CURATED-red-checks. The mergeCommit column lets us key the lossless
+# CURATED-red-checks (`|||`-joined, see resolve_red_checks). The mergeCommit column lets us key the lossless
 # snapshot-ledger lookup (snapshot_trigger) on pr+mergeCommit before falling
 # back to the (lossy) live labels/statusCheckRollup columns.
 #
@@ -772,6 +890,12 @@ merged_commits="" # space-delimited set of mergeCommit oids seen this run (trigg
 #       gate: a real red it saw is already in this column under its own name,
 #       and the aggregate alone red or pending (a run the merge raced, a
 #       timeout) is no escape. merge-gates.d/10-gate-filter.sh skips it too.
+#   (e) skip a run that did not exist at the merge (a `pull_request: closed`
+#       job, say) and judge the context by the runs that did; a non-required
+#       context with none is no escape. A start time past mergedAt is not proof,
+#       since the rollup keeps only the LATEST attempt and a re-run of a
+#       pre-merge run starts late too. resolve_red_checks asks for the workflow
+#       run's created_at, which re-runs do not move.
 # (postmortems.md 2026-06-09 PR #1046–#1072 over-report; #923 allow-list.)
 #
 # `gh pr list` has no mergedAt sort key, so over-fetch by its default
@@ -786,21 +910,44 @@ JQ_ROWS='"All checks green (block-on-any-red)" as $aggregate
     (.mergeCommit.oid // ""),
     ([.labels[].name] | join(" ")),
     ( (__REQ_CTX__) as $reqNames
-      | [ ( (.statusCheckRollup // [])
+      | (.mergedAt // "") as $merged
+      | def isRed:
+          (.__typename == "CheckRun" and (.status // "") == "COMPLETED"
+           and ((.conclusion // "") | IN("FAILURE","TIMED_OUT","CANCELLED","ACTION_REQUIRED","STARTUP_FAILURE")))
+          or
+          (.__typename == "StatusContext" and ((.state // "") | IN("FAILURE","ERROR")));
+        # An Actions check run that started after the merge: only these can turn
+        # out to be post-merge only (see resolve_red_checks).
+        def isLate:
+          $merged != "" and .__typename == "CheckRun" and ((.startedAt // "") > $merged)
+          and ((.detailsUrl // "") | test("/actions/runs/[0-9]+"));
+        # A run that never finished is not a green one: it cannot clear a late red.
+        def verdict:
+          if isRed or (.__typename == "CheckRun" and (.status // "") != "COMPLETED")
+          then "R" else "G" end;
+        [ ( (.statusCheckRollup // [])
             | group_by(if .__typename == "CheckRun" then "C " + (.name // "")
                        else "S " + (.context // "") end)
-            | map(sort_by(.startedAt // .completedAt // .createdAt // "") | .[-1])
+            # When the latest run is late, attach the chain newest-first:
+            # `<run-id>:<R|G>` per late run, then `=<R|G>` for the newest run
+            # that is not late, if any.
+            | map(sort_by(.startedAt // .completedAt // .createdAt // "")
+                  | reverse | . as $runs | .[0]
+                  | . + { chain:
+                      (if isLate then
+                         ([ $runs[] | isLate ] | index(false)) as $cut
+                         | [ $runs[0:($cut // ($runs | length))][]
+                             | (.detailsUrl | capture("/actions/runs/(?<id>[0-9]+)") | .id) + ":" + verdict ]
+                           + (if $cut == null then [] else [ "=" + ($runs[$cut] | verdict) ] end)
+                         | join(",")
+                       else "" end) })
             | .[] )
           | (if .__typename == "CheckRun" then (.name // "") else (.context // "") end) as $n
+          | .chain as $chain
           | select(
               ($n != $aggregate)
               and
-              (
-                (.__typename == "CheckRun" and (.status // "") == "COMPLETED"
-                 and ((.conclusion // "") | IN("FAILURE","TIMED_OUT","CANCELLED","ACTION_REQUIRED","STARTUP_FAILURE")))
-                or
-                (.__typename == "StatusContext" and ((.state // "") | IN("FAILURE","ERROR")))
-              )
+              isRed
               and
               (
                 ($reqNames | any(. == $n))
@@ -808,13 +955,21 @@ JQ_ROWS='"All checks green (block-on-any-red)" as $aggregate
                 (($n | test("__ALLOW__"; "i")) and (($n | ascii_downcase | contains("advisory")) | not))
               )
             )
-          | $n
-        ] | unique | join(", ") ),
-    ( [ ( (.statusCheckRollup // [])
-          | .[] )
-        | (if .__typename == "CheckRun" then (.name // "") else (.context // "") end)
-        | select(length > 0)
-      ] | unique | join("|||") ),
+          | if $chain == "" then $n else $n + "\u001f" + $chain end
+        ] | unique | join("|||") ),
+    # Field 5: every context name. A name none of whose runs started by the merge
+    # carries its Actions run ids (name<US>id,id) for set_present_at_merge.
+    ( (.mergedAt // "") as $merged
+      | [ (.statusCheckRollup // [])[]
+          | { n: (if .__typename == "CheckRun" then (.name // "") else (.context // "") end),
+              late: ($merged != "" and .__typename == "CheckRun" and ((.startedAt // "") > $merged)),
+              id: ((.detailsUrl // "") | [ capture("/actions/runs/(?<id>[0-9]+)") | .id ] | .[0] // "") }
+          | select(.n | length > 0) ]
+      | group_by(.n)
+      | map(if all(.[]; .late)
+            then .[0].n + "\u001f" + ([ .[] | .id | select(length > 0) ] | unique | join(","))
+            else .[0].n end)
+      | join("|||") ),
     ( if ((.mergedAt // "") | length) == 0 then "1"
       elif (.mergedAt < "__CUTOFF__") then "1" else "0" end ),
     ( (__REQ_CTX__) as $reqNames
@@ -949,6 +1104,32 @@ if [ "$REQ_CTX_JSON" != "[]" ] && command -v jq >/dev/null 2>&1; then
     done < <(printf '%s\n' "$REQ_CTX_JSON" | jq -r '.[]' 2>/dev/null || true)
 fi
 
+# Field 5 → the names that existed at the merge, before anything reads it: the
+# dating below, required-absent and absent-allowlisted all mean "was there at the
+# merge". JUDGED_NAMES are the names those ask about: today's required set, every
+# merge-time set in the ledger (an extra name costs a lookup, never a verdict)
+# and the expected-present set. Built once: nearly every row has a late entry.
+JUDGED_NAMES="$(
+    {
+        [ "${#REQ_NAMES[@]}" -eq 0 ] || printf '%s\n' "${REQ_NAMES[@]}"
+        if [ -f "$SNAPSHOT_LEDGER" ] && command -v jq >/dev/null 2>&1 && \
+           { [ -z "${POSTMORTEM_REQUIRED_CONTEXTS+x}" ] || [ -n "$req_ctx_raw" ]; }; then
+            jq -r '(.requiredContexts // [])[]' "$SNAPSHOT_LEDGER" 2>/dev/null || true
+        fi
+        [ -z "$exp_present_raw" ] || printf '%s\n' "$exp_present_raw"
+    } | tr -d '\r' | sed '/^$/d' | sort -u
+)"
+for _i in "${!ROWS[@]}"; do
+    _r="${ROWS[$_i]}"
+    _rest="${_r#*$'\t'}"; _rest="${_rest#*$'\t'}"; _rest="${_rest#*$'\t'}"; _rest="${_rest#*$'\t'}"
+    _present="${_rest%%$'\t'*}"
+    case "$_present" in *$'\x1f'*) ;; *) continue ;; esac
+    _head="${_r%"$_rest"}"; _tail="${_rest#*$'\t'}"
+    _merged="${_r%$'\t'*}"; _merged="${_merged##*$'\t'}"
+    set_present_at_merge "$_present" "$_merged" "$JUDGED_NAMES"
+    ROWS[_i]="$_head$PRESENT_AT_MERGE"$'\t'"$_tail"
+done
+
 # Earliest merge in the window at which each required context was OBSERVED
 # PRESENT. A context absent from a PR that merged BEFORE that date is not an
 # escape — the context did not exist (or was not yet wired) then.
@@ -1073,6 +1254,7 @@ for row in "${ROWS[@]}"; do
         # (non-load-bearing) override parts (the live rollup is the same in-time
         # source the label decision was made against, so moot-filtering here is
         # self-consistent). Keeps red-checks + load-bearing overrides.
+        redchecks="$(resolve_red_checks "$redchecks" "$merged_at")"
         [ -n "$redchecks" ] && trigger="red-check: ${redchecks}"
         if [ -n "$OVERRIDE_LABELS" ] && [ -n "$labels" ]; then
             for lbl in $OVERRIDE_LABELS; do
