@@ -41,7 +41,7 @@ deny() {
   exit 0
 }
 
-[ "${SMATCHET_ACK_BRANCH_DRIFT:-}" = "1" ] && exit 0
+[ "${SMATCHET_ACK_BRANCH_DRIFT:-}" = "1" ] && { cat >/dev/null; exit 0; }
 
 PROJ="${CLAUDE_PROJECT_DIR:-$(pwd)}"
 INPUT="$(cat || true)"

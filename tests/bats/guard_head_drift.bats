@@ -292,3 +292,21 @@ invoke_hook_nojq() { # $1 = tool_name, $2 = command, $3 = description
     SMATCHET_ACK_BRANCH_DRIFT=1 run invoke_hook Bash "git commit -m x"
     assert_allowed
 }
+
+# A hook that exits before reading its input breaks the harness's (and a test's) write into the pipe. The writer
+# starts late here, and SIGPIPE is ignored as on a CI runner, so the broken write is reliably reported.
+@test "a switched-off hook still reads its input, so a late writer is not cut off" {
+    local hook setting
+    while read -r hook setting; do
+        run bash -c 'trap "" PIPE; { sleep 0.3; printf "%s\n" "{}"; } | env "$1" bash "$2"' _ \
+            "$setting" "$(dirname "$HOOK")/$hook"
+        [ "$status" -eq 0 ]
+        [ -z "$output" ] || { echo "$hook: $output"; false; }
+    done <<'HOOKS'
+guard-head-drift.sh SMATCHET_ACK_BRANCH_DRIFT=1
+guard-plan-lock.sh SMATCHET_REQUIRE_PLAN_LOCK=0
+guard-shared-tree.sh SMATCHET_ALLOW_SHARED_SWITCH=1
+pretool-workflow-fleet-preflight.sh SMATCHET_FLEET_PREFLIGHT_HOOK=0
+pretool-edit-p4-lock-check.sh SMATCHET_AGENT_VCS=git
+HOOKS
+}

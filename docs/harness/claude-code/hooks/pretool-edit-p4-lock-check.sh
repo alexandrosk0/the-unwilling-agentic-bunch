@@ -5,7 +5,7 @@
 #
 # Always deployed by `setup-harness.sh` into `.claude/hooks/` and registered on
 # the PreToolUse Edit|Write|MultiEdit matcher, but SELF-GATED: the first line of
-# the body exits 0 immediately unless `SMATCHET_AGENT_VCS=p4`, so it is inert in
+# the body reads its input and exits 0 unless `SMATCHET_AGENT_VCS=p4`, so it is inert in
 # the default git mode and only does work when the session opts into p4.
 # `.claude/` is gitignored; the template here is what survives commit.
 #
@@ -28,7 +28,7 @@
 set -u
 
 # --- Opt-out: hook only fires when the session is in dual-VCS p4 mode ----
-[ "${SMATCHET_AGENT_VCS:-git}" = "p4" ] || exit 0
+[ "${SMATCHET_AGENT_VCS:-git}" = "p4" ] || { cat >/dev/null; exit 0; }
 
 # --- Skip if p4 CLI is unreachable (no-op rather than fail) --------------
 P4_BIN="${P4_BIN:-p4}"

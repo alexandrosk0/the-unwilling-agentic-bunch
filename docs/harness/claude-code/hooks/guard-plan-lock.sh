@@ -90,7 +90,7 @@ HOOK_T0=$SECONDS
 # Override reaches the hook only via the session env (the hook reads its own env
 # before the tool runs; an inline `SMATCHET_REQUIRE_PLAN_LOCK=0 <edit>` prefix
 # does NOT work).
-[ "${SMATCHET_REQUIRE_PLAN_LOCK:-1}" = "0" ] && exit 0
+[ "${SMATCHET_REQUIRE_PLAN_LOCK:-1}" = "0" ] && { cat >/dev/null; exit 0; }
 
 json_escape() { # backslash, double-quote and every control character (U+0001-U+001F, U+007F)
   local s="$1" out="" c i
