@@ -1643,29 +1643,23 @@ def _select_sanitizer_preset(status_line: str) -> str:
 
     - TSAN / ThreadSanitizer  → `ninja-tsan-linux` (the only TSAN preset).
     - UBSAN / UndefinedBehaviorSanitizer → `ninja-clang-asan`, the clang-cl
-      preset a Windows Clang sanitizer lane builds. On clang-cl it is
-      ASan-only: the host's sanitizer CMake routes every MSVC-ABI compiler
-      (clang-cl included) through the MSVC branch, which has no UBSan, so this
-      preset reproduces the ASan half of such a lane and cannot reproduce a
-      UBSan finding on Windows. UBSan proper runs only on native Clang, in the
-      project's Linux sanitizer lane; reproduce a UBSan-only finding there.
+      preset a Windows Clang sanitizer lane builds. The host's sanitizer CMake
+      gives it ASan + UBSan. A finding in the unit tests reproduces only when
+      it is configured with the lane's own `-D` flags (tests built + sanitized).
     - ASAN / everything else → `ninja-msvc-asan` (the "Sanitizer (ASAN via MSVC)"
       PR lane).
 
     Order matters: check TSAN then UBSAN then fall through to ASAN, because a
     combined "ASan+UBSan" line contains both tokens and must map to the clang
-    preset (the lane that named it built that preset, so its ASan half is
-    reproducible there). Before 2026-07 both branches returned an ASAN preset,
-    so a TSAN (data-race) failure was handed an ASAN build that can never
-    reproduce it (`core-scripts-python-02`); the auto-act repro then always
-    failed to reproduce and the debug loop stalled.
+    preset (the lane that named it built that preset). Before 2026-07 both
+    branches returned an ASAN preset, so a TSAN (data-race) failure was handed
+    an ASAN build that can never reproduce it (`core-scripts-python-02`); the
+    auto-act repro then always failed to reproduce and the debug loop stalled.
     """
     s = status_line.lower()
     if "tsan" in s or "threadsanitizer" in s:
         return "ninja-tsan-linux"
     if "ubsan" in s or "undefinedbehaviorsanitizer" in s:
-        # ASan-only on clang-cl: a UBSan finding does not reproduce under this
-        # preset on Windows; it needs the project's native-Clang Linux lane.
         return "ninja-clang-asan"
     return "ninja-msvc-asan"
 
@@ -2680,8 +2674,12 @@ AUTO_ACT_SANITIZER_PROMPT = (
     "is crash-class), apply the smallest fix that resolves the sanitizer "
     "error under the touched subsystem's leaf AGENTS.md invariants, and "
     "strip every `[temp-debug]` marker.\n"
-    "  5. Build with `cmake --build --preset {sanitizer_preset}` and run "
-    "`ctest --output-on-failure` in the build dir to confirm the fix.\n"
+    "  5. Configure with `cmake --preset {sanitizer_preset}` plus the `-D` flags "
+    "of the failed CI job's configure step (read them in its workflow file; the "
+    "preset alone may build no tests), "
+    "build with `cmake --build --preset {sanitizer_preset}`, and run "
+    "`ctest --no-tests=error --output-on-failure` in the build dir to confirm "
+    "the fix.\n"
     "  6. `git commit` with a message of the form "
     "`fix(sanitizer): resolve ASAN/UBSAN finding on PR #{pr}` and `git push`.\n\n"
     "Auto-act head_sha at dispatch was {head_sha}. If the PR's head has moved "
@@ -2915,8 +2913,7 @@ def maybe_auto_act(state: dict[str, Any], entry: dict[str, Any]) -> dict[str, An
         # merge-gates poller includes the check name; best-effort parse.
         failing_test = _extract_failing_test_from_status(status_line)
         # Select the preset that actually reproduces the failing sanitizer
-        # (TSAN→tsan preset, UBSAN→the clang-cl preset, ASan-only on Windows,
-        # ASAN→msvc); see the helper.
+        # (TSAN→tsan preset, UBSAN→the clang-cl preset, ASAN→msvc); see the helper.
         sanitizer_preset = _select_sanitizer_preset(status_line)
         prompt = AUTO_ACT_SANITIZER_PROMPT.format(
             pr=pr, owner=owner, repo=repo,
