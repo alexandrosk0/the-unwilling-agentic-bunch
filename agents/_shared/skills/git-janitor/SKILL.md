@@ -40,7 +40,7 @@ These are non-negotiable stops; the bash that enforces the mechanical ones is in
 - **Act on a rewritten layer history** — never. When the backstop bump proposer (REFERENCE.md § Backstop bump proposer) finds the host's pinned layer commit is not an ancestor of the layer's `develop`, HALT and surface it.
 - **One invocation cleans one repo.** The layer repo's PRs and branches are a second pass run against the layer repo, never a cross-repo delete from this one.
 - **Skip the regression gate** — never, even for a docs-only batch, except under the FF-clean exception (which substitutes `test-all.sh`). A broken `develop` blocks all future work.
-- **Merge without authorisation** — a user request to merge the open PRs (or a standing `governance.auto_merge: on`, autonomous mode for PRs this session owns, "merge when green", a watcher entry with `authorized: true`) authorises those PRs. Report every other PR; do not merge it ([`merge-gates.md`](../../../../docs/agent-rules/merge-gates.md), **Auto-`gh pr ready` + merge**).
+- **Merge without authorisation** — a user request to merge the open PRs (or a standing `governance.auto_merge: on`, autonomous mode, "merge when green", a watcher entry with `authorized: true`) authorises those PRs. With autonomous mode on, a standing grant covers only PRs this session owns or the request names. Report every other PR; do not merge it ([`merge-gates.md`](../../../../docs/agent-rules/merge-gates.md), **Auto-`gh pr ready` + merge**).
 
 ## FF-clean docs-batch exception (the decision)
 
