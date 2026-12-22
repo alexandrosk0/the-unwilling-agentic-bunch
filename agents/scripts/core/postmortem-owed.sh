@@ -475,28 +475,31 @@ gate_conclusion() {
     ' 2>/dev/null | tr -d '\r' || echo ""
 }
 
-# cr_ruling_at_merge <pr> <merged-at> — what the `CR findings` gate said about the
-# head AT THE MERGE: SUCCESS, OVERRIDDEN, PENDING, FAILURE, ERROR, ABSENT, or
-# UNKNOWN when it cannot be read. Read from the REST status history, because the
+# cr_ruling_at_merge <pr> <merged-at> — set $CR_RULING to what the `CR findings`
+# gate said about the head AT THE MERGE: SUCCESS, OVERRIDDEN, PENDING, FAILURE,
+# ERROR, ABSENT, or UNKNOWN when it cannot be read. A global, not stdout, so the
+# last PR's answer is kept and the callers below share one lookup. Read from the REST status history, because the
 # rollup keeps only the NEWEST status per context and that one can postdate the
 # merge: stripping the labels off a merged PR re-runs the gate, which posts a
-# fresh PENDING (#2370, #2376). A status with no timestamp is kept (unknown is
+# fresh PENDING (#2370, #2376) or FAILURE (#2751, #2791). A status with no timestamp is kept (unknown is
 # not "after").
 #
 # OVERRIDDEN is a `success` the cr-out-of-band label itself posted (description
 # "… gate overridden", .github/actions/cr-finding-gate). It says the waiver
 # worked, not that the head was reviewed, so it must never read as the gate
 # ruling green on its own (#2561 and six more).
+CR_RULING="" CR_RULING_PR=""
 cr_ruling_at_merge() {
     local sha rows
+    [ "$CR_RULING_PR" != "$1" ] || return 0
+    CR_RULING_PR="$1" CR_RULING=UNKNOWN
     sha="$(gh api "repos/$REPO/pulls/$1" --jq '.head.sha // ""' 2>/dev/null | tr -d '\r')" || sha=""
-    [ -n "$sha" ] || { echo UNKNOWN; return 0; }
+    [ -n "$sha" ] || return 0
     rows="$(gh api --paginate "repos/$REPO/commits/$sha/statuses?per_page=100" --jq '
         .[] | select((.context // "") | startswith("CR findings"))
-        | [(.created_at // ""), (.state // ""), (.description // "")] | @tsv' 2>/dev/null)" \
-        || { echo UNKNOWN; return 0; }
+        | [(.created_at // ""), (.state // ""), (.description // "")] | @tsv' 2>/dev/null)" || return 0
     # Newest first from the API, so a strict `>` keeps the newest of a same-second tie.
-    printf '%s\n' "$rows" | tr -d '\r' | awk -F '\t' -v merged="$2" '
+    CR_RULING="$(printf '%s\n' "$rows" | tr -d '\r' | awk -F '\t' -v merged="$2" '
         NF >= 2 && (merged == "" || $1 == "" || ($1 "") <= (merged "")) {
             if (!seen || ($1 "") > (best "")) { seen = 1; best = $1; state = toupper($2); desc = $3 }
         }
@@ -504,14 +507,47 @@ cr_ruling_at_merge() {
             if (!seen) print "ABSENT"
             else if (state == "SUCCESS" && desc ~ /gate overridden/) print "OVERRIDDEN"
             else print state
-        }'
+        }')" || CR_RULING=UNKNOWN
+}
+
+# cr_red_at_merge <trigger> — <trigger> with a `CR findings*` name taken out of its
+# red-check part when $CR_RULING says the context was not red at the merge.
+# Needed because the red-check column reads the newest status, which the gate
+# re-posts as FAILURE once the labels come off. OVERRIDDEN leaves the waiver as
+# the trigger, unless the label is still there to name it.
+cr_red_at_merge() {
+    local trig="$1"
+    case "$CR_RULING" in SUCCESS|OVERRIDDEN) ;; *) printf '%s' "$trig"; return 0 ;; esac
+    trig="$(printf '%s' "$trig" | awk '
+        BEGIN { RS = "\001" }
+        {
+            n = split($0, part, "; ")
+            for (i = 1; i <= n; i++) {
+                if (part[i] ~ /^red-check: /) {
+                    m = split(substr(part[i], 12), name, ", "); kept = ""
+                    for (j = 1; j <= m; j++) if (name[j] !~ /^CR findings/) kept = kept (kept == "" ? "" : ", ") name[j]
+                    if (kept == "") continue
+                    part[i] = "red-check: " kept
+                }
+                out = out (out == "" ? "" : "; ") part[i]
+            }
+            printf "%s", out
+        }')"
+    if [ "$CR_RULING" = OVERRIDDEN ]; then
+        case "$trig" in
+            *"override: cr-out-of-band"*) ;;
+            *) trig="${trig:+$trig; }override: cr-out-of-band (label removed after the merge)" ;;
+        esac
+    fi
+    printf '%s' "$trig"
 }
 
 # cr_waiver_is_moot <pr> <merged-at> — 0 when cr-out-of-band dismissed nothing:
 # the gate ruled SUCCESS by itself, or the label greened a PR the gate passes by
 # policy anyway. PENDING / red / absent / unreadable keeps the trigger.
 cr_waiver_is_moot() {
-    case "$(cr_ruling_at_merge "$1" "$2")" in
+    cr_ruling_at_merge "$1" "$2"
+    case "$CR_RULING" in
         SUCCESS) return 0 ;;
         OVERRIDDEN) pr_cr_review_exempt "$1" ;;
         *) return 1 ;;
@@ -541,7 +577,7 @@ override_is_moot() {
             # Moot iff the Intent section gate passed on its own (gate-specific,
             # like Coverage/Perf). pr-intent-capture-hardening #5 / ADR-0022.
             [ "$(gate_conclusion "$pr" 'Intent section')" = "SUCCESS" ] ;;
-        cr-out-of-band)
+        cr-out-of-band|"cr-out-of-band (label removed after the merge)")
             # Moot iff the required `CR findings` StatusContext ruled SUCCESS on
             # its own — then the label dismissed nothing. A SUCCESS the label
             # itself posted is the waiver at work, not a ruling. PENDING / non-SUCCESS /
@@ -596,7 +632,7 @@ filter_moot_overrides() {
 # blind). schema=1: {"pr","mergeCommit","redChecks":[...],"overrideLabels":[...]}.
 SNAPSHOT_LEDGER="${SNAPSHOT_LEDGER:-docs/self-improvement/merge-snapshots.jsonl}"
 
-# snapshot_trigger <pr> <mergeCommit> — print the trigger derived from the most
+# snapshot_trigger <pr> <mergeCommit> [<plan-lock-green>] — print the trigger derived from the most
 # recent ledger line matching BOTH pr and mergeCommit (redChecks / overrideLabels
 # non-empty, or the gates verdict GATES_SKIPPED), or nothing if no such line
 # exists. A GATES_SKIPPED row is a trigger on its own: SKIP_MERGE_GATES bypassed
@@ -605,23 +641,23 @@ SNAPSHOT_LEDGER="${SNAPSHOT_LEDGER:-docs/self-improvement/merge-snapshots.jsonl}
 # verdict — GATES_PASSED, another canonical token (merge-snapshot-append.sh
 # header) or an unknown one — adds nothing and is never an error: the
 # redChecks / overrideLabels parts still decide (fail open on the verdict, as
-# the ledger writer is). One label is judged against redChecks: plan-lock-out-of-band
-# waives `Plan-lock gate` and nothing else, so on a GATES_PASSED row (redChecks
-# written at the decision instant, lossless) without that check red it waived
-# nothing and is no trigger. A BACKFILLED row read redChecks after the merge
-# (lossy, ADR-0017) and keeps it; so does every other label, whose signal
-# redChecks does not fully capture. Requires jq; degrades to "no entry" (empty output)
+# the ledger writer is). <plan-lock-green> = 1 is the caller's evidence that
+# `Plan-lock gate`, the only check plan-lock-out-of-band waives, was green: then a
+# GATES_PASSED row that does not name that check red waived nothing with the
+# label, and it is no trigger. redChecks alone is not enough, since a hand-run
+# append writes it empty and safe-admin-merge.sh omits a waived PENDING gate.
+# A BACKFILLED row (read after the merge, lossy) keeps the label. Requires jq; degrades to "no entry" (empty output)
 # when jq is absent so the live fallback still runs.
 snapshot_trigger() {
     local pr="$1" mc="$2"
     [ -f "$SNAPSHOT_LEDGER" ] || return 0
     command -v jq >/dev/null 2>&1 || return 0
-    jq -rj --argjson pr "$pr" --arg mc "$mc" '
+    jq -rj --argjson pr "$pr" --arg mc "$mc" --arg plGreen "${3:-0}" '
         select(.pr == $pr and .mergeCommit == $mc)
         | [ (if (.gates // "") == "GATES_SKIPPED"
              then "gates-skipped: merge-gate poll bypassed (SKIP_MERGE_GATES)" else empty end),
             (if (.redChecks | length) > 0 then "red-check: " + (.redChecks | join(", ")) else empty end),
-            ( (.gates == "GATES_PASSED" and ((.redChecks // []) | index("Plan-lock gate") | not)) as $planLockGreen
+            ( ($plGreen == "1" and .gates == "GATES_PASSED" and ((.redChecks // []) | index("Plan-lock gate") | not)) as $planLockGreen
               | .overrideLabels[]?
               | select((. == "plan-lock-out-of-band" and $planLockGreen) | not)
               | "override: " + .) ]
@@ -870,7 +906,9 @@ while :; do
         # PR merged recently can drop out of the window without a trace (#2620,
         # #2642, #2659). Say so: the result below covers less than usual.
         if [ "$_fetch_limit" -lt "$FETCH_N" ]; then
-            echo "postmortem-owed: scanned a REDUCED window (newest $_fetch_limit PRs instead of $FETCH_N, after a GitHub error) — an older PR merged recently may be missed; re-run later" >&2
+            _reduced="postmortem-owed: scanned a REDUCED window (newest $_fetch_limit PRs instead of $FETCH_N, after a GitHub error) — an older PR merged recently may be missed; re-run later"
+            # The SessionStart hook hands the session stdout only.
+            if [ "$MODE" = nudge ]; then echo "$_reduced"; else echo "$_reduced" >&2; fi
         fi
         break
     fi
@@ -1020,6 +1058,14 @@ for row in "${ROWS[@]}"; do
         # the lossy live rollup. The override-label part still flags regardless (a
         # bypass owes a postmortem); the red-check part adds WHAT it bypassed.
         trigger="$(snapshot_trigger "$num" "$mergecommit")"
+        case "$trigger" in
+            *"override: plan-lock-out-of-band"*)
+                # The gate does not run on label events, so its live conclusion is
+                # evidence about the merge.
+                if [ "$(gate_conclusion "$num" '^Plan-lock gate$')" = "SUCCESS" ]; then
+                    trigger="$(snapshot_trigger "$num" "$mergecommit" 1)"
+                fi ;;
+        esac
     else
         # FALLBACK (documented degraded path): no ledger entry (un-instrumented /
         # pre-ledger merge) → derive from the live (curated) query, then drop moot
@@ -1034,6 +1080,13 @@ for row in "${ROWS[@]}"; do
                 esac
             done
         fi
+        case "$trigger" in
+            *"override: cr-out-of-band"*|*"red-check: "*"CR findings"*)
+                # Looked up here, not in the subshells below, so it is read once.
+                cr_ruling_at_merge "$num" "$merged_at"
+                trigger="$(cr_red_at_merge "$trigger")"
+                case "$CR_RULING" in SUCCESS|OVERRIDDEN) cr_state="" ;; esac ;;   # settled here
+        esac
         [ -n "$trigger" ] && trigger="$(filter_moot_overrides "$num" "$trigger" "$merged_at")"
     fi
     # Broken-lane downgrade (bucket-lane-status-broken-sentinel-auditable, PR-3):
@@ -1208,13 +1261,13 @@ for row in "${ROWS[@]}"; do
     if [ -n "$cr_part" ] && ! pr_has_cr_oob "$num" "$labels" "$mergecommit" \
        && ! pr_cr_review_exempt "$num"; then
         if [ "$cr_state" != "ABSENT" ]; then
-            cr_at_merge="$(cr_ruling_at_merge "$num" "$merged_at")"
-            case "$cr_at_merge" in
+            cr_ruling_at_merge "$num" "$merged_at"
+            case "$CR_RULING" in
                 SUCCESS)    cr_part="" ;;
                 OVERRIDDEN) cr_part="override: cr-out-of-band (label removed after the merge)" ;;
                 ABSENT)     cr_part="cr-context-not-green: absent" ;;
                 UNKNOWN)    ;;   # unreadable: keep what the rollup said
-                *)          cr_part="cr-context-not-green: $cr_at_merge" ;;
+                *)          cr_part="cr-context-not-green: $CR_RULING" ;;
             esac
         fi
         [ -n "$cr_part" ] && trigger="${trigger:+$trigger; }$cr_part"

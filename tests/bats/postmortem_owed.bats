@@ -1824,6 +1824,8 @@ cr_pr() {
     printf '[{"number":%s,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"m%s"},"labels":%s,
       "statusCheckRollup":[{"__typename":"StatusContext","context":"CR findings (0 actionable)","state":"%s","startedAt":"2026-06-10T10:05:00Z"}]}]\n' \
         "$1" "$1" "$2" "$3" > "$PM_PRLIST_FIXTURE"
+    # The same head as gh pr view serves it, so a reader of the live rollup sees it too.
+    jq '{statusCheckRollup: .[0].statusCheckRollup}' "$PM_PRLIST_FIXTURE" > "$PM_DATA/rollup_$1.json"
 }
 
 # cr_status <state> <HH:MM> <description> — one REST status object.
@@ -1854,6 +1856,39 @@ WAIVED_DESC="cr-out-of-band + cr-disposition set — gate overridden"
     run_detector
     [[ "$output" == *"PR #9403 — override: cr-out-of-band (label removed after the merge)"* ]]
     [[ "$output" != *"cr-context-not-green"* ]]
+}
+
+@test "cr at merge: a FAILURE posted after the merge is no red check of a head that was green (#2791 shape)" {
+    cr_pr 9405 '[]' FAILURE
+    printf '[%s,%s]' "$(cr_status failure 10:05 'no review')" "$(cr_status success 09:50 'CodeRabbit clean review')" > "$PM_DATA/statuses_9405.json"
+    run_detector
+    [[ "$output" != *"PR #9405"* ]]
+}
+
+@test "cr at merge: a post-merge FAILURE over a waived green owes as the override, not as a red check" {
+    local n
+    for n in 9406 9407; do   # label stripped, label kept
+        if [ "$n" = 9406 ]; then cr_pr "$n" '[]' FAILURE; else cr_pr "$n" '[{"name":"cr-out-of-band"}]' FAILURE; fi
+        printf '[%s,%s]' "$(cr_status failure 10:05 'no review')" "$(cr_status success 09:50 "$WAIVED_DESC")" > "$PM_DATA/statuses_$n.json"
+        run_detector
+        [[ "$output" == *"PR #$n — override: cr-out-of-band"* ]] || { echo "$n: $output"; false; }
+        [[ "$output" != *"red-check"* && "$output" != *"cr-context-not-green"* ]]
+        [ "$(grep -o 'override:' <<< "$output" | wc -l)" -eq 1 ]
+    done
+}
+
+@test "cr at merge: FAILURE at the merge stays a red check, and other red checks survive the split" {
+    cr_pr 9408 '[]' FAILURE
+    printf '[%s]' "$(cr_status failure 09:50 '2 findings')" > "$PM_DATA/statuses_9408.json"
+    run_detector
+    [[ "$output" == *"PR #9408 — red-check: CR findings (0 actionable)"* ]]
+    cr_pr 9409 '[]' FAILURE
+    jq '.[0].statusCheckRollup += [{__typename: "CheckRun", name: "Windows + MSVC", status: "COMPLETED", conclusion: "FAILURE", startedAt: "2026-06-10T09:00:00Z"}]' \
+        "$PM_PRLIST_FIXTURE" > "$PM_PRLIST_FIXTURE.new" && mv "$PM_PRLIST_FIXTURE.new" "$PM_PRLIST_FIXTURE"
+    printf '[%s,%s]' "$(cr_status failure 10:05 'no review')" "$(cr_status success 09:50 'CodeRabbit clean review')" > "$PM_DATA/statuses_9409.json"
+    run_detector
+    [[ "$output" == *"PR #9409 — red-check: Windows + MSVC"* ]]
+    [[ "$output" != *"CR findings"* ]]
 }
 
 @test "cr at merge: an unreadable status history keeps the rollup verdict" {
@@ -1916,7 +1951,28 @@ WAIVED_DESC="cr-out-of-band + cr-disposition set — gate overridden"
 # plan-lock-out-of-band on a snapshot row is judged against its redChecks
 # ============================================================================
 
+# planlock_live <pr> <conclusion> — the Plan-lock gate run on the PR's live head.
+planlock_live() {
+    printf '{"statusCheckRollup":[{"__typename":"CheckRun","name":"Plan-lock gate","status":"COMPLETED","conclusion":"%s","startedAt":"2026-06-10T09:00:00Z"}]}' "$2" > "$PM_DATA/rollup_$1.json"
+}
+
+@test "plan-lock waiver: an empty redChecks does not hide a gate that was red, or not reported (hand-run append)" {
+    prlist <<'JSON'
+[{"number":9424,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p4"},"labels":[],"statusCheckRollup":[]},
+ {"number":9425,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p5"},"labels":[],"statusCheckRollup":[]}]
+JSON
+    {
+        echo '{"pr":9424,"mergeCommit":"p4","gates":"GATES_PASSED","redChecks":[],"overrideLabels":["plan-lock-out-of-band"]}'
+        echo '{"pr":9425,"mergeCommit":"p5","gates":"GATES_PASSED","redChecks":[],"overrideLabels":["plan-lock-out-of-band"]}'
+    } > "$SNAPSHOT_LEDGER"
+    planlock_live 9424 FAILURE
+    run_detector
+    [[ "$output" == *"PR #9424 — override: plan-lock-out-of-band"* ]]
+    [[ "$output" == *"PR #9425 — override: plan-lock-out-of-band"* ]]
+}
+
 @test "plan-lock waiver: a GATES_PASSED row without Plan-lock gate red owes nothing for the label" {
+    planlock_live 9420 SUCCESS
     prlist <<'JSON'
 [{"number":9420,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p0"},"labels":[],"statusCheckRollup":[]}]
 JSON
@@ -1927,6 +1983,7 @@ JSON
 }
 
 @test "plan-lock waiver: Plan-lock gate red, or a BACKFILLED row, still owes" {
+    planlock_live 9421 SUCCESS; planlock_live 9422 SUCCESS   # re-run green since
     prlist <<'JSON'
 [{"number":9421,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p1"},"labels":[],"statusCheckRollup":[]},
  {"number":9422,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p2"},"labels":[],"statusCheckRollup":[]}]
@@ -1941,6 +1998,7 @@ JSON
 }
 
 @test "plan-lock waiver: dropping it keeps the other labels of the row" {
+    planlock_live 9423 SUCCESS
     prlist <<'JSON'
 [{"number":9423,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p3"},"labels":[],"statusCheckRollup":[]}]
 JSON
@@ -1958,4 +2016,13 @@ JSON
     run_detector
     [ "$status" -eq 0 ]
     [[ "$output" == *"REDUCED window (newest 30 PRs instead of 60"* ]]
+}
+
+@test "fetch: --nudge says it on stdout, the only stream a SessionStart hook passes on" {
+    prlist <<'JSON'
+[{"number":9431,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"w1"},"labels":[],"statusCheckRollup":[]}]
+JSON
+    export STUB_PRLIST_FAIL_ABOVE=30
+    run bash -c 'bash "$1" --nudge 2>/dev/null' _ "$SCRIPT"
+    [[ "$output" == *"REDUCED window"* ]]
 }
