@@ -123,8 +123,28 @@ case "$1" in
                 pr="${path#*/pulls/}"; pr="${pr%%/*}"
                 if [ -f "$PM_DATA/prfiles_${pr}.txt" ]; then cat "$PM_DATA/prfiles_${pr}.txt"; else echo "Source/Core/src/Feature.cpp"; fi
                 exit 0 ;;
+            # CR findings status history (cr_ruling_at_merge). The head sha of PR
+            # <n> is head<n>; statuses_<n>.json overrides the history, which by
+            # default is the StatusContexts of the PR's own rollup fixture.
+            # STUB_STATUSES_FAIL makes the history unreadable.
+            */commits/head*/statuses*)
+                [ -n "${STUB_STATUSES_FAIL:-}" ] && { echo "HTTP 502" >&2; exit 1; }
+                pr="${path#*/commits/head}"; pr="${pr%%/*}"
+                jqf=""; prev=""
+                for a in "$@"; do [ "$prev" = "--jq" ] && jqf="$a"; prev="$a"; done
+                if [ -f "$PM_DATA/statuses_${pr}.json" ]; then
+                    jq -r "$jqf" "$PM_DATA/statuses_${pr}.json"
+                else
+                    jq --argjson n "$pr" '[.[] | select(.number == $n) | .statusCheckRollup[]?
+                        | select(.__typename == "StatusContext")
+                        | {context, state: (.state | ascii_downcase),
+                           created_at: (.createdAt // .startedAt // null), description: "fixture"}]
+                        | reverse' "$PM_PRLIST_FIXTURE" | jq -r "$jqf"
+                fi
+                exit 0 ;;
             */pulls/*)
                 pr="${path##*/pulls/}"
+                case "$*" in *".head.sha"*) echo "head$pr"; exit 0 ;; esac
                 if [ -f "$PM_DATA/prmeta_${pr}.txt" ]; then cat "$PM_DATA/prmeta_${pr}.txt"; else echo "someone feature/branch"; fi
                 exit 0 ;;
         esac
@@ -1792,4 +1812,150 @@ JSON
 JSON
     run_detector
     [[ "$output" != *"PR #9315"* ]]
+}
+
+# ============================================================================
+# CR findings evidence is read AT THE MERGE, and a waiver's own green is not one
+# ============================================================================
+
+# cr_pr <number> <labels-json> <live-state> — one merged PR (merged 10:00) whose
+# rollup carries one CR findings context.
+cr_pr() {
+    printf '[{"number":%s,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"m%s"},"labels":%s,
+      "statusCheckRollup":[{"__typename":"StatusContext","context":"CR findings (0 actionable)","state":"%s","startedAt":"2026-06-10T10:05:00Z"}]}]\n' \
+        "$1" "$1" "$2" "$3" > "$PM_PRLIST_FIXTURE"
+}
+
+# cr_status <state> <HH:MM> <description> — one REST status object.
+cr_status() {
+    printf '{"context":"CR findings (0 actionable)","state":"%s","created_at":"2026-06-10T%s:00Z","description":"%s"}' "$1" "$2" "$3"
+}
+
+WAIVED_DESC="cr-out-of-band + cr-disposition set — gate overridden"
+
+@test "cr at merge: a PENDING posted after the merge does not flag a head that was green at the merge" {
+    cr_pr 9401 '[]' PENDING
+    printf '[%s,%s]' "$(cr_status pending 10:05 awaiting)" "$(cr_status success 09:50 'CodeRabbit clean review')" > "$PM_DATA/statuses_9401.json"
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"PR #9401"* ]]
+}
+
+@test "cr at merge: PENDING before the merge is still flagged, whatever came after" {
+    cr_pr 9402 '[]' PENDING
+    printf '[%s,%s]' "$(cr_status pending 10:05 awaiting)" "$(cr_status pending 09:50 awaiting)" > "$PM_DATA/statuses_9402.json"
+    run_detector
+    [[ "$output" == *"PR #9402 — cr-context-not-green: PENDING"* ]]
+}
+
+@test "cr at merge: a waiver whose label was stripped after the merge owes as the override (#2370 shape)" {
+    cr_pr 9403 '[]' PENDING
+    printf '[%s,%s]' "$(cr_status pending 10:05 awaiting)" "$(cr_status success 09:50 "$WAIVED_DESC")" > "$PM_DATA/statuses_9403.json"
+    run_detector
+    [[ "$output" == *"PR #9403 — override: cr-out-of-band (label removed after the merge)"* ]]
+    [[ "$output" != *"cr-context-not-green"* ]]
+}
+
+@test "cr at merge: an unreadable status history keeps the rollup verdict" {
+    cr_pr 9404 '[]' PENDING
+    export STUB_STATUSES_FAIL=1
+    run_detector
+    [[ "$output" == *"PR #9404 — cr-context-not-green: PENDING"* ]]
+}
+
+@test "cr waiver: a green the label posted owes on the live path, with and without Core source" {
+    local n
+    for n in 9411 9412; do
+        cr_pr "$n" '[{"name":"cr-out-of-band"}]' SUCCESS
+        printf '[%s]' "$(cr_status success 09:50 "$WAIVED_DESC")" > "$PM_DATA/statuses_$n.json"
+        [ "$n" = 9411 ] && echo '{"files":[{"path":"docs/plans/active/x.md"}]}' > "$PM_DATA/files_$n.json"
+        [ "$n" = 9412 ] && echo '{"files":[{"path":"Source/Core/src/X.cpp"}]}' > "$PM_DATA/files_$n.json"
+        run_detector
+        [[ "$output" == *"PR #$n — override: cr-out-of-band"* ]] || { echo "$n: $output"; false; }
+    done
+}
+
+@test "cr waiver: a green the label posted owes on the snapshot path, with and without Core source" {
+    local n
+    for n in 9413 9414; do
+        cr_pr "$n" '[]' SUCCESS
+        echo "{\"pr\":$n,\"mergeCommit\":\"m$n\",\"gates\":\"GATES_PASSED\",\"redChecks\":[],\"overrideLabels\":[\"cr-out-of-band\"]}" > "$SNAPSHOT_LEDGER"
+        printf '[%s]' "$(cr_status success 09:50 "$WAIVED_DESC")" > "$PM_DATA/statuses_$n.json"
+        [ "$n" = 9413 ] && echo '{"files":[{"path":"docs/plans/active/x.md"}]}' > "$PM_DATA/files_$n.json"
+        [ "$n" = 9414 ] && echo '{"files":[{"path":"Source/Core/src/X.cpp"}]}' > "$PM_DATA/files_$n.json"
+        run_detector
+        [[ "$output" == *"PR #$n — override: cr-out-of-band"* ]] || { echo "$n: $output"; false; }
+    done
+}
+
+@test "cr waiver: a real clean review under the label owes nothing on the live path" {
+    cr_pr 9415 '[{"name":"cr-out-of-band"}]' SUCCESS
+    printf '[%s]' "$(cr_status success 09:50 'CodeRabbit clean review')" > "$PM_DATA/statuses_9415.json"
+    echo '{"files":[{"path":"Source/Core/src/X.cpp"}]}' > "$PM_DATA/files_9415.json"
+    run_detector
+    [[ "$output" != *"PR #9415"* ]]
+}
+
+@test "cr waiver: a label-posted green on a policy-exempt diff dismissed nothing" {
+    cr_pr 9416 '[{"name":"cr-out-of-band"}]' SUCCESS
+    printf '[%s]' "$(cr_status success 09:50 "$WAIVED_DESC")" > "$PM_DATA/statuses_9416.json"
+    echo 'docs/self-improvement/postmortems.md' > "$PM_DATA/prfiles_9416.txt"
+    run_detector
+    [[ "$output" != *"PR #9416"* ]]
+}
+
+@test "cr waiver: an unreadable status history keeps the override trigger" {
+    cr_pr 9417 '[{"name":"cr-out-of-band"}]' SUCCESS
+    echo '{"files":[{"path":"docs/notes.md"}]}' > "$PM_DATA/files_9417.json"
+    export STUB_STATUSES_FAIL=1
+    run_detector
+    [[ "$output" == *"PR #9417 — override: cr-out-of-band"* ]]
+}
+
+# ============================================================================
+# plan-lock-out-of-band on a snapshot row is judged against its redChecks
+# ============================================================================
+
+@test "plan-lock waiver: a GATES_PASSED row without Plan-lock gate red owes nothing for the label" {
+    prlist <<'JSON'
+[{"number":9420,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p0"},"labels":[],"statusCheckRollup":[]}]
+JSON
+    echo '{"pr":9420,"mergeCommit":"p0","gates":"GATES_PASSED","redChecks":[],"overrideLabels":["plan-lock-out-of-band"]}' > "$SNAPSHOT_LEDGER"
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"PR #9420"* ]]
+}
+
+@test "plan-lock waiver: Plan-lock gate red, or a BACKFILLED row, still owes" {
+    prlist <<'JSON'
+[{"number":9421,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p1"},"labels":[],"statusCheckRollup":[]},
+ {"number":9422,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p2"},"labels":[],"statusCheckRollup":[]}]
+JSON
+    {
+        echo '{"pr":9421,"mergeCommit":"p1","gates":"GATES_PASSED","redChecks":["Plan-lock gate"],"overrideLabels":["plan-lock-out-of-band"]}'
+        echo '{"pr":9422,"mergeCommit":"p2","gates":"BACKFILLED","redChecks":[],"overrideLabels":["plan-lock-out-of-band"]}'
+    } > "$SNAPSHOT_LEDGER"
+    run_detector
+    [[ "$output" == *"PR #9421 — red-check: Plan-lock gate; override: plan-lock-out-of-band"* ]]
+    [[ "$output" == *"PR #9422 — override: plan-lock-out-of-band"* ]]
+}
+
+@test "plan-lock waiver: dropping it keeps the other labels of the row" {
+    prlist <<'JSON'
+[{"number":9423,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p3"},"labels":[],"statusCheckRollup":[]}]
+JSON
+    echo '{"pr":9423,"mergeCommit":"p3","gates":"GATES_PASSED","redChecks":[],"overrideLabels":["plan-lock-out-of-band","perf-out-of-band"]}' > "$SNAPSHOT_LEDGER"
+    run_detector
+    [[ "$output" == *"PR #9423 — override: perf-out-of-band"* ]]
+    [[ "$output" != *"plan-lock-out-of-band"* ]]
+}
+
+@test "fetch: a window shrunk by a GitHub 504 says it is reduced" {
+    prlist <<'JSON'
+[{"number":9430,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"w0"},"labels":[],"statusCheckRollup":[]}]
+JSON
+    export STUB_PRLIST_FAIL_ABOVE=30
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"REDUCED window (newest 30 PRs instead of 60"* ]]
 }

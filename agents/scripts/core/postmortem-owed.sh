@@ -475,7 +475,50 @@ gate_conclusion() {
     ' 2>/dev/null | tr -d '\r' || echo ""
 }
 
-# override_is_moot <pr> <label> — return 0 (moot, drop) when the override was
+# cr_ruling_at_merge <pr> <merged-at> — what the `CR findings` gate said about the
+# head AT THE MERGE: SUCCESS, OVERRIDDEN, PENDING, FAILURE, ERROR, ABSENT, or
+# UNKNOWN when it cannot be read. Read from the REST status history, because the
+# rollup keeps only the NEWEST status per context and that one can postdate the
+# merge: stripping the labels off a merged PR re-runs the gate, which posts a
+# fresh PENDING (#2370, #2376). A status with no timestamp is kept (unknown is
+# not "after").
+#
+# OVERRIDDEN is a `success` the cr-out-of-band label itself posted (description
+# "… gate overridden", .github/actions/cr-finding-gate). It says the waiver
+# worked, not that the head was reviewed, so it must never read as the gate
+# ruling green on its own (#2561 and six more).
+cr_ruling_at_merge() {
+    local sha rows
+    sha="$(gh api "repos/$REPO/pulls/$1" --jq '.head.sha // ""' 2>/dev/null | tr -d '\r')" || sha=""
+    [ -n "$sha" ] || { echo UNKNOWN; return 0; }
+    rows="$(gh api --paginate "repos/$REPO/commits/$sha/statuses?per_page=100" --jq '
+        .[] | select((.context // "") | startswith("CR findings"))
+        | [(.created_at // ""), (.state // ""), (.description // "")] | @tsv' 2>/dev/null)" \
+        || { echo UNKNOWN; return 0; }
+    # Newest first from the API, so a strict `>` keeps the newest of a same-second tie.
+    printf '%s\n' "$rows" | tr -d '\r' | awk -F '\t' -v merged="$2" '
+        NF >= 2 && (merged == "" || $1 == "" || ($1 "") <= (merged "")) {
+            if (!seen || ($1 "") > (best "")) { seen = 1; best = $1; state = toupper($2); desc = $3 }
+        }
+        END {
+            if (!seen) print "ABSENT"
+            else if (state == "SUCCESS" && desc ~ /gate overridden/) print "OVERRIDDEN"
+            else print state
+        }'
+}
+
+# cr_waiver_is_moot <pr> <merged-at> — 0 when cr-out-of-band dismissed nothing:
+# the gate ruled SUCCESS by itself, or the label greened a PR the gate passes by
+# policy anyway. PENDING / red / absent / unreadable keeps the trigger.
+cr_waiver_is_moot() {
+    case "$(cr_ruling_at_merge "$1" "$2")" in
+        SUCCESS) return 0 ;;
+        OVERRIDDEN) pr_cr_review_exempt "$1" ;;
+        *) return 1 ;;
+    esac
+}
+
+# override_is_moot <pr> <label> <merged-at> — return 0 (moot, drop) when the override was
 # NON-load-bearing: its gated check passed on the head on its own, so the label
 # dismissed nothing. Return 1 (load-bearing → keep / owes a postmortem) otherwise.
 # Only a load-bearing override owes a postmortem (postmortems.md 2026-06-08 #991).
@@ -484,7 +527,7 @@ gate_conclusion() {
 # path ONLY (see the trigger-1 loop) — never on a snapshot-derived trigger, where
 # re-judging against the lossy live rollup could drop a real load-bearing override.
 override_is_moot() {
-    local pr="$1" label="$2"
+    local pr="$1" label="$2" merged_at="$3"
     case "$label" in
         tests-out-of-band)
             # Moot iff Test-delta gate passed AND the diff actually carried a test
@@ -500,25 +543,26 @@ override_is_moot() {
             [ "$(gate_conclusion "$pr" 'Intent section')" = "SUCCESS" ] ;;
         cr-out-of-band)
             # Moot iff the required `CR findings` StatusContext ruled SUCCESS on
-            # its own — then the label dismissed nothing. PENDING / non-SUCCESS /
+            # its own — then the label dismissed nothing. A SUCCESS the label
+            # itself posted is the waiver at work, not a ruling. PENDING / non-SUCCESS /
             # absent means the label was the exit from a wedged or red gate:
             # load-bearing, owes a postmortem, regardless of diff scope. This was
             # the one override exempted from the moot test (routed to a Core-cpp
             # scope heuristic instead), which hid the wedged-gate class (#1948) —
             # process/2026-08-06-postmortem-owed-cr-override-denoise-hides-wedged-gate.
-            [ "$(gate_conclusion "$pr" 'CR findings')" = "SUCCESS" ] ;;
+            cr_waiver_is_moot "$pr" "$merged_at" ;;
         *)
             # Unknown label: never treated as moot here.
             return 1 ;;
     esac
 }
 
-# filter_moot_overrides <pr> <trigger> — rebuild a `; `-joined trigger string
+# filter_moot_overrides <pr> <trigger> <merged-at> — rebuild a `; `-joined trigger string
 # keeping every `red-check: …` part and only the LOAD-BEARING `override: …` parts.
 # Applied to the LIVE-fallback trigger only (the snapshot path is authoritative —
 # see the trigger-1 loop). Prints the filtered trigger (possibly empty).
 filter_moot_overrides() {
-    local pr="$1" trig="$2" out="" part
+    local pr="$1" trig="$2" merged_at="$3" out="" part
     local IFS=';'
     set -f   # disable globbing — `for part in $trig` must not glob-expand a part
     for part in $trig; do
@@ -527,7 +571,7 @@ filter_moot_overrides() {
         case "$part" in
             "override: "*)
                 local lbl="${part#override: }"
-                if override_is_moot "$pr" "$lbl"; then
+                if override_is_moot "$pr" "$lbl" "$merged_at"; then
                     continue   # moot — drop
                 fi
                 out="${out:+$out; }$part" ;;
@@ -561,7 +605,12 @@ SNAPSHOT_LEDGER="${SNAPSHOT_LEDGER:-docs/self-improvement/merge-snapshots.jsonl}
 # verdict — GATES_PASSED, another canonical token (merge-snapshot-append.sh
 # header) or an unknown one — adds nothing and is never an error: the
 # redChecks / overrideLabels parts still decide (fail open on the verdict, as
-# the ledger writer is). Requires jq; degrades to "no entry" (empty output)
+# the ledger writer is). One label is judged against redChecks: plan-lock-out-of-band
+# waives `Plan-lock gate` and nothing else, so on a GATES_PASSED row (redChecks
+# written at the decision instant, lossless) without that check red it waived
+# nothing and is no trigger. A BACKFILLED row read redChecks after the merge
+# (lossy, ADR-0017) and keeps it; so does every other label, whose signal
+# redChecks does not fully capture. Requires jq; degrades to "no entry" (empty output)
 # when jq is absent so the live fallback still runs.
 snapshot_trigger() {
     local pr="$1" mc="$2"
@@ -572,7 +621,10 @@ snapshot_trigger() {
         | [ (if (.gates // "") == "GATES_SKIPPED"
              then "gates-skipped: merge-gate poll bypassed (SKIP_MERGE_GATES)" else empty end),
             (if (.redChecks | length) > 0 then "red-check: " + (.redChecks | join(", ")) else empty end),
-            (.overrideLabels[]? | "override: " + .) ]
+            ( (.gates == "GATES_PASSED" and ((.redChecks // []) | index("Plan-lock gate") | not)) as $planLockGreen
+              | .overrideLabels[]?
+              | select((. == "plan-lock-out-of-band" and $planLockGreen) | not)
+              | "override: " + .) ]
         | join("; ")
     ' "$SNAPSHOT_LEDGER" 2>/dev/null | tail -1 || true
 }
@@ -813,7 +865,15 @@ while :; do
     _fetch_out="$(gh pr list --repo "$REPO" --base develop --state merged --limit "$_fetch_limit" \
             --json number,labels,mergedAt,mergeCommit,statusCheckRollup --jq "$JQ_ROWS" \
             2>"$_fetch_err_file")" || _fetch_rc=$?
-    [ "$_fetch_rc" -eq 0 ] && break
+    if [ "$_fetch_rc" -eq 0 ]; then
+        # A smaller --limit reads fewer of the newest-CREATED PRs, so a long-lived
+        # PR merged recently can drop out of the window without a trace (#2620,
+        # #2642, #2659). Say so: the result below covers less than usual.
+        if [ "$_fetch_limit" -lt "$FETCH_N" ]; then
+            echo "postmortem-owed: scanned a REDUCED window (newest $_fetch_limit PRs instead of $FETCH_N, after a GitHub error) — an older PR merged recently may be missed; re-run later" >&2
+        fi
+        break
+    fi
     _fetch_first_err="$(head -n 1 "$_fetch_err_file" 2>/dev/null | tr -d '\r' || true)"
     if [ "$_fetch_retries" -gt 0 ] && [ "$_fetch_limit" -gt 1 ] \
        && grep -qiE 'HTTP 5[0-9][0-9]|time[d ]*out' "$_fetch_err_file"; then
@@ -974,7 +1034,7 @@ for row in "${ROWS[@]}"; do
                 esac
             done
         fi
-        [ -n "$trigger" ] && trigger="$(filter_moot_overrides "$num" "$trigger")"
+        [ -n "$trigger" ] && trigger="$(filter_moot_overrides "$num" "$trigger" "$merged_at")"
     fi
     # Broken-lane downgrade (bucket-lane-status-broken-sentinel-auditable, PR-3):
     # a block-scope lane whose harness is DEAD reports RED but is not a regression
@@ -1130,6 +1190,10 @@ for row in "${ROWS[@]}"; do
     # be live (some PR in the window carried the context, merged no later than
     # this one). A FAILURE trigger 1 already named is not repeated. Lossy in the
     # safe direction only: a post-merge re-run that greens the context hides it.
+    # The opposite re-run — the gate posting PENDING after the merge, when the
+    # labels come off — is settled by the status history (cr_ruling_at_merge): a
+    # head that was green at the merge owes nothing, and one the waiver greened
+    # owes for the waiver, which nothing else records once the label is gone.
     cr_part=""
     case "$cr_state" in
         SUCCESS|"") ;;
@@ -1143,7 +1207,17 @@ for row in "${ROWS[@]}"; do
     case "$trigger" in *"red-check: "*"CR findings"*) cr_part="" ;; esac
     if [ -n "$cr_part" ] && ! pr_has_cr_oob "$num" "$labels" "$mergecommit" \
        && ! pr_cr_review_exempt "$num"; then
-        trigger="${trigger:+$trigger; }$cr_part"
+        if [ "$cr_state" != "ABSENT" ]; then
+            cr_at_merge="$(cr_ruling_at_merge "$num" "$merged_at")"
+            case "$cr_at_merge" in
+                SUCCESS)    cr_part="" ;;
+                OVERRIDDEN) cr_part="override: cr-out-of-band (label removed after the merge)" ;;
+                ABSENT)     cr_part="cr-context-not-green: absent" ;;
+                UNKNOWN)    ;;   # unreadable: keep what the rollup said
+                *)          cr_part="cr-context-not-green: $cr_at_merge" ;;
+            esac
+        fi
+        [ -n "$cr_part" ] && trigger="${trigger:+$trigger; }$cr_part"
     fi
     # De-noise: Core-cpp-scoped trigger(s) on a PR that touched no Core cpp = false
     # escape. A trigger carrying the cr-out-of-band part is dropped only when the
@@ -1152,14 +1226,12 @@ for row in "${ROWS[@]}"; do
     # irrelevant; #1948). Evidence source: a snapshot that names a bypassed-RED gate
     # carries a red-check part that already breaks the shape match above (kept), so
     # the triggers reaching this test are redChecks=[] snapshots and live fallbacks —
-    # for those, gate_conclusion's live rollup is the only per-context evidence.
-    # That rollup is re-run-lossy (the documented fallback caveat): a post-merge
-    # re-run stamping green can still over-drop, but a wedged-PENDING context that
-    # nobody re-ran now correctly KEEPS the trigger instead of vanishing.
+    # for those the head's status history, bounded to the merge, is the evidence
+    # (cr_waiver_is_moot). A green the waiver itself posted is not one.
     if [ -n "$trigger" ] && core_scoped_only_trigger "$trigger" && ! pr_touches_core_cpp "$num"; then
         case "$trigger" in
             *"override: cr-out-of-band"*)
-                [ "$(gate_conclusion "$num" 'CR findings')" = "SUCCESS" ] && continue ;;
+                cr_waiver_is_moot "$num" "$merged_at" && continue ;;
             *)
                 continue ;;
         esac
