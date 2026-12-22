@@ -321,14 +321,22 @@ ra_is_substantive() {
 }
 
 # _ra_enforcement_diff <mode> <base_ref> [git-diff-args...] — the mode's git diff
-# over RA_ENFORCEMENT_GLOBS, with any extra args (e.g. --name-only).
+# over RA_ENFORCEMENT_GLOBS, with any extra args (e.g. --name-only). The layer
+# pointer is read from the index in both modes: it is what the branch commits. The
+# mount's own checkout is not part of this repo's diff, and `git submodule update`,
+# or an edit inside the mount, must not change the answer.
 _ra_enforcement_diff() {
     local mode="$1" base="$2"
     shift 2
     if [ "$mode" = "staged" ]; then
         git diff --cached "$@" -- "${RA_ENFORCEMENT_GLOBS[@]}" 2>/dev/null || true
     else
-        git diff "$@" "$(_ra_branch_base "$base")" -- "${RA_ENFORCEMENT_GLOBS[@]}" 2>/dev/null || true
+        local mb g
+        local -a files=()
+        mb="$(_ra_branch_base "$base")"
+        for g in "${RA_ENFORCEMENT_GLOBS[@]}"; do [ "$g" = agent-layer ] || files+=("$g"); done
+        git diff "$@" "$mb" -- "${files[@]}" 2>/dev/null || true
+        git diff --cached "$@" "$mb" -- agent-layer 2>/dev/null || true
     fi
 }
 
@@ -500,7 +508,8 @@ ra_findings_fingerprint() {
 # ra_findings_criteria_skipped — the "criteria_skipped" list of .review-findings.json,
 # one criterion per line, nothing when it is empty; rc 1 when the file or the field is
 # absent (an artifact written before the field existed). A field that is not a list of
-# strings prints one "unreadable" line, so a caller that refuses a non-empty answer
+# strings, or that appears twice, prints one "unreadable" line, and a blank name prints
+# "(unnamed criterion)", so a caller that refuses a non-empty answer
 # also refuses that. Same no-parser reasoning as ra_findings_fingerprint: the key is
 # matched with its own quotes, which an escaped mention inside a finding text lacks.
 ra_findings_criteria_skipped() {
@@ -508,13 +517,15 @@ ra_findings_criteria_skipped() {
     path="$(ra_findings_path)"
     [ -n "$path" ] && [ -r "$path" ] || return 1
     flat="$(tr '\r\n\t' '   ' < "$path")"
-    grep -qE '(^|[^\\])"criteria_skipped" *:' <<< "$flat" || return 1
+    local keys
+    keys="$(grep -oE '(^|[^\\])"criteria_skipped" *:' <<< "$flat" | wc -l)" || keys=0
+    [ "$keys" -gt 0 ] || return 1
     list="$(grep -oE '(^|[^\\])"criteria_skipped" *: *\[ *("([^"\\]|\\.)*" *(, *"([^"\\]|\\.)*" *)*)?\]' <<< "$flat" | head -n 1 || true)"
-    if [ -z "$list" ]; then
-        printf '%s\n' "(criteria_skipped is not a list of strings: unreadable)"
+    if [ -z "$list" ] || [ "$keys" -gt 1 ]; then
+        printf '%s\n' "(criteria_skipped is not one list of strings: unreadable)"
         return 0
     fi
     # Drop the key, then print each quoted string without its quotes.
     list="${list#*\[}"
-    grep -oE '"([^"\\]|\\.)*"' <<< "$list" | sed 's/^"//; s/"$//' || true
+    grep -oE '"([^"\\]|\\.)*"' <<< "$list" | sed 's/^"//; s/"$//; s/^ *$/(unnamed criterion)/' || true
 }

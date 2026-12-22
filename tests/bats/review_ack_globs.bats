@@ -76,6 +76,43 @@ stage_line() {  # <path>
     [ "$(staged_fp)" != "$before" ]
 }
 
+# branch_fp — the branch-mode fingerprint against the base commit.
+branch_fp() {
+    (cd "$REPO_TMP" && . agents/scripts/core/lib/review-ack.sh && ra_fingerprint branch base-ref)
+}
+
+@test "branch mode: an unstaged gate-script edit changes the fingerprint; committing it does not" {
+    git -C "$REPO_TMP" branch base-ref
+    stage_line "$UP"
+    git -C "$REPO_TMP" commit --quiet -m cpp
+    local reviewed edited; reviewed="$(branch_fp)"
+    echo "# edit" >> "$REPO_TMP/agents/scripts/core/lib/review-ack.sh"
+    edited="$(branch_fp)"
+    [ "$edited" != "$reviewed" ]
+    git -C "$REPO_TMP" commit --quiet -am edit
+    [ "$(branch_fp)" = "$edited" ]
+}
+
+@test "branch mode: the layer pointer is the index's, not the mount's checkout" {
+    local layer="$REPO_TMP/agent-layer" old new
+    git init --quiet "$layer"
+    git -C "$layer" -c user.email=t@t -c user.name=t commit --quiet --allow-empty -m one
+    old="$(git -C "$layer" rev-parse HEAD)"
+    git -C "$layer" -c user.email=t@t -c user.name=t commit --quiet --allow-empty -m two
+    new="$(git -C "$layer" rev-parse HEAD)"
+    git -C "$REPO_TMP" update-index --add --cacheinfo "160000,$old,agent-layer"
+    git -C "$REPO_TMP" commit --quiet -m pin
+    git -C "$REPO_TMP" branch base-ref
+    local reviewed; reviewed="$(branch_fp)"
+    # The mount sits at another commit than the pin: not part of the branch's diff.
+    git -C "$layer" checkout --quiet "$old"
+    [ "$(branch_fp)" = "$reviewed" ]
+    # A committed bump counts even while the mount still holds the old commit.
+    git -C "$REPO_TMP" update-index --cacheinfo "160000,$new,agent-layer"
+    git -C "$REPO_TMP" commit --quiet -m bump
+    [ "$(branch_fp)" != "$reviewed" ]
+}
+
 @test "an edit to a doc outside the surface leaves the fingerprint alone" {
     stage_line "$UP"
     local before; before="$(staged_fp)"
@@ -107,6 +144,13 @@ skipped() {
     [ "${#lines[@]}" -eq 2 ]
     skipped '{"findings":["mentions \"criteria_skipped\": [] in prose"]}'
     [ "$status" -eq 1 ]
+}
+
+@test "criteria_skipped: a blank name and a repeated key are never read as empty" {
+    skipped '{"criteria_skipped":[""]}'
+    [ "$output" = "(unnamed criterion)" ]
+    skipped '{"criteria_skipped":[],"criteria_skipped":["x"]}'
+    [[ "$output" == *"unreadable"* ]]
 }
 
 @test "criteria_skipped: a value that is not a list of strings is never read as empty" {

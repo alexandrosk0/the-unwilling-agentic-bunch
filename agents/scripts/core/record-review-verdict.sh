@@ -24,9 +24,10 @@
 # changed first-party C++ lines vs <base-ref> — the exact test
 # scripts/dev/pre-ship.sh's push gate already applies) this script additionally
 # requires a current, fingerprint-matching `.review-ack` + `.review-findings.json`
-# pair whose `criteria_skipped` list is empty before recording ANY tail, findings-form or "n/a" alike — the same
+# pair before recording ANY tail, findings-form or "n/a" alike — the same
 # machine-checkable proof `pre-ship.sh --ack-review` requires, reused via
-# agents/scripts/core/lib/review-ack.sh rather than re-implemented here. A
+# agents/scripts/core/lib/review-ack.sh rather than re-implemented here. The
+# artifact's `criteria_skipped` list must also be empty. A
 # genuinely trivial diff (docs, comments, renames, non-C++, or first-party C++
 # under the line threshold) is untouched: "n/a — <reason>" stays a one-liner,
 # no artifact required. This is honest about its limit, same as the artifact
@@ -411,7 +412,7 @@ run_selftest() {
         return 1
     }
     (cd "$tmp2" && printf 'branch\t%s\n' "$fp" > .review-ack &&
-        printf '{"fingerprint":"%s","reviewer":"selftest"}\n' "$fp" > .review-findings.json)
+        printf '{"fingerprint":"%s","reviewer":"selftest","criteria_skipped":[]}\n' "$fp" > .review-findings.json)
     out="$(cd "$tmp2" && bash "$SELF" "0 findings" base)" || {
         rm -rf "$tmpd" "$tmp2"
         echo "record-review-verdict --selftest: FAIL — refused a verdict with a current, matching review-ack + artifact" >&2
@@ -444,7 +445,7 @@ run_selftest() {
         return 1
     }
     (cd "$tmp2" && printf 'branch\t%s\n' "$fp" > .review-ack &&
-        printf '{"fingerprint":"%s","reviewer":"selftest"}\n' "$fp" > .review-findings.json)
+        printf '{"fingerprint":"%s","reviewer":"selftest","criteria_skipped":[]}\n' "$fp" > .review-findings.json)
     if ! (cd "$tmp2" && bash "$SELF" "0 findings" base >/dev/null 2>&1); then
         rm -rf "$tmpd" "$tmp2"
         echo "record-review-verdict --selftest: FAIL — refused a pre-ship-style ack over a diff with an untracked file" >&2
@@ -527,7 +528,7 @@ run_selftest() {
         return 1
     }
     (cd "$tmp3" && printf 'branch\t%s\n' "$fp3" > .review-ack &&
-        printf '{"fingerprint":"%s","reviewer":"selftest"}\n' "$fp3" > .review-findings.json)
+        printf '{"fingerprint":"%s","reviewer":"selftest","criteria_skipped":[]}\n' "$fp3" > .review-findings.json)
     (cd "$tmp3" && git commit -aqm final)
     if ! (cd "$tmp3" && bash "$SELF" "0 findings" base >/dev/null 2>&1); then
         rm -rf "$tmpd" "$tmp2" "$tmp3"
