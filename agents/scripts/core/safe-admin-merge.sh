@@ -64,7 +64,8 @@
 #   * the `CodeRabbit` rollup signal (StatusContext OR CheckRun) is terminal-
 #     green on the head — CR finished its pass (reviewed or skipped); OR
 #   * the `cr-out-of-band` label, with a cr-disposition attestation, waives the wait
-#     (the explicit operator escape; a bare cr-out-of-band does not); OR
+#     once CodeRabbit has posted on the head (a bare label, or a CodeRabbit that
+#     never ran, does not); OR
 #   * the head commit is older than the grace window and CR never resolved
 #     (SAFE_ADMIN_MERGE_CR_GRACE_MINUTES, default 20) — a stuck/disabled CR must
 #     not wedge the ship-loop forever, so this degrades to a logged pass.
@@ -409,7 +410,7 @@ detect_cr_grace_expired() {
     # grace_min == 0 DISABLES the backstop. A 0-minute window would mark every
     # past head instantly stale and let evaluate_cr PASS on a never-shown CR —
     # re-opening the #1332 merge-beats-review race. Treat 0 as "no backstop;
-    # wait for a real CR verdict (or cr-out-of-band + cr-disposition)".
+    # wait for CR to run; then its verdict, or cr-out-of-band + cr-disposition".
     if [ "$grace_min" -eq 0 ]; then printf 'false'; return 0; fi
     local committed
     # Prefer the commit whose oid == headRefOid (the TRUE PR head): `gh pr view
@@ -444,12 +445,16 @@ detect_cr_grace_expired() {
 # the leading token: PASS → continue to merge; BLOCK → refuse (exit 1). Exit 0
 # on a successful eval; NON-ZERO only on a jq parse/runtime error (caller fails
 # closed). First-match-wins ordering mirrors poll_merge_gates' CR arms:
-#   cr-out-of-band + cr-disposition override  >  not-installed  >  CR terminal-green  >
+#   cr-out-of-band + cr-disposition override (CR itself ran on the head)  >
+#   not-installed  >  CR terminal-green  >
 #   CR present-but-not-green (BLOCK, ignores grace)  >  grace-expired backstop
 #   (CR absent + stale head → PASS)  >  CR absent (BLOCK).
 # The grace backstop deliberately sits AFTER the present-but-not-green arm: an
 # in-progress CR review must never be raced by the head-age backstop (that is
 # exactly the #1332 merge-beats-review hole); grace only rescues an ABSENT CR.
+# The override needs CodeRabbit's own row on the head, in any state, as the
+# poller's cr_ran guard does: a recorded reason cannot waive a review that never
+# ran. Without it the head waits for CR or for the grace backstop, label or not.
 # ----------------------------------------------------------------------------
 evaluate_cr() {
     local view_json="$1" cr_installed="$2" grace_expired="$3"
@@ -467,6 +472,10 @@ evaluate_cr() {
                 (if .__typename == "CheckRun" then (.name // "") else (.context // "") end)
                 | test("CodeRabbit|CR findings"; "i")))) as $cr
         | ($cr | length > 0) as $present
+        # CodeRabbit itself posted here. The host findings gate posts its own
+        # "CR findings (0 actionable)" status whether or not CodeRabbit ran, so
+        # that row proves nothing (merge-gates.sh leaves it out of cr_ran too).
+        | ($cr | any((if .__typename == "CheckRun" then .name else .context end) == "CodeRabbit")) as $ran
         # Terminal-green = CR finished its pass (reviewed or skipped): a CheckRun
         # COMPLETED in {SUCCESS,NEUTRAL,SKIPPED}, or a StatusContext state SUCCESS.
         | ([ $cr[] | select(
@@ -476,8 +485,13 @@ evaluate_cr() {
                 or (.__typename == "StatusContext"
                    and (((.state // "") | ascii_upcase) == "SUCCESS"))) ]
             | length > 0) as $green
-        | if ($crOob and $crDisp) then "PASS cr-out-of-band + cr-disposition waive the CodeRabbit wait"
+        | if ($crOob and $crDisp and $ran) then "PASS cr-out-of-band + cr-disposition waive the CodeRabbit wait"
           elif ($installed != "true") then "PASS CodeRabbit not installed for this repo"
+          elif ($crOob and $crDisp) then
+            # With both labels the host gate posts its findings row green without a
+            # review, so that row must not read as CodeRabbit having finished.
+            (if ($grace == "true") then "PASS CodeRabbit grace expired (head stale, CR never showed — backstop pass)"
+             else "BLOCK CodeRabbit never ran on this head; cr-out-of-band + cr-disposition cannot waive a review that did not happen (ask with @coderabbitai review)" end)
           elif ($present and $green) then "PASS CodeRabbit review complete on head"
           elif $present then "BLOCK CodeRabbit review still in progress on head (context present, not yet green)"
           elif ($grace == "true") then "PASS CodeRabbit grace expired (head stale, CR never showed — backstop pass)"
@@ -873,15 +887,26 @@ run_selftest() {
         fails=$((fails + 1))
     fi
 
-    # CASE 10 — cr-out-of-band + a cr-disposition label waive the wait even with CR absent → PASS.
+    # CASE 10 — cr-out-of-band + a cr-disposition label waive an unfinished or red CR → PASS.
     local cr_oob_rollup
     cr_oob_rollup='{"state":"OPEN","labels":[{"name":"cr-out-of-band"},{"name":"cr-disposition:rate-limit-acked"}],"statusCheckRollup":[
+      {"__typename":"StatusContext","context":"CodeRabbit","state":"PENDING"},
       {"__typename":"StatusContext","context":"Windows + MSVC","state":"SUCCESS"}]}'
     verdict=$(evaluate_cr "$cr_oob_rollup" "true" "false")
     if [[ "$verdict" == PASS* ]] && [[ "$verdict" == *"cr-out-of-band"* ]]; then
         echo "selftest CASE10 PASS — cr-out-of-band + disposition waive the CR wait"
     else
         echo "selftest CASE10 FAIL — cr-out-of-band + disposition should PASS (got: '$verdict')" >&2
+        fails=$((fails + 1))
+    fi
+    # CASE 10a — the same waiver with no CodeRabbit row at all → BLOCK until grace.
+    cr_oob_rollup='{"state":"OPEN","labels":[{"name":"cr-out-of-band"},{"name":"cr-disposition:rate-limit-acked"}],"statusCheckRollup":[
+      {"__typename":"StatusContext","context":"Windows + MSVC","state":"SUCCESS"}]}'
+    verdict=$(evaluate_cr "$cr_oob_rollup" "true" "false")
+    if [[ "$verdict" == BLOCK*"never ran"* ]]; then
+        echo "selftest CASE10a PASS — the waiver does not cover a CodeRabbit that never ran"
+    else
+        echo "selftest CASE10a FAIL — waiver with no CR row should BLOCK (got: '$verdict')" >&2
         fails=$((fails + 1))
     fi
     # CASE 10b — a bare cr-out-of-band (no recorded reason) does not waive the wait.
@@ -1163,7 +1188,7 @@ main() {
             echo "CR-GATE PASS — ${cr_verdict#PASS }" ;;
         BLOCK)
             echo "REFUSED — PR #$pr: ${cr_verdict#BLOCK }; NOT admin-merging." >&2
-            echo "CodeRabbit's review has not completed on this head — merging now would race it (the #1332 'Review failed: merged during review'). Wait for CR to finish, or apply the 'cr-out-of-band' label to merge without it." >&2
+            echo "CodeRabbit's review has not completed on this head — merging now would race it (the #1332 'Review failed: merged during review'). Wait for CR to finish, or ask for it with '@coderabbitai review'. Once CR has posted on this head, 'cr-out-of-band' with a 'cr-disposition:<reason>' label merges without its verdict." >&2
             exit 1 ;;
         *)
             echo "safe-admin-merge: unexpected CR verdict '$cr_verdict' — refusing (fail-closed)." >&2

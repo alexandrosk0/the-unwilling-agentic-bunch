@@ -934,6 +934,86 @@ set_fixture() {
     rm -f "$f"
 }
 
+# CodeRabbit's own shape for findings it cannot post inline (layer PR #5, head
+# 6a2fb92): no Actionable header, no review thread, only this block.
+_outside_body() { # $1 = count
+    printf '\n\n> [!CAUTION]\n> Some comments are outside the diff and can’t be posted inline due to GitHub limitations.\n> \n> **⚠️ Outside diff range comments (%s)**\n> \n> <details>\n> <summary>🟠 Major</summary>\n' "$1" | jq -Rs .
+}
+_set_cr_body() { # $1 = fixture, $2 = JSON string
+    F_OUT="$(fixture_override "$FIXTURES_DIR/$1" "data.repository.pullRequest.reviews.nodes.0.body" "$2")"
+    set_fixture "$F_OUT"
+}
+
+@test "CR review whose findings are all outside the diff -> block; the same body without the block passes" {
+    _set_cr_body merge_gates_cr_current_clean.json "$(_outside_body 4)"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"COMMENTED (4 actionable, 4 outside the diff — block)"* ]]
+    rm -f "$F_OUT"
+    _set_cr_body merge_gates_cr_current_clean.json "$(_outside_body 4 | sed 's/> \*\*[^*]*\*\*//')"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"COMMENTED (no Actionable header)"* ]]
+    rm -f "$F_OUT"
+}
+
+@test "CR review with an Actionable header AND an outside-diff block counts both, a zero header included" {
+    _set_cr_body merge_gates_cr_current_clean.json '"**Actionable comments posted: 1**\n\n<details>\n<summary>⚠️ Outside diff range comments (2)</summary><blockquote>"'
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"COMMENTED (3 actionable, 2 outside the diff — block)"* ]]
+    rm -f "$F_OUT"
+    _set_cr_body merge_gates_cr_current_clean.json '"**Actionable comments posted: 0**\n\n> **⚠️ Outside diff range comments (1)**"'
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"COMMENTED (1 actionable, 1 outside the diff — block)"* ]]
+    rm -f "$F_OUT"
+}
+
+@test "CR outside-diff heading quoted in finding text, or with a zero count, is not a finding" {
+    _set_cr_body merge_gates_cr_current_clean.json '"**Actionable comments posted: 0**\n\n- the parser misses `Outside diff range comments (3)` here\n+    b=\"Outside diff range comments (2)\"\n> **⚠️ Outside diff range comments (0)**"'
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"COMMENTED (0 actionable)"* ]]
+    rm -f "$F_OUT"
+}
+
+@test "CR outside-diff findings of an earlier review survive a later clean review of the same head" {
+    local f
+    f="$(mktemp)"
+    jq --argjson b "$(_outside_body 2)" '.data.repository.pullRequest.reviews.nodes |= ([.[0] | .body = $b | .submittedAt = "2020-01-01T00:00:00Z"] + .)' \
+        "$FIXTURES_DIR/merge_gates_cr_current_clean.json" > "$f"
+    set_fixture "$f"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"2 outside the diff — block"* ]]
+    rm -f "$f"
+}
+
+@test "H16: STALE_RESOLVED does not clear outside-diff findings (they have no thread to resolve)" {
+    local f
+    f="$(mktemp)"
+    jq '.data.repository.pullRequest.reviews.nodes[0].body += "\n\n> **⚠️ Outside diff range comments (2)**"' \
+        "$FIXTURES_DIR/merge_gates_cr_stale_resolved.json" > "$f"
+    set_fixture "$f"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"STALE_WITH_FINDINGS (6 actionable, 2 outside the diff on prior commit"* ]]
+    rm -f "$f"
+}
+
+@test "STALE CR review with a zero header but outside-diff findings -> block" {
+    local f
+    f="$(mktemp)"
+    jq '.data.repository.pullRequest.reviews.nodes[0] |= (.commit.oid = "prior111" | .body = "**Actionable comments posted: 0**\n\n> **⚠️ Outside diff range comments (1)**")' \
+        "$FIXTURES_DIR/merge_gates_cr_current_clean.json" > "$f"
+    set_fixture "$f"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"STALE_WITH_FINDINGS (1 actionable, 1 outside the diff on prior commit"* ]]
+    rm -f "$f"
+}
+
 @test "CR body has 'Actionable comments posted: N' on line 7+ but not line 1 -> cr_actionable=-1 (per #360 first-line-only parse)" {
     # Per CodeRabbit on PR #360 — restrict parsing to first line. Body with the
     # header on a non-first line is a pathological case (e.g. nested finding
@@ -4793,8 +4873,8 @@ blocked_with_bot_threads() {
 }
 
 @test "Bugbot (9) field-count guard fires on a mis-sized tuple (fail-closed canary)" {
-    # An embedded newline in a tuple field inflates the field count past 44; the
-    # -ne 44 fail-closed assertion must catch it (the tuple-order regression guard
+    # An embedded newline in a tuple field inflates the field count past 45; the
+    # -ne 45 fail-closed assertion must catch it (the tuple-order regression guard
     # that the appended Bugbot + selfImpOnly + pureDocs/crRateLimited/crDisposition
     # + thread-count + stale-override + dup-masked fields rely on).
     local f
@@ -4804,7 +4884,7 @@ blocked_with_bot_threads() {
     set_fixture "$f"
     run poll_merge_gates org repo 1
     [ "$status" -ne 0 ]
-    [[ "$output" == *"expected 44"* ]]
+    [[ "$output" == *"expected 45"* ]]
     [[ "$output" != *"GATES_PASSED"* ]]
     rm -f "$f"
 }

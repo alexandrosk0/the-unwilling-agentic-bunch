@@ -241,7 +241,7 @@ MERGE_GATES_CONFIG_FILE="${MERGE_GATES_CONFIG_FILE:-${PC_CONFIG_FILE:-$SCRIPT_DI
 # (NOT a glob) — mirrors agents/scripts/project/lint-rules.d/. The modules carry:
 #   00-common.sh      — the meant-to-block allow-list constant, the prompt-shim
 #                        lazy-source, and gh_pr_ready_idempotent (top-level).
-#   10-gate-filter.sh — the one giant GATE_FILTER jq program (the 44-field
+#   10-gate-filter.sh — the one giant GATE_FILTER jq program (the 45-field
 #                        projection) as a template emitter; run by standalone
 #                        `jq -f`, or by `gh api graphql --jq` when jq is absent.
 #   20-planlock-slugs.sh — the plan-lock per-slug disposition rule's pure
@@ -1092,7 +1092,7 @@ poll_merge_gates() {
     start=$(date +%s)
 
     # One filter computes every gate field and emits them as a fixed-order,
-    # one-per-line stream (44 lines) that the poll loop reads with `mapfile`.
+    # one-per-line stream (45 lines) that the poll loop reads with `mapfile`.
     # It runs under standalone `jq -r -f <file>` when jq is on PATH, else under
     # gh's bundled engine (`gh api --jq`) — see gate_jq_engine below. The exact
     # jq sub-expressions are the same ones the per-field `jq` calls used
@@ -1136,7 +1136,7 @@ poll_merge_gates() {
     # may be empty) · 34 staleOverrideCount (their count).
     # The trailing fields must all be non-empty so the `data=$(gh …)` command
     # substitution (trailing-newline collapse) never strips one and deflates the
-    # 44-field count (tripping the fail-closed assertion). reqAbsentCount (22),
+    # 45-field count (tripping the fail-closed assertion). reqAbsentCount (22),
     # crReviewSkipped (23), bbState (24, ABSENT-default), bbOpen (25, numeric),
     # bbOob (26), selfImpOnly (27), pureDocs (28), crRateLimited (29),
     # crDisposition (30), the two numeric thread counts (31/32) and
@@ -1169,8 +1169,11 @@ poll_merge_gates() {
     # 43 planLockReasons ("r:" + every accepted plan-lock-disposition reason,
     # control characters blanked, space-joined — the per-slug disposition rule
     # checks each colliding lock slug against it; the sentinel keeps it
-    # non-empty, so it is safe as the last field).
-    # GATE_FILTER — the 44-field jq projection (see field-order map above).
+    # non-empty) ·
+    # 44 crOutsideDiff (count of CodeRabbit findings posted only in a review
+    # body, "Outside diff range comments (N)"; always numeric, so it is safe as
+    # the last field).
+    # GATE_FILTER — the 45-field jq projection (see field-order map above).
     # Copied byte-for-byte from the _MG_GATE_FILTER_TEMPLATE global that
     # merge-gates.d/10-gate-filter.sh defines (single-quoted literal → no
     # command-substitution newline trim); placeholders spliced below as before.
@@ -1302,7 +1305,7 @@ poll_merge_gates() {
         fi
         gh_fails=0
 
-        # Parse the filter's field stream — 44 fixed-order lines (see GATE_FILTER
+        # Parse the filter's field stream — 45 fixed-order lines (see GATE_FILTER
         # field map above). Filter errors (either engine) already routed through
         # the gh-fail path above; this guards a truncated/partial body → fail
         # closed (retry).
@@ -1312,11 +1315,11 @@ poll_merge_gates() {
         # "OPEN\r" != "OPEN" → spurious return-4).
         data="${data//$'\r'/}"
         mapfile -t fields <<<"$data"
-        if [ "${#fields[@]}" -ne 44 ]; then
-            # Exactly 44 expected. Any other count (a field value with an embedded
+        if [ "${#fields[@]}" -ne 45 ]; then
+            # Exactly 45 expected. Any other count (a field value with an embedded
             # newline would inflate it, misaligning fields[n]) → fail closed (CR #511).
             gh_fails=$((gh_fails+1))
-            echo "Poll $((p+1)): gate filter returned ${#fields[@]} fields (expected 44); transient ($gh_fails/3)"
+            echo "Poll $((p+1)): gate filter returned ${#fields[@]} fields (expected 45); transient ($gh_fails/3)"
             if [ "$gh_fails" -ge 3 ]; then echo "GH_API_DOWN"; return 3; fi
             local elapsed_short=$(( $(date +%s) - start ))
             if [ "$elapsed_short" -ge "$TIMEOUT_SECONDS" ]; then echo "GATES_TIMEOUT"; return 2; fi
@@ -1489,6 +1492,17 @@ poll_merge_gates() {
                 cr_actionable=$(printf '%s' "$match" | grep -oE '[0-9]+')
             fi
         fi
+        # Findings CR could not post inline (field 44). They open no thread and
+        # are not in the header count, so they are added to it: a review with
+        # only these has no header and would read as clean. A value that is not a
+        # number is a filter miss, and blocks as one unseen finding.
+        local cr_outside="${fields[44]:-}" cr_findings="$cr_actionable" cr_outside_note=""
+        case "$cr_outside" in ''|*[!0-9]*) cr_outside=1 ;; esac
+        if [ "$cr_outside" -gt 0 ]; then
+            [ "$cr_findings" -gt 0 ] || cr_findings=0
+            cr_findings=$((cr_findings + cr_outside))
+            cr_outside_note=", ${cr_outside} outside the diff"
+        fi
         # -1 (filter/parse miss) fails closed at the `cr_open -eq 0` pass check.
         local cr_open="${fields[12]:--1}"
         # CR completion signal on the head rollup. CodeRabbit emits this as EITHER a
@@ -1649,12 +1663,13 @@ poll_merge_gates() {
                 cr_state_print="APPROVED"
                 ;;
             COMMENTED)
-                # On-head COMMENTED. Block when CR reported actionable findings (N>0);
-                # pass when CR explicitly said 0 actionable; pass when no Actionable
-                # header found (body is empty / non-CR-shape / older CR template).
-                if [ "$cr_actionable" -gt 0 ]; then
+                # On-head COMMENTED. Block when CR reported actionable findings (N>0),
+                # outside-diff ones included; pass when CR explicitly said 0
+                # actionable; pass when no Actionable header found (body is empty /
+                # non-CR-shape / older CR template).
+                if [ "$cr_findings" -gt 0 ]; then
                     cr_pass=false
-                    cr_state_print="COMMENTED (${cr_actionable} actionable — block)"
+                    cr_state_print="COMMENTED (${cr_findings} actionable${cr_outside_note} — block)"
                 else
                     cr_pass=true
                     if [ "$cr_actionable" = "0" ]; then
@@ -1683,6 +1698,8 @@ poll_merge_gates() {
                 # signals (open=0 AND status=SUCCESS) — open=0 alone could mean the
                 # user manually resolved (no CR judgement); status=SUCCESS alone could
                 # be a stale placeholder. Together they're a CR-driven accept.
+                # Outside-diff findings have no thread, so resolved threads say
+                # nothing about them: this arm needs that count at 0.
                 #
                 # STALE+checkrun-clean — CR's own CodeRabbit check run on the
                 # CURRENT head finished SUCCESS and no CR thread is open: CR
@@ -1691,15 +1708,15 @@ poll_merge_gates() {
                 # in CR's current format) no longer speaks for the head. Without
                 # this arm every clean re-review after a first review read
                 # STALE_UNKNOWN and blocked (#2379 / #2378).
-                if [ "$cr_actionable" -gt 0 ] && [ "$cr_open" -eq 0 ] && [ "$cr_status_state" = "SUCCESS" ]; then
+                if [ "$cr_actionable" -gt 0 ] && [ "$cr_outside" -eq 0 ] && [ "$cr_open" -eq 0 ] && [ "$cr_status_state" = "SUCCESS" ]; then
                     cr_pass=true
                     cr_state_print="STALE_RESOLVED (${cr_actionable} actionable on prior commit, all threads resolved + status SUCCESS — pass)"
                 elif [ "$cr_run_clean" = true ] && [ "$cr_open" -eq 0 ]; then
                     cr_pass=true
                     cr_state_print="STALE+checkrun-clean (CodeRabbit check run SUCCESS on head, no open CR thread — pass)"
-                elif [ "$cr_actionable" -gt 0 ]; then
+                elif [ "$cr_findings" -gt 0 ]; then
                     cr_pass=false
-                    cr_state_print="STALE_WITH_FINDINGS (${cr_actionable} actionable on prior commit — block + surface review)"
+                    cr_state_print="STALE_WITH_FINDINGS (${cr_findings} actionable${cr_outside_note} on prior commit — block + surface review)"
                 elif [ "$cr_actionable" = "0" ]; then
                     cr_pass=true
                     cr_state_print="STALE_CLEAN (0 actionable on prior commit — pass)"
