@@ -58,3 +58,87 @@ stage_line() {  # <path>
     [ "$status" -eq 0 ]
     [ "$output" = "$EMPTY_FP" ]
 }
+
+# ---------- the fingerprint also covers the review-enforcement surface ----------
+
+@test "an edit to a gate script, a workflow or the layer pointer changes the fingerprint" {
+    stage_line "$UP"
+    local before after p
+    before="$(staged_fp)"
+    for p in scripts/dev/gate.sh .github/workflows/w.yml agents/scripts/core/g.sh project.config.json; do
+        mkdir -p "$(dirname "$REPO_TMP/$p")"
+        echo x > "$REPO_TMP/$p"; git -C "$REPO_TMP" add "$p"
+        after="$(staged_fp)"
+        [ "$after" != "$before" ] || { echo "$p left the fingerprint unchanged"; false; }
+        before="$after"
+    done
+    git -C "$REPO_TMP" update-index --add --cacheinfo "160000,$(git -C "$REPO_TMP" rev-parse HEAD),agent-layer"
+    [ "$(staged_fp)" != "$before" ]
+}
+
+@test "an edit to a doc outside the surface leaves the fingerprint alone" {
+    stage_line "$UP"
+    local before; before="$(staged_fp)"
+    mkdir -p "$REPO_TMP/docs"; echo x > "$REPO_TMP/docs/notes.md"; git -C "$REPO_TMP" add docs
+    [ "$(staged_fp)" = "$before" ]
+}
+
+@test "a gate-script edit alone is still not substantive" {
+    mkdir -p "$REPO_TMP/scripts/dev"; seq 200 > "$REPO_TMP/scripts/dev/gate.sh"; git -C "$REPO_TMP" add scripts
+    run bash -c 'cd "$REPO_TMP" && . agents/scripts/core/lib/review-ack.sh && ra_is_substantive staged'
+    [ "$status" -eq 1 ]
+}
+
+# ---------- criteria_skipped ----------
+
+# skipped <json> — ra_findings_criteria_skipped over that artifact.
+skipped() {
+    printf '%s\n' "$1" > "$REPO_TMP/.review-findings.json"
+    run bash -c 'set -euo pipefail; cd "$REPO_TMP"; . agents/scripts/core/lib/review-ack.sh; ra_findings_criteria_skipped'
+}
+
+@test "criteria_skipped: empty list, names, and a missing field are three answers" {
+    skipped '{"fingerprint":"x","criteria_skipped":[],"findings":["a"]}'
+    [ "$status" -eq 0 ]; [ -z "$output" ]
+    skipped '{"criteria_skipped": ["the checklist [host]",
+        "leaf AGENTS.md \"Ui\""], "findings":[]}'
+    [ "$status" -eq 0 ]
+    [ "${lines[0]}" = "the checklist [host]" ]
+    [ "${#lines[@]}" -eq 2 ]
+    skipped '{"findings":["mentions \"criteria_skipped\": [] in prose"]}'
+    [ "$status" -eq 1 ]
+}
+
+@test "criteria_skipped: a value that is not a list of strings is never read as empty" {
+    local v
+    for v in null '"none"' '[1]' '["a", 2]' '{}'; do
+        skipped "{\"criteria_skipped\": $v}"
+        [ "$status" -eq 0 ]
+        [[ "$output" == *"unreadable"* ]] || { echo "$v -> '$output'"; false; }
+    done
+}
+
+@test "record-review-verdict refuses a substantive diff whose review skipped a criterion" {
+    local core="$REPO_TMP/agents/scripts/core" fp s
+    cp -R "$LAYER/agents/scripts/core/." "$core/"
+    git -C "$REPO_TMP" add -A && git -C "$REPO_TMP" commit --quiet -m scripts
+    git -C "$REPO_TMP" checkout -q -b feature
+    seq 100 | sed 's/.*/int f&();/' >> "$REPO_TMP/$UP"
+    git -C "$REPO_TMP" commit --quiet -am edit
+    printf '.review-ack\n.review-findings.json\n' >> "$REPO_TMP/.git/info/exclude"
+    fp="$(cd "$REPO_TMP" && . agents/scripts/core/lib/review-ack.sh && ra_fingerprint branch develop)"
+    printf 'branch\t%s\n' "$fp" > "$REPO_TMP/.review-ack"
+    record() {
+        printf '{"fingerprint":"%s"%s}\n' "$fp" "$1" > "$REPO_TMP/.review-findings.json"
+        run bash -c 'cd "$REPO_TMP" && bash agents/scripts/core/record-review-verdict.sh "0 findings" develop'
+    }
+    record ',"criteria_skipped":["the review checklist"]'
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"REFUSED"*"the review checklist"* ]]
+    record ',"criteria_skipped":[]'
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"WARN"* ]]
+    record ''
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"WARN"*"no criteria_skipped list"* ]]
+}

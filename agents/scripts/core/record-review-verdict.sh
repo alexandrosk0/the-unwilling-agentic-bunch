@@ -24,7 +24,7 @@
 # changed first-party C++ lines vs <base-ref> — the exact test
 # scripts/dev/pre-ship.sh's push gate already applies) this script additionally
 # requires a current, fingerprint-matching `.review-ack` + `.review-findings.json`
-# pair before recording ANY tail, findings-form or "n/a" alike — the same
+# pair whose `criteria_skipped` list is empty before recording ANY tail, findings-form or "n/a" alike — the same
 # machine-checkable proof `pre-ship.sh --ack-review` requires, reused via
 # agents/scripts/core/lib/review-ack.sh rather than re-implemented here. A
 # genuinely trivial diff (docs, comments, renames, non-C++, or first-party C++
@@ -122,6 +122,20 @@ _require_review_proof() {
     have_fp="$(ra_read_marker branch)"
     findings_fp="$(ra_findings_fingerprint || true)"
     if [ "$have_fp" = "$want_fp" ] && [ -n "$findings_fp" ] && [ "$findings_fp" = "$want_fp" ]; then
+        # A review that skipped one of its own read-first criteria is not a gate
+        # review, however fresh its stamp.
+        local skipped skipped_rc=0
+        skipped="$(ra_findings_criteria_skipped)" || skipped_rc=$?
+        if [ "$skipped_rc" -ne 0 ]; then
+            echo "record-review-verdict: WARN — .review-findings.json has no criteria_skipped list, so a partial review cannot be told from a full one (agents/core/code-review.md § Gate artifacts)." >&2
+        elif [ -n "$skipped" ]; then
+            {
+                echo "record-review-verdict: REFUSED — the review of this diff skipped criteria it must read first:"
+                printf '%s\n' "$skipped" | sed 's/^/    - /'
+                echo "  Have the reviewer read them and finish the review, then record again."
+            } >&2
+            return 1
+        fi
         echo "record-review-verdict: review-artifact proof verified for this diff (fingerprint matches)."
         return 0
     fi
