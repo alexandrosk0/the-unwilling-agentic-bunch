@@ -11,7 +11,8 @@
 # spawn a fix agent":
 #   (1) a CLOSED Issue references the finding number, AND/OR
 #   (2) a fix-identifying token (CR-id, function name, the exact buggy line) is
-#       already present in origin/develop's history (`git log -S`).
+#       already present in origin/develop's history (`git log -S`), outside
+#       docs/self-improvement/ (its ledgers quote findings, fixed or not).
 #
 # Usage:
 #   finding-already-fixed.sh <finding-ref> [<fix-grep-token>]
@@ -68,7 +69,11 @@ run_check() {
                 --jq '.[] | "#\(.number) CLOSED \(.title)"' 2>/dev/null || true)"
     local hits=""
     if [ -n "$token" ]; then
-        hits="$(git log -S "$token" --oneline origin/develop 2>/dev/null | head -5 || true)"
+        # The self-improvement ledgers quote every finding's PR number and token when
+        # they record it, so a change there says nothing about a fix. MSYS would rewrite
+        # the `:(exclude)` pathspec as a path, hence MSYS_NO_PATHCONV.
+        hits="$(MSYS_NO_PATHCONV=1 git log -S "$token" --oneline origin/develop -- \
+            ':(top)' ':(top,exclude)docs/self-improvement' 2>/dev/null | head -5 || true)"
     fi
     verdict_from_signals "$closed" "$hits"
 }

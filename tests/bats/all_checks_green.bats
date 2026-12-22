@@ -523,6 +523,7 @@ case "$endpoint" in
     */check-runs*) kind=runs; field=check_runs ;;
     */status*) kind=status; field=statuses ;;
     */commits/*/pulls*) kind=assoc; field="" ;;
+    */issues/*/comments*) kind=bugbot; field="" ;;
     */pulls/*) kind=pr; field="" ;;
     *) echo "stub gh: unexpected endpoint $endpoint" >&2; exit 1 ;;
 esac
@@ -953,4 +954,80 @@ merged_pr() {
     [[ "$output" == *"rate-limited by GitHub"* ]]
     [[ "$output" != *"GitHub API error"* ]]
     [ "$(head -n 1 "$STUB/sleeps")" -ge 600 ]
+}
+
+# ---------- usage-capped Bugbot (#2410) ----------
+
+# queued_bugbot <started_at> — the green baseline plus a Cursor Bugbot run that
+# never left `queued`.
+queued_bugbot() {
+    replay final "$GREEN_EDIT | .check_runs += [{id: 999999999999, name: \"Cursor Bugbot\", status: \"queued\",
+        conclusion: null, started_at: \"$1\", completed_at: null, details_url: \"\", check_suite: {id: 999999999999}}]"
+    stub_gh; serve runs; serve status; serve_pr "$HEAD_SHA"
+}
+
+# bugbot_says <login> <created_at> <body> — the PR's one conversation comment.
+bugbot_says() {
+    jq -n --arg u "$1" --arg t "$2" --arg b "$3" '[{user: {login: $u}, created_at: $t, body: $b}]' > "$STUB/bugbot.json"
+}
+CAPPED="<h3>Bugbot couldn't run - usage limit reached</h3>"
+
+@test "bugbot cap: a queued run its usage-limit comment answers does not hold the verdict (#2410)" {
+    queued_bugbot "2026-11-12T20:13:10Z"
+    bugbot_says "cursor[bot]" "2026-11-12T20:13:12Z" "$CAPPED"
+    run_live
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"CAPPED      Cursor Bugbot (queued)"* ]]
+    # The comments are read once; an established cap is not re-fetched.
+    [ "$(cat "$STUB/bugbot.count")" -eq 1 ]
+}
+
+@test "bugbot cap: a queued run with no usage-limit comment still holds the verdict" {
+    queued_bugbot "2026-11-12T20:13:10Z"
+    bugbot_says "cursor[bot]" "2026-11-12T20:13:12Z" "Bugbot is reviewing your changes"
+    run_live ACG_MAX_WAIT_SECONDS=0
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"PENDING     Cursor Bugbot (queued)"* ]]
+}
+
+@test "bugbot cap: a usage-limit comment from an earlier head does not cover this run" {
+    queued_bugbot "2026-11-12T20:13:10Z"
+    bugbot_says "cursor[bot]" "2026-11-12T13:28:18Z" "$CAPPED"
+    run_live ACG_MAX_WAIT_SECONDS=0
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"PENDING     Cursor Bugbot (queued)"* ]]
+}
+
+@test "bugbot cap: only cursor[bot] can declare it" {
+    queued_bugbot "2026-11-12T20:13:10Z"
+    bugbot_says "someone" "2026-11-12T20:13:12Z" "$CAPPED"
+    run_live ACG_MAX_WAIT_SECONDS=0
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"PENDING     Cursor Bugbot (queued)"* ]]
+}
+
+@test "bugbot cap: a run queued for less than the settle window stays pending, comments unread" {
+    queued_bugbot "$(jq -nr 'now | todateiso8601')"
+    bugbot_says "cursor[bot]" "$(jq -nr 'now | todateiso8601')" "$CAPPED"
+    run_live ACG_MAX_WAIT_SECONDS=0
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"PENDING     Cursor Bugbot (queued)"* ]]
+    [ ! -f "$STUB/bugbot.count" ]
+}
+
+@test "bugbot cap: an unreadable comment list leaves the run pending, not an API failure" {
+    queued_bugbot "2026-11-12T20:13:10Z"
+    bugbot_says "cursor[bot]" "2026-11-12T20:13:12Z" "$CAPPED"
+    touch "$STUB/bugbot.1.fail"
+    run_live ACG_MAX_WAIT_SECONDS=0 ACG_MAX_API_FAILURES=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"PENDING     Cursor Bugbot (queued)"* ]]
+}
+
+@test "bugbot cap: a required Cursor Bugbot is never waived" {
+    queued_bugbot "2026-11-12T20:13:10Z"
+    bugbot_says "cursor[bot]" "2026-11-12T20:13:12Z" "$CAPPED"
+    run_live ACG_REQUIRED_CONTEXTS="Cursor Bugbot" ACG_MAX_WAIT_SECONDS=0
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"PENDING     Cursor Bugbot (queued)"* ]]
 }

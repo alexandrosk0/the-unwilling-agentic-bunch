@@ -15,7 +15,7 @@ A review of recent merged PRs (backlog: `postmortems.md` + `categories/{process,
 
 The root cause of the *recurrence* (filed `build-verify-shortcut-bypasses-comment-noise-and-lint-gate`, tooling 2026-06-18): the fast **build-only verify path** (`cmake --build`, `build-and-run.sh --build-only`) does **not** run `test-lint-rules.sh` / `test-docs.sh`, so an author who verifies that way learns of a locally-knowable failure only on the first CI run — one wasted round-trip (and a fresh CodeRabbit auto-review) per occurrence.
 
-**The fix**: `scripts/git-hooks/pre-push` step **(D)** now runs these locally-runnable required-check mirrors on every feature-branch push — delta + path scoped (fast for docs/config/shell; bounded by a 90 s fail-open timeout when first-party C++ changed), fail-CLOSED on a real violation, fail-OPEN on infra/timeout. A locally-knowable failure can no longer reach GitHub. Authors who already run `bash scripts/dev/pre-ship.sh` (which also auto-fixes) pay nothing — the hook just confirms.
+**The fix**: `scripts/git-hooks/pre-push` step **(D)** now runs these locally-runnable required-check mirrors on a feature-branch push — except one that only deletes refs or writes `refs/locks/*` (plan-lock claim / update / release), which carries no branch or tag content. It is delta + path scoped (fast for docs/config/shell; bounded by a 90 s fail-open timeout when first-party C++ changed), fail-CLOSED on a real violation, fail-OPEN on infra/timeout. A locally-knowable failure can no longer reach GitHub. Authors who already run `bash scripts/dev/pre-ship.sh` (which also auto-fixes) pay nothing — the hook just confirms.
 
 ## Parity matrix — every PR check
 
@@ -53,5 +53,5 @@ These cannot run on a non-Windows / non-Mesa dev box and are **accepted residue*
 ## Running it locally
 
 - **Full, auto-fixing** (recommended before any push): `bash scripts/dev/pre-ship.sh` — clang-format `-i` + comment-noise auto-strip, then the same gates the push hook runs.
-- **Automatic** (no action needed): the `pre-push` hook step (D) runs the non-mutating mirrors on every feature-branch push. Wire the hook via `bash agents/scripts/core/setup-harness.sh <harness>` (`git config core.hooksPath scripts/git-hooks`).
+- **Automatic** (no action needed): the `pre-push` hook step (D) runs the non-mutating mirrors on a feature-branch push (not one that only deletes refs or writes `refs/locks/*`). Wire the hook via `bash agents/scripts/core/setup-harness.sh <harness>` (`git config core.hooksPath scripts/git-hooks`).
 - **Override** (sanctioned, logged): `SMATCHET_SKIP_PRESHIP_GATE=1 git push …` — use only when the gate itself misfires; never to ship a known-red change. Needs the user's OK, except in autonomous mode ([`autonomy-mode.md`](autonomy-mode.md)), where the pre-push hook logs a `preship-skip` grant.
