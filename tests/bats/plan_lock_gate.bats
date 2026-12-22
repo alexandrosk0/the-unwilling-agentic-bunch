@@ -681,7 +681,7 @@ run_gate() { # env assignments as args; PR_BODY, when set, is the event's PR bod
 }
 
 @test "ltc_is_generated_path: exact entries only; a missing, malformed or keyless config lists none" {
-    local d; d="$(mktemp -d)"
+    local d; d="$BATS_TEST_TMPDIR"
     is_gen() { LTC_PROJ="$d" bash -c '. "$1" >/dev/null 2>&1; ltc_is_generated_path "$2"' _ "$LIB" "$1"; }
     run is_gen docs/INDEX.md; [ "$status" -eq 1 ]
     printf '{"plan_locks": {"generated_paths": ["docs/INDEX.md", "docs/t.md"]}}\n' > "$d/project.config.json"
@@ -697,7 +697,6 @@ run_gate() { # env assignments as args; PR_BODY, when set, is the event's PR bod
     run is_gen docs/INDEX.md; [ "$status" -eq 1 ]
     printf '{}' > "$d/project.config.json"
     run is_gen docs/INDEX.md; [ "$status" -eq 1 ]
-    rm -rf "$d"
 }
 
 # ---- _lock-json.py encoding: lock paths stay UTF-8 bytes whatever the
