@@ -207,8 +207,31 @@ fi
 # unparseable mergedAt fails closed to "too old". Best-effort throughout: no
 # failure here ever fails the cleanup (the || invocation also suspends -e
 # inside, so each parse degrades instead of aborting).
+#
+# Approval: an autonomous safe-merge.sh logs a `merge` grant before it arms, then
+# exits without a row when the merge lands after its wait. This process never saw its
+# SNAPSHOT_APPROVAL, so the stamp comes from the grant row instead.
+
+# merge_grant_approval — "autonomous" when the grants ledger holds a `merge` grant for
+# this PR from the day before its merge, else nothing. The grant is logged before the merge is
+# armed, so a person who merges within that day after a failed arm still reads as autonomous. A missing or unreadable ledger is "nothing": no approval field
+# is never read as proof of a human approval (autonomy-mode.md).
+merge_grant_approval() {
+    local grants
+    grants="$(bash "$1/autonomy-mode.sh" paths 2>/dev/null | sed -n 's/^ledger=//p')"
+    [ -f "$grants" ] || return 0
+    # Per line, so one malformed row does not hide the rest. The target is matched whole:
+    # `<layer-repo>#N` is another repo's PR.
+    jq -rRn --arg pr "$PR_NUMBER" --arg merged "$2" '
+        ($merged | fromdateiso8601) as $at
+        | [inputs | fromjson? | select(type == "object")
+           | select(.kind == "merge" and (.target == "PR #" + $pr or .target == "PR#" + $pr))
+           | ((.ts | fromdateiso8601?) // empty) | select(. <= $at and . > $at - 86400)]
+        | if length > 0 then "autonomous" else empty end' "$grants" 2>/dev/null || true
+}
+
 backfill_merge_snapshot() {
-    local jdir view mc merged_at head_sha ledger red_csv override_csv ma age_cap
+    local jdir view mc merged_at head_sha ledger red_csv override_csv ma age_cap approval
     command -v jq >/dev/null 2>&1 || { echo "[git-janitor] ledger backfill skipped (jq not on PATH; live fallback covers)."; return 0; }
     jdir="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
     # Ledger path: $PROJECT_ROOT, the same anchor merge-snapshot-append.sh uses
@@ -299,7 +322,8 @@ backfill_merge_snapshot() {
         echo "[git-janitor] WARN — overrideLabels projection failed; ledger row NOT written (live fallback covers PR #${PR_NUMBER})." >&2
         return 0
     fi
-    if MERGE_SNAPSHOT_LEDGER="$ledger" SNAPSHOT_MERGED_AT="$merged_at" \
+    approval="$(merge_grant_approval "$jdir" "$merged_at")"
+    if MERGE_SNAPSHOT_LEDGER="$ledger" SNAPSHOT_MERGED_AT="$merged_at" SNAPSHOT_APPROVAL="$approval" \
         bash "$jdir/merge-snapshot-append.sh" \
         "$PR_NUMBER" "$mc" "$head_sha" BACKFILLED "$red_csv" "$override_csv" git-janitor; then
         echo "[git-janitor] ledger row BACKFILLED for PR #${PR_NUMBER} (redChecks: ${red_csv:-none}; overrides: ${override_csv:-none}). Commit it with your next develop-bound commit (chore(ledger) if nothing else is in flight)."

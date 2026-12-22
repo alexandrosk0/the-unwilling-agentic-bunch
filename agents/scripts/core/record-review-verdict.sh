@@ -33,13 +33,11 @@
 # no artifact required. This is honest about its limit, same as the artifact
 # check it reuses: it closes "recorded without reviewing", not a determined
 # forgery of the artifact — see pre-ship.sh's own comment on that trade-off.
-# Also honest that "substantive" is scoped to first-party C++ (RA_CPP_GLOBS,
-# lib/review-ack.sh: the core, plugin, standalone and test trees plus each
-# Unreal plugin's own Source/ tree, never its ThirdParty/ copies) — a diff
-# touching ONLY this script / pre-ship.sh / other
-# shell tooling is therefore never substantive under this rule, so the gate
-# scripts editing their OWN enforcement are not (yet) forced through it either.
-# Pre-existing scope, not something this change narrowed or widened.
+# "Substantive" is scoped to first-party C++ (RA_CPP_GLOBS, lib/review-ack.sh:
+# the core, plugin, standalone and test trees plus each Unreal plugin's own
+# Source/ tree, never its ThirdParty/ copies). A diff on the review-enforcement
+# surface (RA_ENFORCEMENT_GLOBS: this script, the hooks, CI, …) is covered by the
+# `independent-review:` line instead, which CI requires (--independent below).
 #
 # Usage:
 #   bash record-review-verdict.sh "N findings, <disposition>" [<base-ref>]
@@ -47,6 +45,10 @@
 #     # <base-ref> defaults to origin/develop (ra_is_substantive's default) —
 #     # pass the SAME <base-ref> here as was used for `pre-ship.sh --ack-review`;
 #     # a mismatch fingerprints a different diff and REFUSES as "no proof".
+#   bash record-review-verdict.sh "<tail>" [<base-ref>] --reviewer "<who>"
+#     # who read the diff: "code-review agent", a bot, a person. The line carries
+#     # `; reviewer: <who>`; without the flag it says `reviewer: self`, so a
+#     # self-review never reads as an outside one. An "n/a" tail names nobody.
 #   bash record-review-verdict.sh "<tail>" [<base-ref>] --sync-pr <n>
 #     # opt-in: after stamping, write the line into PR #<n>'s body — replace its
 #     # live `adversarial-code-review:` line (never one inside <!-- -->) or
@@ -171,6 +173,10 @@ _record() {
     head="$(git rev-parse --verify HEAD 2>/dev/null)" \
         || { echo "record-review-verdict: no HEAD commit to bind the verdict to" >&2; return 2; }
     _require_review_proof "$base_ref" || return $?
+    case "$tail_text" in
+        [Nn]/[Aa]*) ;;
+        *) tail_text="${tail_text}; reviewer: ${REVIEWER:-self}" ;;
+    esac
     line="adversarial-code-review: ${tail_text} (head=${head:0:12})"
     # Validate through the REAL checker (never a second copy of the grammar —
     # the CI copy already drifted once; see --check-workflow-sync there), so an
@@ -538,6 +544,28 @@ run_selftest() {
 
     rm -rf "$tmpd" "$tmp2" "$tmp3"
 
+    # The verdict line names who reviewed: the flag's value, `self` without it, nobody on n/a.
+    local rv rv_dir
+    rv_dir="$(mktemp -d)" || return 1
+    git -C "$rv_dir" init -q
+    git -C "$rv_dir" -c user.email=selftest@local -c user.name=selftest \
+        -c commit.gpgsign=false commit -q --allow-empty -m seed
+    rv="$(cd "$rv_dir" && bash "$SELF" "1 finding, fixed" HEAD --reviewer "code-review agent" 2>&1
+        bash "$SELF" "0 findings" HEAD 2>&1
+        bash "$SELF" "n/a — typo fix" HEAD --reviewer x 2>&1
+        bash "$SELF" "0 findings" HEAD --reviewer "x (head=0000000)" 2>&1 || echo "rc=$?"
+        bash "$SELF" "0 findings" HEAD --reviewer "" 2>&1 || echo "rc=$?"
+        bash "$SELF" --independent "bot; 0 findings" --reviewer x 2>&1 || echo "rc=$?")"
+    rm -rf "$rv_dir"
+    if [ "$(sed -E 's/ \(head=[0-9a-f]{12}\)$//' <<< "$rv" | grep -c -x \
+            -e 'adversarial-code-review: 1 finding, fixed; reviewer: code-review agent' \
+            -e 'adversarial-code-review: 0 findings; reviewer: self' \
+            -e 'adversarial-code-review: n/a — typo fix' -e 'rc=2')" -ne 6 ]; then
+        echo "record-review-verdict --selftest: FAIL — reviewer field wrong:" >&2
+        printf '%s\n' "$rv" | sed 's/^/    /' >&2
+        return 1
+    fi
+
     # --independent: a named reviewer is printed head-bound; a self-review is refused.
     local ind
     if ! ind="$(bash "$SELF" --independent "code-review agent run; 1 finding, fixed" 2>&1)"; then
@@ -559,6 +587,8 @@ run_selftest() {
 
 # --sync-pr <n> may sit anywhere; the remaining words keep their positions.
 SYNC_PR=""
+REVIEWER=""
+_reviewer_set=0
 _args=()
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -566,6 +596,10 @@ while [ "$#" -gt 0 ]; do
             [ "$#" -ge 2 ] || { echo "record-review-verdict: --sync-pr needs a PR number" >&2; exit 2; }
             SYNC_PR="$2"; shift 2 ;;
         --sync-pr=*) SYNC_PR="${1#--sync-pr=}"; shift ;;
+        --reviewer)
+            [ "$#" -ge 2 ] || { echo "record-review-verdict: --reviewer needs a name" >&2; exit 2; }
+            REVIEWER="$2"; _reviewer_set=1; shift 2 ;;
+        --reviewer=*) REVIEWER="${1#--reviewer=}"; _reviewer_set=1; shift ;;
         *) _args+=("$1"); shift ;;
     esac
 done
@@ -575,6 +609,21 @@ if [ -n "$SYNC_PR" ] && ! [[ "$SYNC_PR" =~ ^[1-9][0-9]*$ ]]; then
     echo "record-review-verdict: --sync-pr takes a PR number, got '$SYNC_PR'" >&2
     exit 2
 fi
+
+# One line, and no parentheses or angle brackets: the name must not forge a `(head=…)`
+# binding or read as an unfilled placeholder. --independent names its reviewer in the tail.
+if [ "$_reviewer_set" -eq 1 ]; then
+    case "$REVIEWER:${1:-}" in
+        :* | *:--independent*)
+            echo "record-review-verdict: --reviewer needs a name, and does not go with --independent" >&2
+            exit 2 ;;
+    esac
+fi
+case "$REVIEWER" in
+    *$'\n'* | *'('* | *')'* | *'<'* | *'>'*)
+        echo "record-review-verdict: --reviewer takes a plain one-line name, got '$REVIEWER'" >&2
+        exit 2 ;;
+esac
 
 # _record_independent <"reviewer; N findings[, disposition]"> — print the
 # `independent-review:` line for HEAD, validated by the same checker CI runs.
@@ -600,7 +649,7 @@ _record_independent() {
 
 case "${1:-}" in
     --selftest) run_selftest; exit $? ;;
-    --help | -h) sed -n '2,64p' "$0"; exit 0 ;;
+    --help | -h) sed -n '2,65p' "$0"; exit 0 ;;
     --independent)
         [ -n "${2:-}" ] || {
             echo "record-review-verdict: usage: --independent \"<reviewer>; N findings[, <disposition>]\"" >&2

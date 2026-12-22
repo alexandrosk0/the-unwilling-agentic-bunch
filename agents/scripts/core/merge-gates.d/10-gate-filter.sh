@@ -563,6 +563,9 @@ _MG_GATE_FILTER_TEMPLATE="$_MG_JQ_DISPOSITION_DEF"'
     # reason naming each colliding lock slug).
     ("r:" + planlock_disposition_subjects($labels; $pr.body)),
     # crOutsideDiff — CR findings posted only in a review body (always numeric)
-    $croutside
+    $croutside,
+    # crReviewedCommit — the commit of the newest CodeRabbit review, behind a "c:"
+    # sentinel (empty when CR never reviewed). Read only to size the unreviewed delta.
+    ("c:" + (if ($crall | length) == 0 then "" else ($crall | sort_by(.submittedAt) | .[-1].commit.oid // "") end))
   )
 '

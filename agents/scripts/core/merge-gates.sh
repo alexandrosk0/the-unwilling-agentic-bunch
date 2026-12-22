@@ -232,7 +232,7 @@ MERGE_GATES_CONFIG_FILE="${MERGE_GATES_CONFIG_FILE:-${PC_CONFIG_FILE:-$SCRIPT_DI
 # (NOT a glob) — mirrors agents/scripts/project/lint-rules.d/. The modules carry:
 #   00-common.sh      — the meant-to-block allow-list constant, the prompt-shim
 #                        lazy-source, and gh_pr_ready_idempotent (top-level).
-#   10-gate-filter.sh — the one giant GATE_FILTER jq program (the 45-field
+#   10-gate-filter.sh — the one giant GATE_FILTER jq program (the 46-field
 #                        projection) as a template emitter; run by standalone
 #                        `jq -f`, or by `gh api graphql --jq` when jq is absent.
 #   20-planlock-slugs.sh — the plan-lock per-slug disposition rule's pure
@@ -710,6 +710,28 @@ _mg_plan_proof_decide() {
     return 2
 }
 
+# _mg_unreviewed_delta <owner> <repo> <reviewed-sha> <head-sha> — what CodeRabbit has not
+# read, as one phrase for the verdict line: `unreviewed since a31fc8cc: 1 file, docs only`.
+# "code" is every path outside the pureDocs list (merge-gates.d/10-gate-filter.sh). A merge of
+# develop into the branch counts its files too, so the number is a ceiling. Display only: a
+# failed lookup says "size unknown" and changes no verdict.
+_mg_unreviewed_delta() {
+    local files total code since="unreviewed since ${3:0:8}"
+    local bound=()
+    if command -v timeout >/dev/null 2>&1; then bound=(timeout 20); fi
+    if [ -z "$3" ] || ! files="$("${bound[@]+"${bound[@]}"}" gh api "repos/$1/$2/compare/$3...$4" --jq '.files[].filename' 2>/dev/null)"; then
+        printf '%s: size unknown\n' "$since"
+        return 0
+    fi
+    if [ -z "$files" ]; then printf '%s: no file changed\n' "$since"; return 0; fi
+    total="$(wc -l <<<"$files" | tr -d ' ')"
+    code="$(grep -vcE '^(docs/|backlog/|.*[.]md$)' <<<"$files" || true)"
+    # The compare API lists at most 300 files, so neither number is complete past that.
+    if [ "$total" -ge 300 ]; then printf '%s: 300 or more files\n' "$since"; return 0; fi
+    if [ "$code" = 0 ]; then code="docs only"; else code="$code code"; fi
+    printf '%s: %s file(s), %s\n' "$since" "$total" "$code"
+}
+
 # ----------------------------------------------------------------------------
 # poll_merge_gates <owner> <repo> <pr_number>
 # ----------------------------------------------------------------------------
@@ -1099,7 +1121,7 @@ poll_merge_gates() {
     start=$(date +%s)
 
     # One filter computes every gate field and emits them as a fixed-order,
-    # one-per-line stream (45 lines) that the poll loop reads with `mapfile`.
+    # one-per-line stream (46 lines) that the poll loop reads with `mapfile`.
     # It runs under standalone `jq -r -f <file>` when jq is on PATH, else under
     # gh's bundled engine (`gh api --jq`) — see gate_jq_engine below. The exact
     # jq sub-expressions are the same ones the per-field `jq` calls used
@@ -1143,7 +1165,7 @@ poll_merge_gates() {
     # may be empty) · 34 staleOverrideCount (their count).
     # The trailing fields must all be non-empty so the `data=$(gh …)` command
     # substitution (trailing-newline collapse) never strips one and deflates the
-    # 45-field count (tripping the fail-closed assertion). reqAbsentCount (22),
+    # 46-field count (tripping the fail-closed assertion). reqAbsentCount (22),
     # crReviewSkipped (23), bbState (24, ABSENT-default), bbOpen (25, numeric),
     # bbOob (26), selfImpOnly (27), pureDocs (28), crRateLimited (29),
     # crDisposition (30), the two numeric thread counts (31/32) and
@@ -1178,9 +1200,10 @@ poll_merge_gates() {
     # checks each colliding lock slug against it; the sentinel keeps it
     # non-empty) ·
     # 44 crOutsideDiff (count of CodeRabbit findings posted only in a review
-    # body, "Outside diff range comments (N)"; always numeric, so it is safe as
-    # the last field).
-    # GATE_FILTER — the 45-field jq projection (see field-order map above).
+    # body, "Outside diff range comments (N)"; always numeric) ·
+    # 45 crReviewedCommit ("c:" + the commit of CodeRabbit's newest review; the
+    # sentinel keeps it non-empty, so it is safe as the last field).
+    # GATE_FILTER — the 46-field jq projection (see field-order map above).
     # Copied byte-for-byte from the _MG_GATE_FILTER_TEMPLATE global that
     # merge-gates.d/10-gate-filter.sh defines (single-quoted literal → no
     # command-substitution newline trim); placeholders spliced below as before.
@@ -1312,7 +1335,7 @@ poll_merge_gates() {
         fi
         gh_fails=0
 
-        # Parse the filter's field stream — 45 fixed-order lines (see GATE_FILTER
+        # Parse the filter's field stream — 46 fixed-order lines (see GATE_FILTER
         # field map above). Filter errors (either engine) already routed through
         # the gh-fail path above; this guards a truncated/partial body → fail
         # closed (retry).
@@ -1322,11 +1345,11 @@ poll_merge_gates() {
         # "OPEN\r" != "OPEN" → spurious return-4).
         data="${data//$'\r'/}"
         mapfile -t fields <<<"$data"
-        if [ "${#fields[@]}" -ne 45 ]; then
-            # Exactly 45 expected. Any other count (a field value with an embedded
+        if [ "${#fields[@]}" -ne 46 ]; then
+            # Exactly 46 expected. Any other count (a field value with an embedded
             # newline would inflate it, misaligning fields[n]) → fail closed (CR #511).
             gh_fails=$((gh_fails+1))
-            echo "Poll $((p+1)): gate filter returned ${#fields[@]} fields (expected 45); transient ($gh_fails/3)"
+            echo "Poll $((p+1)): gate filter returned ${#fields[@]} fields (expected 46); transient ($gh_fails/3)"
             if [ "$gh_fails" -ge 3 ]; then echo "GH_API_DOWN"; return 3; fi
             local elapsed_short=$(( $(date +%s) - start ))
             if [ "$elapsed_short" -ge "$TIMEOUT_SECONDS" ]; then echo "GATES_TIMEOUT"; return 2; fi
@@ -1611,6 +1634,8 @@ poll_merge_gates() {
         # head finished SUCCESS. CR posts no review for a clean head, so this is
         # its clean verdict for the head. Empty/parse-miss → false.
         local cr_run_clean="${fields[42]:-false}"
+        # cr_reviewed_commit — commit of CR's newest review (field 45); empty = none.
+        local cr_reviewed_commit="${fields[45]#c:}"
         # dependabot_actions_bump — Dependabot-authored PR on a
         # dependabot/github_actions/* head (field 37). CR never reviews bot PRs,
         # so this is the one shape whose silent CR keeps the grace-then-pass
@@ -1726,7 +1751,9 @@ poll_merge_gates() {
                     cr_state_print="STALE_WITH_FINDINGS (${cr_findings} actionable${cr_outside_note} on prior commit — block + surface review)"
                 elif [ "$cr_actionable" = "0" ]; then
                     cr_pass=true
-                    cr_state_print="STALE_CLEAN (0 actionable on prior commit — pass)"
+                    # The pass does not depend on what changed since that review, so
+                    # say what did: the reader sizes the risk from this line.
+                    cr_state_print="STALE_CLEAN (0 actionable on prior commit — pass); $(_mg_unreviewed_delta "$owner" "$repo" "$cr_reviewed_commit" "$head_sha")"
                 else
                     cr_pass=false
                     cr_state_print="STALE_UNKNOWN (no Actionable header — treat as block per safe-default policy)"
@@ -1799,7 +1826,7 @@ poll_merge_gates() {
                     cr_pass=false
                     cr_rate_limit_block=true
                     cr_state_print="NONE+rate-limit CODE-PR-pause (block; pending CR re-review)"
-                    echo "BLOCK: CodeRabbit rate-limited on a CODE PR — pausing for CR to re-review on quota recovery. To merge before then, apply BOTH 'cr-out-of-band' AND a 'cr-disposition:<reason>' label (the disposition attests you consciously merged past an incomplete review). PR-2 cr-rate-limit-code-pr-auto-pause." >&2
+                    echo "BLOCK: CodeRabbit rate-limited on a CODE PR and no commit of it reviewed — pausing for CR to re-review on quota recovery. To merge before then, apply BOTH 'cr-out-of-band' AND a 'cr-disposition:<reason>' label (the disposition attests you consciously merged past an incomplete review). PR-2 cr-rate-limit-code-pr-auto-pause." >&2
                 elif [ "$cr_installed" != true ]; then
                     # Repo doesn't have CodeRabbit installed — NONE is the steady state.
                     cr_pass=true
