@@ -542,9 +542,12 @@ _MG_GATE_FILTER_TEMPLATE="$_MG_JQ_DISPOSITION_DEF"'
     # crRunClean — the newest coderabbitai CodeRabbit check run on the head is SUCCESS
     ($crrunclean | tostring),
     # planLockReasons — every accepted plan-lock-disposition reason, control
-    # characters blanked and space-joined, behind an "r:" sentinel so the last
-    # field is never empty. Read by the plan-lock slug check (a waiver needs a
+    # characters blanked and space-joined, behind an "r:" sentinel so the field
+    # is never empty. Read by the plan-lock slug check (a waiver needs a
     # reason naming each colliding lock slug).
-    ("r:" + planlock_disposition_subjects($labels; $pr.body))
+    ("r:" + planlock_disposition_subjects($labels; $pr.body)),
+    # crReviewedCommit — the commit of the newest CodeRabbit review, behind a "c:"
+    # sentinel (empty when CR never reviewed). Read only to size the unreviewed delta.
+    ("c:" + (if ($crall | length) == 0 then "" else ($crall | sort_by(.submittedAt) | .[-1].commit.oid // "") end))
   )
 '

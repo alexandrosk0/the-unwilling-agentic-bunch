@@ -90,7 +90,7 @@ patched_body() {
     [ "$status" -eq 0 ]
     grep -q 'repos/test/repo/pulls/42' "$GH_CALLS"
     run patched_body
-    [[ "$output" == *"adversarial-code-review: 0 findings (head=${HEAD12})"* ]]
+    [[ "$output" == *"adversarial-code-review: 0 findings; reviewer: self (head=${HEAD12})"* ]]
     [[ "$output" != *'head=000000000000'* ]]
     [[ "$output" == *$'\n''lock-slug: keep-me'* ]]
     [ "$(grep -c 'adversarial-code-review:' <<<"$output")" -eq 1 ]
@@ -102,7 +102,7 @@ patched_body() {
     [ "$status" -eq 0 ]
     run patched_body
     [ "$(grep -c 'adversarial-code-review' <<<"$output")" -eq 1 ]
-    [[ "$output" == *"adversarial-code-review: 0 findings (head=${HEAD12})"* ]]
+    [[ "$output" == *"adversarial-code-review: 0 findings; reviewer: self (head=${HEAD12})"* ]]
 }
 
 @test "--sync-pr appends when only the template's commented placeholder exists" {
@@ -136,7 +136,7 @@ patched_body() {
     rrv "0 findings" HEAD
     [ "$status" -eq 2 ]
     [[ "$output" == *"could not write the verdict marker"* ]]
-    [[ "$output" != *"adversarial-code-review: 0 findings (head="* ]]
+    [[ "$output" != *"adversarial-code-review: 0 findings; reviewer: self (head="* ]]
 }
 
 @test "--sync-pr with a non-number is a usage error and stamps nothing" {
@@ -193,7 +193,7 @@ patched_body() {
     rrv "0 findings" HEAD --sync-pr 42
     [ "$status" -eq 0 ]
     run patched_body
-    [ "$output" = "$(printf '## Intent\n\nShip it.\n\nadversarial-code-review: 0 findings (head=%s)' "$HEAD12")" ]
+    [ "$output" = "$(printf '## Intent\n\nShip it.\n\nadversarial-code-review: 0 findings; reviewer: self (head=%s)' "$HEAD12")" ]
     # Re-sync the patched body (gh prints it + one newline): nothing may grow.
     { patched_body; printf '\n'; } > "$GH_BODY"
     rm -f "$GH_BODY.gets"
@@ -264,7 +264,7 @@ patched_body() {
     [[ "$output" == *"re-reading it once"* ]]
     run patched_body
     [[ "$output" == *"Concurrent edit kept."* ]]
-    [[ "$output" == *"adversarial-code-review: 0 findings (head=${HEAD12})"* ]]
+    [[ "$output" == *"adversarial-code-review: 0 findings; reviewer: self (head=${HEAD12})"* ]]
 }
 
 @test "--sync-pr gives up (exit 3, no PATCH) when the body keeps changing" {

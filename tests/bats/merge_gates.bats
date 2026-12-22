@@ -102,7 +102,14 @@ case "$1" in
         #   MERGE_GATES_STUB_CR_CONFIG=404       → confirmed absent (default)
         #   MERGE_GATES_STUB_CR_CONFIG=401       → auth failure (other error)
         #   MERGE_GATES_STUB_CR_CONFIG=transient → network-style error
+        #   MERGE_GATES_STUB_COMPARE_FILES — newline list the compare API returns
+        #                                    (unset → the call fails)
         case "$2" in
+            */compare/*...*)
+                [ -n "${MERGE_GATES_STUB_COMPARE_FILES+x}" ] || exit 1
+                printf '%s' "$MERGE_GATES_STUB_COMPARE_FILES"
+                [ -z "$MERGE_GATES_STUB_COMPARE_FILES" ] || echo
+                exit 0 ;;
             */contents/.coderabbit.yaml|*/contents/.coderabbit.yml)
                 case "${MERGE_GATES_STUB_CR_CONFIG:-404}" in
                     200) exit 0 ;;
@@ -813,6 +820,19 @@ set_fixture() {
     run poll_merge_gates org repo 1
     [ "$status" -eq 0 ]
     [[ "$output" == *"STALE_CLEAN (0 actionable"* ]]
+    [[ "$output" == *"GATES_PASSED"* ]]
+}
+
+@test "STALE_CLEAN names the unreviewed code delta; an unreadable one is 'size unknown' and still passes" {
+    set_fixture "$FIXTURES_DIR/merge_gates_cr_stale_clean.json"
+    export MERGE_GATES_STUB_COMPARE_FILES=$'Source/Core/src/Foo.cpp\nagents/scripts/core/x.sh\nREADME.md'
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"STALE_CLEAN (0 actionable"*"unreviewed since "*": 3 file(s), 2 code"* ]]
+    unset MERGE_GATES_STUB_COMPARE_FILES
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"STALE_CLEAN (0 actionable"*": size unknown"* ]]
     [[ "$output" == *"GATES_PASSED"* ]]
 }
 
@@ -4793,8 +4813,8 @@ blocked_with_bot_threads() {
 }
 
 @test "Bugbot (9) field-count guard fires on a mis-sized tuple (fail-closed canary)" {
-    # An embedded newline in a tuple field inflates the field count past 44; the
-    # -ne 44 fail-closed assertion must catch it (the tuple-order regression guard
+    # An embedded newline in a tuple field inflates the field count past 45; the
+    # -ne 45 fail-closed assertion must catch it (the tuple-order regression guard
     # that the appended Bugbot + selfImpOnly + pureDocs/crRateLimited/crDisposition
     # + thread-count + stale-override + dup-masked fields rely on).
     local f
@@ -4804,7 +4824,7 @@ blocked_with_bot_threads() {
     set_fixture "$f"
     run poll_merge_gates org repo 1
     [ "$status" -ne 0 ]
-    [[ "$output" == *"expected 44"* ]]
+    [[ "$output" == *"expected 45"* ]]
     [[ "$output" != *"GATES_PASSED"* ]]
     rm -f "$f"
 }
@@ -5169,11 +5189,15 @@ blocked_with_bot_threads() {
         "data.repository.pullRequest.files" \
         '{"pageInfo":{"hasNextPage":false},"nodes":[{"path":"project.config.json"},{"path":"project.config.schema.json"},{"path":"agents/scripts/core/setup-branch-protection.sh"},{"path":"tests/bats/setup_branch_protection.bats"},{"path":"docs/agent-rules/merge-gates.md"}]}')"
     export MERGE_GATES_CR_INSTALLED=true
+    export MERGE_GATES_STUB_COMPARE_FILES="docs/agent-rules/merge-gates.md"
     set_fixture "$f3"
     run poll_merge_gates org repo 1
+    unset MERGE_GATES_STUB_COMPARE_FILES
     [ "$status" -eq 0 ]
     [[ "$output" == *"GATES_PASSED"* ]]
     [[ "$output" == *"CodeRabbit: STALE_CLEAN"* ]]
+    # The verdict line sizes what CR has not read, from the reviewed commit to the head.
+    [[ "$output" == *"unreviewed since a31fc8cc: 1 file(s), docs only"* ]]
     [[ "$output" == *"rate-limit stale-on-prior-push"* ]]
     [[ "$output" != *"CODE-PR-pause"* ]]
     # No waiver was needed, so none is recorded as load-bearing.

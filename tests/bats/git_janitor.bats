@@ -174,6 +174,45 @@ janitor() {
     [[ "$output" == *'"mergeActor":"git-janitor"'* ]]
 }
 
+@test "backfill: a merge that landed after the autonomous actor's wait keeps its approval stamp" {
+    export MERGE_SNAPSHOT_LEDGER="$STUB_BIN/ledger.jsonl"
+    export AUTONOMY_GRANTS_LEDGER="$STUB_BIN/grants.jsonl"
+    # safe-merge.sh logs this grant, arms, and exits without a row. The torn line above it
+    # must not hide it.
+    printf '%s\n' '{"kind":"merge","tar' \
+        "{\"ts\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\",\"kind\":\"merge\",\"target\":\"PR #4242\"}" > "$AUTONOMY_GRANTS_LEDGER"
+    GH_PR_MERGED_JSON="$(jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        '{mergeCommit: {oid: "mcap1"}, mergedAt: $at, headRefOid: "headap1", labels: [], statusCheckRollup: []}')"
+    export GH_PR_MERGED_JSON
+    janitor --post-merge 4242
+    [ "$status" -eq 0 ]
+    [ "$(jq -r '[.gates, .approval, .mergeActor] | join(" ")' "$MERGE_SNAPSHOT_LEDGER")" = "BACKFILLED autonomous git-janitor" ]
+}
+
+@test "backfill: no merge grant for this PR -> no approval field" {
+    export MERGE_SNAPSHOT_LEDGER="$STUB_BIN/ledger.jsonl"
+    export AUTONOMY_GRANTS_LEDGER="$STUB_BIN/grants.jsonl"
+    # Another PR, another repo's PR of the same number, another kind of grant for this one, and
+    # a grant for it from an earlier, abandoned merge.
+    local now
+    now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf '%s\n' '{"ts":"'"$now"'","kind":"merge","target":"PR #42420"}' \
+        '{"ts":"'"$now"'","kind":"merge","target":"some-layer#4242"}' \
+        '{"ts":"'"$now"'","kind":"golden","target":"PR #4242"}' \
+        '{"ts":"2026-01-01T00:00:00Z","kind":"merge","target":"PR #4242"}' > "$AUTONOMY_GRANTS_LEDGER"
+    GH_PR_MERGED_JSON="$(jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        '{mergeCommit: {oid: "mcap2"}, mergedAt: $at, headRefOid: "headap2", labels: [], statusCheckRollup: []}')"
+    export GH_PR_MERGED_JSON
+    janitor --post-merge 4242
+    [ "$status" -eq 0 ]
+    [ "$(jq -r '[.gates, has("approval")] | join(" ")' "$MERGE_SNAPSHOT_LEDGER")" = "BACKFILLED false" ]
+    # A missing grants ledger is the same answer.
+    rm "$AUTONOMY_GRANTS_LEDGER" "$MERGE_SNAPSHOT_LEDGER"
+    janitor --post-merge 4242
+    [ "$status" -eq 0 ]
+    [ "$(jq -r 'has("approval")' "$MERGE_SNAPSHOT_LEDGER")" = "false" ]
+}
+
 @test "backfill: row already present -> no duplicate, no BACKFILLED write" {
     export MERGE_SNAPSHOT_LEDGER="$STUB_BIN/ledger.jsonl"
     printf '%s\n' '{"pr":4242,"mergeCommit":"mcbf1","headSha":"headbf1","mergedAt":"2026-08-16T10:00:00Z","gates":"GATES_PASSED","redChecks":[],"overrideLabels":[],"mergeActor":"orchestrator","schema":2}' > "$MERGE_SNAPSHOT_LEDGER"
