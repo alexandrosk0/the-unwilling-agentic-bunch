@@ -159,7 +159,7 @@ When launched as a review-panel leg (`agents/scripts/core/run-review.sh --gate p
   ```
   ````
 
-- **No ack recording by a leg** — a leg never runs review-ack.sh. The addresser (address-review-feedback skill) aggregates the panel's verdict trailers and records the ack once the round is resolved; the user's sign-off closes the loop.
+- **No ack recording by a leg** — a leg never runs review-ack.sh. The addresser (address-review-feedback skill) aggregates the panel's verdict trailers and records the ack once the round is resolved; the user's sign-off (or the logged autonomous-mode grant) closes the loop.
 
 ## Gate Reviews: The Ack And The Artifact
 

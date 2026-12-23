@@ -41,18 +41,51 @@ deny() {
   exit 0
 }
 
-[ "${SMATCHET_ACK_BRANCH_DRIFT:-}" = "1" ] && exit 0
+[ "${SMATCHET_ACK_BRANCH_DRIFT:-}" = "1" ] && { cat >/dev/null; exit 0; }
 
 PROJ="${CLAUDE_PROJECT_DIR:-$(pwd)}"
 INPUT="$(cat || true)"
 [ -n "$INPUT" ] || exit 0
 
+HAVE_JQ=1
+command -v jq >/dev/null 2>&1 || HAVE_JQ=0
+
 json_field() { # $1 = jq filter, $2 = sed key
-  if command -v jq >/dev/null 2>&1; then
+  if [ "$HAVE_JQ" = "1" ]; then
     printf '%s' "$INPUT" | jq -r "$1 // empty" 2>/dev/null
   else
+    # Good enough for ids, names and paths. It cuts a value at its first escaped
+    # quote, so a command is never read this way (see command_field).
     printf '%s' "$INPUT" | sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p" | head -n1
   fi
+}
+
+# The shell command. Without jq the sed fallback would drop everything after the
+# first quoted argument (`git -C "C:\my wt" commit` reads as `git -C \`) and the
+# commit would pass unseen. Cut at the first unescaped quote instead, then unescape.
+command_field() {
+  if [ "$HAVE_JQ" = "1" ]; then
+    json_field '.tool_input.command' 'command'
+  else
+    local bs=$'\001' dq=$'\002'
+    printf '%s' "$INPUT" | tr '\n' ' ' | sed -e "s/\\\\\\\\/$bs/g" -e "s/\\\\\"/$dq/g" \
+      -e 's/.*"command"[[:space:]]*:[[:space:]]*"//' -e 's/".*//' \
+      -e 's/\\t/ /g' -e 's/\\[nr]/;/g' -e "s/$bs/\\\\/g" -e "s/$dq/\"/g"
+  fi
+}
+
+# Branches nobody commits to directly from the integration tree: develop, main,
+# and the project's `vcs.protected_branches`. The two names always hold, so an
+# unreadable config narrows nothing.
+is_protected_branch() { # $1 = branch
+  local b
+  case "$1" in develop|main) return 0 ;; esac
+  [ "$HAVE_JQ" = "1" ] && [ -f "$PROJ/project.config.json" ] || return 1
+  while IFS= read -r b; do
+    b="${b%$'\r'}"
+    [ -n "$b" ] && [ "$b" = "$1" ] && return 0
+  done < <(jq -r '.vcs.protected_branches[]? // empty' "$PROJ/project.config.json" 2>/dev/null)
+  return 1
 }
 
 SID="$(json_field '.session_id' 'session_id')"
@@ -156,7 +189,8 @@ all_git_ops_target_safe_worktree() { # $1 = op alternation, e.g. 'commit'
     # non-protected branch is exempt.
     [ -f "$tgt/.git" ] || return 1                  # not a linked worktree
     branch="$(git -C "$tgt" symbolic-ref --short HEAD 2>/dev/null)" || return 1
-    case "$branch" in develop|main|"") return 1 ;; esac
+    [ -n "$branch" ] || return 1
+    is_protected_branch "$branch" && return 1
   done <<MATCHES
 $matches
 MATCHES
@@ -165,10 +199,10 @@ MATCHES
 
 case "$TOOL" in
   Bash|PowerShell)
-    CMD="$(json_field '.tool_input.command' 'command')"
+    CMD="$(command_field)"
     # git commit: `git [-C path|-c k=v|--flag]* commit`.
     if printf '%s' "$CMD" | grep -qE "${GIT_INVOKE_RE}${GIT_OPTS_RE}[[:space:]]+commit(\$|[;&|)[:space:]])"; then
-      if [ "$IS_INTEGRATION" = "1" ] && { [ "$CUR_BRANCH" = "develop" ] || [ "$CUR_BRANCH" = "main" ]; } \
+      if [ "$IS_INTEGRATION" = "1" ] && is_protected_branch "$CUR_BRANCH" \
          && ! all_git_ops_target_safe_worktree 'commit'; then
         deny "No direct commit to ${CUR_BRANCH} in the integration tree (${PROJ}). Feature work belongs in a worktree: bash scripts/dev/worktree.sh new <slug> — then commit with an explicit \`git -C <worktree-path> commit\` (allowed from here). Pass a LITERAL absolute path, not a shell variable like \$WT — this guard reads the un-expanded command text, so a \$VAR is rejected. Override: SMATCHET_ACK_BRANCH_DRIFT=1 (must be exported before session launch)."
       fi

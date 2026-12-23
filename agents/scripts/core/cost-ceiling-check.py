@@ -45,7 +45,7 @@ def _project_dir() -> Path:
     try:
         sup = subprocess.run(
             ["git", "-C", str(layer), "rev-parse", "--show-superproject-working-tree"],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, encoding="utf-8", errors="replace", timeout=10,
         ).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         sup = ""
@@ -98,7 +98,9 @@ def check(ceiling: int, spent: int, blocking: bool) -> int:
         "(project.config.json § governance.session_token_ceiling). "
         "Per AI_POLICY.md § Cost control: pause before further delegation and "
         "confirm budget with the human (AskUserQuestion), or raise/disable the "
-        "ceiling deliberately."
+        "ceiling deliberately. In autonomous mode do not ask: log a `pause` grant, "
+        "start no new fan-out, finish with bounded spawns and report the spend; "
+        "an agent never raises the ceiling itself."
     )
     return 1 if blocking else 0
 

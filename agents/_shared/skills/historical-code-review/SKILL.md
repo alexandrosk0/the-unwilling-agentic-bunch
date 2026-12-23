@@ -89,7 +89,7 @@ When the sweep runs as a **standing-code audit** under the work-item process (Wh
 
 Findings from an audit round are resolved by the single addresser discipline
 (`address-review-feedback` skill), and the drain above runs **after the user's sign-off** on the
-resolution.
+resolution (autonomous mode: after a logged `pause` grant).
 
 ## Notes / limits
 

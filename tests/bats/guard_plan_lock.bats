@@ -30,6 +30,9 @@
 # ----------------------------------------------------------------------------
 
 setup() {
+    # A hook run takes well over ten seconds in Git Bash (process startup) and
+    # under one on Linux, so explicit budgets and wall-clock bounds grow there.
+    case "${OSTYPE:-}" in msys*|cygwin*) AC_SLOW=25 ;; *) AC_SLOW=0 ;; esac
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     HOOK="$REPO_ROOT/docs/harness/claude-code/hooks/guard-plan-lock.sh"
 
@@ -124,6 +127,17 @@ run_hook_abs() { # $1 = absolute path
     run run_hook "Source/Core/src/Persistence/Db.cpp"
     [ "$status" -eq 0 ]
     [ -z "$output" ]
+}
+
+@test "contended + a generated path is ALLOWED, whoever's write set lists it" {
+    reg "$REGDIR" sib1
+    printf '{"plan_locks": {"generated_paths": ["docs/plans/INDEX.md"]}}\n' > "$PROJ/project.config.json"
+    printf 'feat/x\t1781049600\tother\tdocs/plans/INDEX.md\n' >> "$ROWS"
+    run run_hook "docs/plans/INDEX.md"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+    run run_hook "docs/plans/other.md"
+    [[ "$output" == *'"permissionDecision":"deny"'* ]]
 }
 
 @test "branch-key canary: an OTHER-branch lock is NOT my cover -> DENY" {
@@ -344,6 +358,8 @@ commit_gitignore() { # $1 = checkout
     reg "$REGDIR" sibling-a
     commit_gitignore "$PROJ"
     ln -s seed.txt "$PROJ/.review-findings.json"
+    # Git Bash without native symlinks copies the file instead of linking it.
+    [ -L "$PROJ/.review-findings.json" ] || skip "no real symlinks on this filesystem"
     run run_hook ".review-findings.json"
     [ "$status" -eq 0 ]
     [[ "$output" == *'"permissionDecision":"deny"'* ]]
@@ -442,7 +458,7 @@ install_git_shim() {
 #!/usr/bin/env bash
 args=" $* "
 if [ -n "${SHIM_HANG:-}" ] && [[ "$args" == *"$SHIM_HANG"* ]]; then
-    exec sleep 30 </dev/null >/dev/null 2>&1
+    exec sleep 90 </dev/null >/dev/null 2>&1
 fi
 if [ -n "${SHIM_FAIL:-}" ] && [[ "$args" == *"$SHIM_FAIL"* ]]; then
     echo "fatal: unable to access the remote" >&2
@@ -594,8 +610,8 @@ assert_note_without_decision() {
     install_git_shim
     export SHIM_HANG=" :refs/locks/$slug "   # the release's delete push hangs
     start=$SECONDS
-    SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT=4 run run_hook "Source/Core/src/Sync/Race.cpp"
-    [ $((SECONDS - start)) -lt 15 ]
+    SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT=$((4 + AC_SLOW)) run run_hook "Source/Core/src/Sync/Race.cpp"
+    [ $((SECONDS - start)) -lt $((15 + AC_SLOW)) ]
     [ "$status" -eq 0 ]
     [[ "$output" == *'"permissionDecision":"deny"'* ]]
     reason="$(reason_of "$output")"
@@ -638,14 +654,14 @@ assert_note_without_decision() {
 #!/usr/bin/env bash
 args=" \$* "
 if [ "\$1" = push ] && [ -e "$AC_SANDBOX/armed" ] && [[ "\$args" == *"refs/locks/mywork"* ]]; then
-    exec sleep 30 </dev/null >/dev/null 2>&1
+    exec sleep 90 </dev/null >/dev/null 2>&1
 fi
 "$SHIM_REAL_GIT" "\$@"; rc=\$?
 if [ "\$1" = push ] && [[ "\$args" == *"refs/locks/mywork"* ]]; then : > "$AC_SANDBOX/armed"; fi
 exit "\$rc"
 SHIM2
     chmod +x "$SHIM_DIR/git"
-    SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT=4 run run_hook "Source/Core/src/Sync/C.cpp"
+    SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT=$((4 + AC_SLOW)) run run_hook "Source/Core/src/Sync/C.cpp"
     [ "$status" -eq 0 ]
     [[ "$output" == *'"permissionDecision":"deny"'* ]]
     reason="$(reason_of "$output")"
@@ -737,7 +753,7 @@ GROW
     seed_table_cache '[]'
     install_git_shim
     export SHIM_HANG='+refs/locks/*:refs/locks/*'   # locks-show's table fetch hangs
-    SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT=3 run run_hook "Source/Core/src/Sync/New.cpp"
+    SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT=$((3 + AC_SLOW)) run run_hook "Source/Core/src/Sync/New.cpp"
     [ "$status" -eq 0 ]
     assert_note_without_decision "$output"
     ctx="$(context_of "$output")"
@@ -837,11 +853,11 @@ GROW
     enable_autoclaim
     reg "$REGDIR" sibling-a
     git -C "$PROJ" remote set-url origin "ssh://plan-lock.invalid/x.git"
-    export GIT_SSH_COMMAND="sh -c 'sleep 30' hung-ssh"
+    export GIT_SSH_COMMAND="sh -c 'sleep 90' hung-ssh"
     seed_table_cache '[]'
     start=$SECONDS
-    SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT=2 run run_hook "Source/Core/src/Sync/New.cpp"
-    [ $((SECONDS - start)) -lt 10 ]
+    SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT=$((2 + AC_SLOW)) run run_hook "Source/Core/src/Sync/New.cpp"
+    [ $((SECONDS - start)) -lt $((10 + 2 * AC_SLOW)) ]
     [ "$status" -eq 0 ]
     assert_note_without_decision "$output"
     [[ "$(context_of "$output")" == *"exit 124"* ]]
@@ -931,7 +947,7 @@ fake_limiter() { # $1 = name, $2 = absent|real
     export SHIM_SLOW='+refs/locks/*:refs/locks/*' SHIM_SLOW_SECS=3   # the cold-cache table read
     start=$SECONDS
     SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT=2 run run_hook "Source/Core/src/Sync/New.cpp"
-    [ $((SECONDS - start)) -lt 10 ]
+    [ $((SECONDS - start)) -lt $((10 + AC_SLOW)) ]
     [ "$status" -eq 0 ]
     assert_note_without_decision "$output"
     [[ "$(context_of "$output")" == *"the lock-table read took the whole 2 s auto-claim budget"* ]]
@@ -971,7 +987,7 @@ fake_limiter() { # $1 = name, $2 = absent|real
     seed_table_cache '[]'
     install_git_shim
     export SHIM_HANG=" :refs/locks/$slug "   # the rollback's release push hangs
-    SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT=4 run run_hook "Source/Core/src/Sync/Race.cpp"
+    SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT=$((4 + AC_SLOW)) run run_hook "Source/Core/src/Sync/Race.cpp"
     [[ "$(reason_of "$output")" == *"did not complete"* ]]
     grep -qs "$slug" "$TMPDIR"/.smatchet-planlock-unresolved-*
     unset SHIM_HANG
@@ -999,14 +1015,14 @@ fake_limiter() { # $1 = name, $2 = absent|real
 #!/usr/bin/env bash
 args=" \$* "
 if [ "\$1" = push ] && [ -e "$AC_SANDBOX/armed" ] && [[ "\$args" == *"refs/locks/mywork"* ]]; then
-    exec sleep 30 </dev/null >/dev/null 2>&1
+    exec sleep 90 </dev/null >/dev/null 2>&1
 fi
 "$SHIM_REAL_GIT" "\$@"; rc=\$?
 if [ "\$1" = push ] && [[ "\$args" == *"refs/locks/mywork"* ]]; then : > "$AC_SANDBOX/armed"; fi
 exit "\$rc"
 SHIM2
     chmod +x "$SHIM_DIR/git"
-    SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT=4 run run_hook "Source/Core/src/Sync/C.cpp"
+    SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT=$((4 + AC_SLOW)) run run_hook "Source/Core/src/Sync/C.cpp"
     [[ "$(reason_of "$output")" == *"did not complete"* ]]
     rm -f "$AC_SANDBOX/armed" "$SHIM_DIR/git"
     # The remediation (drop the path), then the coordinated re-add, both by hand.
@@ -1029,7 +1045,7 @@ SHIM2
         ltc_unresolved_add feat/a slug src/x.cpp deadbeef || exit 8
         f="$(_ltc_unresolved_path "$(_ltc_repo_key)")"
         mkdir "$f.lock" || exit 7
-        python3 -c "import os, sys, time; t = time.time() - 120; os.utime(sys.argv[1], (t, t))" "$f.lock" || exit 6
+        "$(_ltc_pybin)" -c "import os, sys, time; t = time.time() - 120; os.utime(sys.argv[1], (t, t))" "$f.lock" || exit 6
         ltc_unresolved_drop feat/a src/x.cpp
         if ltc_unresolved_get feat/a src/x.cpp >/dev/null; then echo kept; else echo dropped; fi
         [ -d "$f.lock" ] && echo lockdir-left || echo lockdir-gone' _ "$lib" "$PROJ"
@@ -1057,18 +1073,29 @@ SHIM2
     enable_autoclaim
     reg "$REGDIR" sibling-a
     slug="$(expected_slug feat-auto-claim "$AC_BRANCH")"
-    SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT=08 run run_hook "Source/Core/src/Sync/New.cpp"
+    # The digit 8 or 9 is what an octal read rejects. 8 s is shorter than one
+    # claim takes on Windows, so use 39 s there.
+    budget=08
+    [ "$AC_SLOW" -eq 0 ] || budget=039
+    SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT="$budget" run run_hook "Source/Core/src/Sync/New.cpp"
     [ "$status" -eq 0 ]
     [[ "$(context_of "$output")" == *"auto-claimed plan-lock '$slug'"* ]]
 }
 
+@test "settings.json.tmpl: every hook timeout is a seconds-sized number" {
+    # A millisecond value (3000 and up) would let a hung hook hold the session for hours.
+    run jq -r '[.hooks[][].hooks[].timeout // empty] | "\(length > 0) \(max <= 900)"' \
+        "$REPO_ROOT/docs/harness/claude-code/settings.json.tmpl"
+    [ "$output" = "true true" ]
+}
+
 @test "settings.json.tmpl: the hook's harness timeout (seconds) sits above the default auto-claim budget" {
-    # Claude Code reads a hook's "timeout" in seconds. Below the 8 s budget the
+    # Claude Code reads a hook's "timeout" in seconds. Below the default budget the
     # harness kills a slow claim before its warning note; a millisecond-scale
     # value (3000) would let a wedged hook stall an edit for 50 minutes.
     t="$(jq -r '.hooks.PreToolUse[].hooks[] | select(.command | test("guard-plan-lock\\.sh")) | .timeout' \
         "$REPO_ROOT/docs/harness/claude-code/settings.json.tmpl")"
     [ "$(printf '%s\n' "$t" | grep -c .)" -eq 1 ]
-    [ "$t" -gt 8 ]
+    [ "$t" -gt 25 ]   # the larger (Windows) default
     [ "$t" -le 120 ]
 }

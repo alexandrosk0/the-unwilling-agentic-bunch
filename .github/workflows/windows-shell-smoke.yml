@@ -1,0 +1,126 @@
+name: Windows shell smoke
+
+# The merge-gate poller and the shared scripts run on Windows (Git Bash) in every
+# interactive session, but every other lane runs on Linux. A command line over
+# Windows' 32,767-character limit once shipped green and stopped all gate polling
+# for five days. This lane runs a small, platform-sensitive subset there:
+# real command lines, CRLF, path and code-page handling.
+#
+# It is not the full suite: a merge-gate case takes tens of seconds on Windows.
+
+on:
+  push:
+    branches: [develop]
+    paths:
+      - "agents/scripts/**"
+      - "tests/bats/merge_gates.bats"
+      - "tests/bats/markdown_links.bats"
+      - ".github/workflows/windows-shell-smoke.yml"
+  pull_request:
+    branches: [develop]
+    paths:
+      - "agents/scripts/**"
+      - "tests/bats/merge_gates.bats"
+      - "tests/bats/markdown_links.bats"
+      - ".github/workflows/windows-shell-smoke.yml"
+
+concurrency:
+  group: windows-shell-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+  statuses: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  windows-shell-smoke:
+    name: Windows shell smoke (Git Bash)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      PROJECT_ROOT: ${{ github.workspace }}
+      AGENT_LAYER_ROOT: ${{ github.workspace }}
+
+    steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Same tag and commit as agentic-selftests.yml.
+      - name: Fetch bats
+        env:
+          BATS_TAG: v1.10.0
+          BATS_SHA: f7defb94362f2053a3e73d13086a167448ea9133
+        run: |
+          set -euo pipefail
+          src="$(cygpath -u "$RUNNER_TEMP")/bats-core"
+          for attempt in 1 2 3; do
+            rm -rf "$src"
+            if git clone --quiet --depth 1 --branch "$BATS_TAG" \
+                 https://github.com/bats-core/bats-core.git "$src"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::bats-core clone failed after 3 attempts"
+              exit 1
+            fi
+            sleep $((attempt * 10))
+          done
+          got="$(git -C "$src" rev-parse HEAD)"
+          if [ "$got" != "$BATS_SHA" ]; then
+            echo "::error::bats-core $BATS_TAG resolved to $got, expected $BATS_SHA"
+            exit 1
+          fi
+          cygpath -w "$src/bin" >> "$GITHUB_PATH"
+
+      # The stubs in the bats suite never exec the real gh.exe, so poll a pull request
+      # that merged long ago, once per filter route: standalone jq, and `gh --jq` with
+      # the whole filter on the command line. Read-only; a closed PR ends the poll.
+      - name: Real gh command line, with and without jq
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ORCH_USER: smoke-test
+          MERGE_GATES_MAX_POLLS: "1"
+        run: |
+          set -uo pipefail
+          nojq=""
+          IFS=: read -ra dirs <<< "$PATH"
+          for d in "${dirs[@]}"; do
+            if [ -e "$d/jq" ] || [ -e "$d/jq.exe" ]; then continue; fi
+            nojq="$nojq${nojq:+:}$d"
+          done
+          fail=0
+          poll() { # $1 = label, $2 = PATH
+            local out
+            # Exits 4 for a merged PR, and this shell runs with -e.
+            out="$(PATH="$2" bash agents/scripts/core/merge-gates.sh "${GITHUB_REPOSITORY%%/*}" "${GITHUB_REPOSITORY#*/}" 43 2>&1)" || true
+            printf '== %s\n%s\n' "$1" "$out"
+            if ! grep -q 'PR_MERGED' <<< "$out"; then
+              echo "::error::merge-gates.sh ($1) did not read the state of a merged PR"
+              fail=1
+            fi
+          }
+          command -v jq >/dev/null || { echo "::error::no jq on the runner: the jq route is untested"; fail=1; }
+          poll "standalone jq" "$PATH"
+          if PATH="$nojq" command -v jq >/dev/null; then
+            echo "::error::could not hide jq: the gh --jq route is untested"; fail=1
+          fi
+          poll "gh --jq" "$nojq"
+          exit "$fail"
+
+      - name: Platform-sensitive bats cases
+        run: |
+          set -euo pipefail
+          bats -f 'argv budget|STALE CR review with|CR APPROVED on current head' tests/bats/merge_gates.bats
+          bats -f 'cannot decode' tests/bats/markdown_links.bats

@@ -103,7 +103,7 @@ done
 # as tooling/2026-08-18-merge-gate-argv-exceeds-windows-exec-cap.md — shared
 # shell tooling with no Windows CI lane. (Non-ASCII paths in the LINK/MENTION
 # stdout round-trip are a separate, unaddressed concern.)
-archive_py() {  # <mode> <args...>  — mode: redepth | inbound-scan | inbound-fix
+archive_py() {  # <mode> <args...>  — mode: redepth | inbound-scan | inbound-fix | settle-links
     "$PY" - "$@" <<'PY'
 import os, posixpath, re, sys
 
@@ -154,6 +154,14 @@ def rebase(target, prefix):
         new += "/"
     return new + frag
 
+def link_marker(entry):
+    """Fragment inbound-fix leaves on each link for settle-links to find.
+
+    Without the `.md`, so the scan for leftover mentions of the file name does
+    not report it.
+    """
+    return "#archived:" + posixpath.basename(entry)[:-len(".md")]
+
 def rewrite_links(text, fn):
     text = LINK_RE.sub(lambda m: m.group(1) + fn(m.group(2)) + m.group(3), text)
     return REFDEF_RE.sub(lambda m: m.group(1) + fn(m.group(2)), text)
@@ -172,6 +180,25 @@ if MODE == "redepth":
     body = re.sub(r'(?m)^([ \t]*-?[ \t]*)Status: open[ \t]*$',
                   r'\1Status: applied (flipped at archival)', body)
     sys.stdout.write(rewrite_links(body, lambda t: rebase(t, cat)))
+
+elif MODE == "settle-links":
+    # argv: settle-links <entry-relpath> <final-home-relpath> <nul-separated-list-file> <ledger>...
+    mark = link_marker(sys.argv[2])
+    home = sys.argv[3]
+    with open(sys.argv[4], "rb") as lf:
+        listed = [b.decode("utf-8", "surrogateescape") for b in lf.read().split(b"\0") if b]
+    for f in dict.fromkeys([f[2:] if f.startswith("./") else f for f in listed] + sys.argv[5:]):
+        try:
+            with open(f, encoding="utf-8") as fh:
+                text = fh.read()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if mark not in text:
+            continue
+        target = posixpath.relpath(home, posixpath.dirname(f.replace(os.sep, "/")) or ".")
+        text = rewrite_links(text, lambda t: target if t.endswith(mark) else t)
+        with open(f, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
 
 elif MODE in ("inbound-scan", "inbound-fix"):
     # argv: <mode> <entry-relpath> <applied-relpath> <nul-separated-list-file>
@@ -205,8 +232,9 @@ elif MODE in ("inbound-scan", "inbound-fix"):
                 return target
             # Repoint at applied.md, expressed from THIS referrer's own depth.
             # applied.md has no per-entry anchors, so any fragment is dropped
-            # rather than carried onto a target that cannot honour it.
-            new = posixpath.relpath(applied, fdir).replace(os.sep, "/")
+            # rather than carried onto a target that cannot honour it. The marker
+            # is removed by settle-links once the entry's final file is known.
+            new = posixpath.relpath(applied, fdir).replace(os.sep, "/") + link_marker(entry)
             changed.append(target)
             return new
 
@@ -366,7 +394,36 @@ git ls-files --error-unmatch -- "$ENTRY" >/dev/null 2>&1 || entry_tracked=false
 # trap is set here, before every later exit (dry-run, rc 3, rc 4, success); the
 # selftest's own trap has already exited above.
 md_list="$(mktemp -t archive-md-list.XXXXXX)"
-trap 'rm -f "$md_list"' EXIT
+
+# Step 1 leaves each repointed link as `applied.md#<marker>`, because the rotation
+# (step 2b) may still move the entry, or a referrer that is itself a ledger block,
+# into a month partition. settle_links gives them their final target. Rotation moves
+# text verbatim, so the marker finds the link wherever it went. Also run on a failed
+# exit: a retry repoints nothing, so it would leave the markers in place for good.
+entry_home() {  # the ledger file holding the entry's first line; rc 1 = none
+    local first part
+    first="$(printf '%s\n' "$body" | sed -n '/[^[:space:]]/{p;q;}')"
+    for part in "$APPLIED" "$(dirname "$APPLIED")"/applied-*.md; do
+        if [ -f "$part" ] && grep -qxF -- "$first" "$part"; then printf '%s\n' "$part"; return 0; fi
+    done
+    return 1
+}
+settle_links() {  # <home>
+    ledgers=("$APPLIED")
+    local part
+    for part in "$(dirname "$APPLIED")"/applied-*.md; do
+        if [ -f "$part" ]; then ledgers+=("$part"); fi
+    done
+    archive_py settle-links "$ENTRY" "$1" "$md_list" "${ledgers[@]}"
+}
+links_unsettled=false
+on_exit() {
+    local rc=$?
+    if [ "$links_unsettled" = true ]; then settle_links "$(entry_home || printf '%s\n' "$APPLIED")" || true; fi
+    rm -f "$md_list"
+    exit "$rc"
+}
+trap on_exit EXIT
 # `|| true` on each: outside a git work tree git exits 128, and under pipefail
 # that would end the script before the `find` fallback below can run.
 { git ls-files -z -- '*.md' 2>/dev/null || true
@@ -377,7 +434,7 @@ if [ ! -s "$md_list" ]; then
     find . -name '*.md' -not -path './.git/*' -print0 > "$md_list"
 fi
 inbound_mode="inbound-fix"
-[ "$DRY_RUN" = true ] && inbound_mode="inbound-scan"
+if [ "$DRY_RUN" = true ]; then inbound_mode="inbound-scan"; else links_unsettled=true; fi
 inbound="$(archive_py "$inbound_mode" "$ENTRY" "$APPLIED" "$md_list")"
 
 n_links=0
@@ -443,10 +500,7 @@ if [ "$entry_tracked" = true ]; then
 else
     rm -f "$ENTRY"
 fi
-git add "$APPLIED"
-if [ "${#touched[@]}" -gt 0 ]; then
-    git add -- "${touched[@]}"
-fi
+git add "$APPLIED"   # the referrers are staged in step 2c, once their links are final
 
 # ── Step 2b: keep the head bounded ───────────────────────────────────────────
 # Rotate months older than current+previous out of applied.md into flat
@@ -459,6 +513,20 @@ ROTATE="$(dirname "${BASH_SOURCE[0]}")/rotate-applied-md.sh"
 if [ -f "$ROTATE" ] && [ "${ARCHIVE_SKIP_ROTATE:-0}" != "1" ]; then
     bash "$ROTATE"
     git add "$APPLIED" "$(dirname "$APPLIED")"/applied-*.md 2>/dev/null || true
+fi
+
+# ── Step 2c: settle the inbound links ────────────────────────────────────────
+if ! home="$(entry_home)"; then
+    echo "archive-backlog-entry: the entry is in neither $APPLIED nor a month partition — inspect the staged diff before committing." >&2
+    exit 3
+fi
+settle_links "$home"
+links_unsettled=false
+if [ "$n_links" -gt 0 ]; then
+    git add -- "${touched[@]}" "${ledgers[@]}"
+    if [ "$home" != "$APPLIED" ]; then
+        echo "  the entry rotated into $home; its inbound link(s) point there"
+    fi
 fi
 
 # ── Step 3: the self-check that would have caught both halves ────────────────

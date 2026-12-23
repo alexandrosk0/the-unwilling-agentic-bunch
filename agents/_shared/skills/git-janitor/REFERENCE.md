@@ -124,7 +124,7 @@ When all four hold: **propose only**. Open the PR `auto-bump.yml` would open (br
 
 ## Merge-gate return codes
 
-The executable form of SKILL.md § Merge-gate return codes; keep the two in lockstep. `ask_user_question` is the shell shim from `merge-gates-prompt.sh`; in a live session ask with `AskUserQuestion` using the same option strings.
+The executable form of SKILL.md § Merge-gate return codes; keep the two in lockstep. `ask_user_question` is the shell shim from `merge-gates-prompt.sh`; in a live session ask with `AskUserQuestion` using the same option strings. In autonomous mode skip this block's prompts and follow the *Autonomous mode* column in [`merge-gates.md`](../../../../docs/agent-rules/merge-gates.md) (**Halt prompts**).
 ```bash
 gate_skip=false
 if [ "${SKIP_MERGE_GATES:-false}" != "true" ]; then
@@ -318,11 +318,30 @@ if [ -n "$wt" ]; then
     if [ -n "$(git -C "$wt" status --porcelain)" ]; then
         echo "DIRTY worktree $wt holds $b — skip, surface to user"; continue
     fi
+    bash agents/scripts/core/merge-snapshot-holes.sh --stranded "$wt"; rows=$?
+    case "$rows" in
+        0) ;;
+        3) echo "UNSAVED SNAPSHOT ROWS in $wt — commit them to develop's ledger first; skip"; continue ;;
+        *) echo "$wt may hold unsaved snapshot rows (exit $rows, reason above) — skip, surface to user"; continue ;;
+    esac
     git -C "$MAIN_REPO" worktree remove "$wt"
 fi
 git -C "$MAIN_REPO" branch -D "$b"
 git -C "$MAIN_REPO" push origin --delete "$b" 2>/dev/null || true      # only if it had an upstream
 ```
+
+On Windows an open handle can leave the directory on disk after git has unregistered the worktree, so `git worktree list` looks clean while the disk fills. List what is left, and delete a directory only after looking inside it:
+
+```bash
+git -C "$MAIN_REPO" worktree prune
+registered=$(git -C "$MAIN_REPO" worktree list --porcelain | sed -n 's/^worktree //p')
+for d in "$MAIN_REPO"/.claude/worktrees/*/; do
+    d=${d%/}; [ -d "$d" ] || continue
+    printf '%s\n' "$registered" | grep -qixF -- "$d" || echo "LEFTOVER $d ($(du -sh "$d" 2>/dev/null | cut -f1))"
+done
+```
+
+A leftover holds no git state, so nothing can prove its files were committed. Report each one with its size; `rm -rf` it only when it holds nothing but build output, or the user says so.
 
 A clean, confirmed-merged worktree is safe to remove inline; dirty or unconfirmed → skip and surface, never force. Finish with `git -C "$MAIN_REPO" fetch origin --prune` and the sweep table (name · class · action) in the report; protected branches appear as `kept: PROTECTED`.
 
@@ -345,12 +364,13 @@ fi
 
 ### Post-squash-merge fast path
 
-The 5-step destructive-op pre-flight does not apply to a branch squash-merged this session and untouched by another agent: it holds nothing at risk. Confirm (a) `gh pr view <N> --json state` is `MERGED` and (b) the PR's `mergeCommit.oid` is reachable from `origin/<base>`, then delete with `-D` (the squash commit has a different sha, so `-d` refuses). The 5-step still binds for any branch whose merge you have not confirmed.
+The 5-step destructive-op pre-flight does not apply to a branch squash-merged this session and untouched by another agent: it holds nothing at risk. Confirm (a) `gh pr view <N> --json state` is `MERGED` and (b) the PR's `mergeCommit.oid` is reachable from `origin/<base>`, then delete with `-D` (the squash commit has a different sha, so `-d` refuses). Remove the worktree only when `merge-snapshot-holes.sh --stranded` exits 0: a merge row written there and never committed exists nowhere else. The 5-step still binds for any branch whose merge you have not confirmed.
 
 ```bash
 git -C "$MAIN_REPO" branch -D <branch-name>
 [ -n "${WORKTREE:-}" ] && git -C "$WORKTREE" branch -D <branch-name>
-git -C "$MAIN_REPO" worktree remove "$WORKTREE"        # from the main repo: removing from inside the worktree fails
+bash agents/scripts/core/merge-snapshot-holes.sh --stranded "$WORKTREE" \
+    && git -C "$MAIN_REPO" worktree remove "$WORKTREE"        # from the main repo: removing from inside the worktree fails
 ```
 
 ## Orphan-scenario sweep
@@ -368,7 +388,7 @@ for f in $SCENARIO_GLOB; do                      # e.g. <src>/Commands/Scenarios
 done
 ```
 
-Surface every match in one combined `AskUserQuestion` (per orphan: `keep` / `archive to docs/reference/<name>.md` / `delete the .cpp + its registry line`). Default `keep`. Carry the three counts verbatim so the user can audit.
+Surface every match in one combined `AskUserQuestion` (per orphan: `keep` / `archive to docs/reference/<name>.md` / `delete the .cpp + its registry line`). Default `keep`. Carry the three counts verbatim so the user can audit. In autonomous mode do not ask: keep all, and list them with their counts in the report.
 
 ## Regression gate
 

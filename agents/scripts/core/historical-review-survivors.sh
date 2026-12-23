@@ -171,6 +171,44 @@ while IFS= read -r -d '' rec; do
     fi
 done < <(git diff-tree -M -l0 -z --no-commit-id --numstat -r --root "$SHA")
 
+# later_path <path> — LATER_PATH = where <path>, present at $SHA, lives at $REVIEW_REF when it
+# is gone from its own name there: the same plan in another tier
+# (docs/plans/{active,shipped,deferred}/<slug>), else where git says the commit that removed
+# it moved it, followed through later moves. Judged at that commit, not between the two end
+# trees: a file that grew or changed a lot after its move no longer looks like a rename
+# there, while its old lines are still alive. Empty when it was really removed.
+LATER_PATH=""
+later_path() {
+    local p="$1" tier cand old new gone_at moved
+    LATER_PATH=""
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        case "$p" in
+            docs/plans/active/*|docs/plans/shipped/*|docs/plans/deferred/*)
+                for tier in active shipped deferred; do
+                    cand="docs/plans/$tier/${p#docs/plans/*/}"
+                    [ "$cand" != "$p" ] || continue
+                    if [ -n "$(git ls-tree "$REVIEW_REF" -- "$cand" 2>/dev/null)" ]; then
+                        LATER_PATH="$cand"
+                        return 0
+                    fi
+                done ;;
+        esac
+        gone_at="$(git log -1 --first-parent -m --no-renames --diff-filter=D --format=%H \
+            "$SHA..$REVIEW_REF" -- "$p" 2>/dev/null)" || gone_at=""
+        [ -n "$gone_at" ] || return 0
+        moved=""
+        while IFS= read -r -d '' _ && IFS= read -r -d '' old && IFS= read -r -d '' new; do
+            if [ "$old" = "$p" ]; then moved="$new"; break; fi
+        done < <(git diff-tree -r -M --diff-filter=R -z --name-status "$gone_at^1" "$gone_at" 2>/dev/null)
+        [ -n "$moved" ] || return 0
+        if [ -n "$(git ls-tree "$REVIEW_REF" -- "$moved" 2>/dev/null)" ]; then
+            LATER_PATH="$moved"
+            return 0
+        fi
+        p="$moved"
+    done
+}
+
 emit_header() {
     echo "# Historical-review survivors — $LABEL ($SHORT)"
     echo "# Subject: $SUBJECT"
@@ -260,6 +298,7 @@ files_with_survivors=0
 gone_paths=0
 
 for f in "${FILES[@]}"; do
+    at="$f"   # the path at the review ref (differs from $f after a later move)
     # Existence guard against the review ref. Use `ls-tree` (separate <ref> and
     # `-- <path>` args, no colon) NOT `cat-file -e "<ref>:<path>"`: the colon
     # form trips MSYS arg-mangling (see top-of-file note) AND can't tell
@@ -291,6 +330,9 @@ for f in "${FILES[@]}"; do
     added="$(printf '%s\n' "$numstat" | awk 'NF>=3 && $1!="-"{s+=$1} END{print s+0}')"
     if ! present="$(git ls-tree "$REVIEW_REF" -- "$f" 2>/dev/null)"; then
         echo "historical-review-survivors: WARNING — existence check for '$f' at '$REVIEW_REF' errored; NOT skipping it (possible path-mangling regression — review '$f' manually)." >&2
+    elif [ -z "$present" ] && [ -n "$at_sha" ] && [ "${at_sha%% *}" != "160000" ] && [ "$added" -gt 0 ] \
+        && later_path "$f" && [ -n "$LATER_PATH" ]; then
+        at="$LATER_PATH"   # moved, not removed: blame follows the rename back to this commit
     elif [ -z "$present" ]; then
         # Gone since, unless this commit is the one that deleted it (a pure deletion
         # leaves nothing to supersede) or it was a gitlink (no lines to supersede).
@@ -319,14 +361,15 @@ for f in "${FILES[@]}"; do
     total_introduced=$((total_introduced + added))
 
     # Surviving lines: blame the review ref, keep lines still attributed to $SHA.
-    surv="$(git blame --line-porcelain "$REVIEW_REF" -- "$f" 2>/dev/null | $PY "$PARSER_PY" "$SHA" "$CONTEXT" "$f" "$REVIEW_REF")"
+    surv="$(git blame --line-porcelain "$REVIEW_REF" -- "$at" 2>/dev/null | $PY "$PARSER_PY" "$SHA" "$CONTEXT" "$at" "$REVIEW_REF")"
 
     [ -z "$surv" ] && continue
     alive="$(printf '%s\n' "$surv" | sed -n 's/^__ALIVE__ //p')"
     total_alive=$((total_alive + alive))
     files_with_survivors=$((files_with_survivors + 1))
     {
-        echo "=== $f ===  ($alive surviving line(s))"
+        if [ "$at" = "$f" ]; then moved=""; else moved=" (now $at)"; fi
+        echo "=== $f$moved ===  ($alive surviving line(s))"
         printf '%s\n' "$surv" | grep -v '^__ALIVE__ '
     } >> "$TMP_BODY"
 done

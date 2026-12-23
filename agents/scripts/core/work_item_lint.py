@@ -705,7 +705,7 @@ def main(argv=None):
     root = args.root
     if root is None:
         r = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True
+            ["git", "rev-parse", "--show-toplevel"], capture_output=True, encoding="utf-8", errors="replace"
         )
         rc, out = r.returncode, r.stdout
         if rc != 0 or not out.strip():

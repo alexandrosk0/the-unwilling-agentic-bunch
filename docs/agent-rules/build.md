@@ -6,7 +6,7 @@ Trigger: **building** the project (configuring presets, the light build, the dua
 
 Applies to whoever fixes a build break — the main thread or any delegated agent. The project's stack facts and its catalogue of known causes live in the host build reference (a root `BUILD.md` § Troubleshooting where the project has one); check that catalogue before diagnosing from scratch.
 
-1. **Name the preset.** If the report names no preset, ask which one — never guess. Reproduce with that exact preset; a fix verified on a different preset proves nothing about the reported one.
+1. **Name the preset.** If the report names no preset, ask which one — never guess. (Autonomous mode: do not ask. Read the preset from the log paths or the failing CI job; otherwise reproduce on each configured preset of the reported target and name the one that failed.) Reproduce with that exact preset; a fix verified on a different preset proves nothing about the reported one.
 2. **Read before patching.** Read the root `CMakeLists.txt`, `CMakePresets.json`, and every `cmake/*.cmake` helper or component `CMakeLists.txt` on the failing path with a direct file read — semantic code search rarely indexes build descriptors.
 3. **State the root cause in one sentence before any patch.** No sentence, no patch.
 4. **Minimum diff.** No CMake modernisation, no `target_link_libraries` reshuffle, no FetchContent restructure while fixing an unrelated error.

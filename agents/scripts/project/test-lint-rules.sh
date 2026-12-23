@@ -27,6 +27,7 @@
 #   define-imgui           `#define ImGui...` macro-alias trick
 #   deviation-overdue      SMATCHET_DEVIATION whose calendar revisit= has passed
 #   deviation-malformed    SMATCHET_DEVIATION( not closed on its line, or missing rule/reason/owner/revisit
+#   (advisory)             deviation-undated — an added marker whose revisit= is neither a date nor `never`
 #   (advisory)             deviation-cohort — a marker added on a revisit date that then holds > 8 markers
 #   function-too-long      function body > 120 lines non-UI / > 200 lines ImGui-draw
 #                          (repo-wide, delta-gated; tiered; function_size_audit.py)
@@ -245,6 +246,7 @@ case "$MODE" in
     # --selftest (single source of truth = function_size_audit.py is_ui_function() vs AGENTS.md).
     # Assert the duplication rule-id (DRY Engineering Pillar 5) is documented in AGENTS.md.
     if ! grep -qF "duplication" "$_tlr_agents_md"; then echo "SELFTEST FAIL: 'duplication' rule missing from AGENTS.md" >&2; miss=1; fi
+    if ! grep -qF "deviation-undated" "$_tlr_agents_md"; then echo "SELFTEST FAIL: 'deviation-undated' rule missing from AGENTS.md" >&2; miss=1; fi
     # Assert the deviation-malformed (absolute-0) and deviation-cohort (WARN) rule-ids are documented in AGENTS.md.
     if ! grep -qF "deviation-malformed" "$_tlr_agents_md"; then echo "SELFTEST FAIL: 'deviation-malformed' rule missing from AGENTS.md" >&2; miss=1; fi
     if ! grep -qF "deviation-cohort" "$_tlr_agents_md"; then echo "SELFTEST FAIL: 'deviation-cohort' rule missing from AGENTS.md" >&2; miss=1; fi
@@ -1419,6 +1421,16 @@ case "$MODE" in
             echo "[deviation-cohort] WARN: this diff adds a marker on a revisit date that now holds more than $DEVIATION_COHORT_MAX markers — they all turn deviation-overdue (whole-tree, merge-blocking) on the same day. Advisory; not blocking:"
             printf '%s\n' "$dco_out" | sed 's/^/  /'
             echo "  Pick a less crowded date for the new marker (see --scan-revisit-cohorts), or revisit=never if the exemption is standing."
+        } >&2
+    fi
+
+    # --- deviation-undated (markers ADDED in this diff; WARN-first, never touches $rc) ---
+    dun_out="$(deviation_undated_hits "$dco_mb" | grep -E . || true)"
+    if [ -n "$dun_out" ]; then
+        {
+            echo "[deviation-undated] WARN: this diff adds a marker whose revisit= is not a date, so it never falls due. Advisory; not blocking:"
+            printf '%s\n' "$dun_out" | sed 's/^/  /'
+            echo "  Write revisit=YYYY-MM-DD and move the condition into reason=, or revisit=never if the exemption is standing."
         } >&2
     fi
 

@@ -27,7 +27,32 @@
 #                      (required or non-required; cancelled counts as unknown-
 #                      not-green); then print a short attributable block.
 #                      Never blocks (exit 0).
+#                      For each red it adds how long it has stood (consecutive
+#                      failed runs back to the last green one), and says so when
+#                      no commit can be the cause: the MSVC toolset changed, or no
+#                      build input did. Read-only.
+#   --sweep            for a scheduled workflow (needs issues: write). Takes each
+#                      check's latest EXECUTED result over the last develop commits
+#                      (a docs-only tip skips the build lanes and would hide a
+#                      standing red), and for a push lane red >= SMATCHET_DEVTIP_ISSUE_RUNS
+#                      runs opens or refreshes one Issue labelled `build-break`. It
+#                      touches only Issues that carry its marker, and closes them once
+#                      the check is green. Closed by hand while red: it opens a new one.
+#                      Exit 1 when it cannot read develop or write an Issue.
 #   --selftest         fixture-driven test of the pure not-green detector; exit 0/1.
+#
+# The walk (infra 2026-10-05-runner-image-change-reds-push-only-lane-…): a red
+# that stood for 12 runs printed the same block to every session, and named the
+# PR that happened to merge last although a hosted-image change was the cause.
+#   SMATCHET_DEVTIP_WALK_RUNS    runs read back per check (default 15)
+#   SMATCHET_DEVTIP_WALK_CHECKS  reds walked by --nudge (default 3)
+#   SMATCHET_DEVTIP_BUDGET_SECS  no new walk request after this long (nudge 15, sweep 240);
+#                                the SessionStart hook is killed at 30
+#   SMATCHET_DEVTIP_COMMITS      develop commits --sweep reads (default 30)
+#   SMATCHET_DEVTIP_ISSUE_RUNS   consecutive reds before an Issue (default 3)
+#   SMATCHET_DEVTIP_DOCS_RE      paths that cannot change a build's result (default docs/, *.md)
+#
+# Repo: $REPO, else the origin remote, else `gh repo view` (which needs GraphQL).
 #
 # Data layer is injectable for the selftest (no live gh needed):
 #   SMATCHET_DEVTIP_REQUIRED_FIXTURE   — file: one required check-name per line.
@@ -40,6 +65,156 @@
 # selftest: asserts-failure
 
 set -uo pipefail
+
+_DT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=agents/scripts/core/lib/resolve-repo.sh
+. "$_DT_DIR/lib/resolve-repo.sh"
+
+_DT_ISSUE_PREFIX="Develop is red: "
+# The sweep's part of an Issue body sits between these two lines; the first names the check, so
+# a retitled or relabelled Issue is still found, and text a person adds outside them is kept.
+_DT_MARKER_HEAD="<!-- develop-tip-sweep: "
+_DT_MARKER_END="<!-- /develop-tip-sweep -->"
+_DT_DOCS_RE="${SMATCHET_DEVTIP_DOCS_RE:-^docs/|\\.md$}"
+
+# _dt_int <value> <default> — <value> when it is a positive integer, else <default>.
+_dt_int() { case "$1" in '' | 0* | *[!0-9]*) printf '%s\n' "$2" ;; *) printf '%s\n' "$1" ;; esac; }
+
+# _dt_api <gh api args...> — one bounded REST call; output only on success.
+_dt_api() {
+    local out
+    if command -v timeout >/dev/null 2>&1; then
+        out="$(timeout 10 gh api "$@" 2>/dev/null)" || return 1
+    else
+        out="$(gh api "$@" 2>/dev/null)" || return 1
+    fi
+    printf '%s\n' "$out"
+}
+
+# _dt_repo — owner/name without a GraphQL call when the origin remote names it.
+_dt_repo() {
+    local url slug
+    [ -n "${REPO:-}" ] && { printf '%s\n' "$REPO"; return 0; }
+    url="$(git remote get-url origin 2>/dev/null || true)"
+    slug="$(printf '%s\n' "$url" | sed -nE 's#^(https://([^/@]*@)?github\.com/|git@github\.com:|ssh://git@github\.com/)([^/]+/[^/]+)$#\3#p')"
+    slug="${slug%.git}"
+    [ -n "$slug" ] && { printf '%s\n' "$slug"; return 0; }
+    resolve_repo
+}
+
+# _dt_check_runs <repo> <sha> — `<name>\t<status>\t<conclusion>\t<details_url>`, newest run of a name last.
+# --paginate does NOT guarantee chronological row order (a re-run can arrive newest-first), and
+# gh applies --jq PER PAGE, so an in-jq sort_by never sees the whole set (#1752's fix was
+# incomplete). Emit the timestamp first, sort the combined stream on it (ISO-8601 sorts
+# lexicographically; LC_ALL=C for byte order), then strip it.
+_dt_check_runs() {
+    local rows
+    rows="$(_dt_api "repos/$1/commits/$2/check-runs?per_page=100" --paginate \
+        --jq '.check_runs[] | [(.started_at // .completed_at // ""), .name, .status, (.conclusion // ""), (.details_url // "")] | @tsv')" || return 1
+    printf '%s\n' "$rows" | LC_ALL=C sort | cut -f2-
+}
+
+# _dt_walk <repo> <check-name> <details-url> <deadline> [<event>] — how long <check-name> has
+# been red. Reads the runs of the check's own workflow (develop; <event>, else the event of the
+# run in the URL) newest first and counts failures back to the last success. A run in which the job did not execute, was cancelled or
+# has not finished says nothing and is skipped. Prints
+#   <event>\t<count>\t<firstRedSha>\t<firstRedDate>\t<firstRedJob>\t<greenSha|->\t<greenJob|->
+# (`-` = no green run within reach, so <count> is a floor). <count> 0 = the newest run with a
+# verdict is green. Returns 1 when there is no verdict to report (no such run, not an Actions
+# check), and 2 when a read failed or the time ran out: the row, if any, is then a floor too.
+_dt_walk() {
+    local repo="$1" name="$2" run_id wf event runs row rid sha date jobs concl job
+    local count=0 red_sha="" red_date="" red_job="" max rc=0
+    max="$(_dt_int "${SMATCHET_DEVTIP_WALK_RUNS:-}" 15)"
+    run_id="$(printf '%s\n' "$3" | sed -nE 's#^https://github\.com/[^/]+/[^/]+/actions/runs/([0-9]+)/.*#\1#p')"
+    [ -n "$run_id" ] || return 1
+    row="$(_dt_api "repos/$repo/actions/runs/$run_id" --jq '[.workflow_id, .event] | @tsv')" || return 2
+    IFS=$'\t' read -r wf event <<<"$row"
+    event="${5:-$event}"
+    [ -n "$wf" ] && [ -n "$event" ] || return 1
+    runs="$(_dt_api "repos/$repo/actions/workflows/$wf/runs?branch=develop&event=$event&per_page=$max" \
+        --jq '.workflow_runs[] | [.id, .head_sha, .created_at] | @tsv')" || return 2
+    while IFS=$'\t' read -r rid sha date; do
+        [ -n "$rid" ] || continue
+        [ "$SECONDS" -lt "$4" ] || { rc=2; break; }
+        jobs="$(_dt_api "repos/$repo/actions/runs/$rid/jobs?per_page=100" --paginate \
+            --jq '.jobs[] | [.name, (.conclusion // "none"), .id] | @tsv')" || { rc=2; break; }
+        # "none", not "": read folds an empty tab-separated field into the next one.
+        IFS=$'\t' read -r concl job <<<"$(printf '%s\n' "$jobs" | awk -F'\t' -v n="$name" '$1 == n {print $2 "\t" $3; exit}')"
+        case "$concl" in
+            '' | none | skipped | cancelled) continue ;;
+            success | neutral)
+                printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$event" "$count" "${red_sha:--}" "${red_date:--}" "${red_job:--}" "$sha" "$job"
+                return 0
+                ;;
+        esac
+        count=$((count + 1)); red_sha="$sha"; red_date="$date"; red_job="$job"
+    done <<<"$runs"
+    [ "$count" -gt 0 ] || return $((rc > 0 ? rc : 1))
+    printf '%s\t%s\t%s\t%s\t%s\t-\t-\n' "$event" "$count" "$red_sha" "$red_date" "$red_job"
+    return "$rc"
+}
+
+# _dt_toolset <repo> <job-id> — `VCToolsVersion=… cl=…` from the notice the report-msvc-toolset
+# action left; nothing when either is unknown. Its third token, image=, moves on every image
+# rollout and says nothing by itself.
+_dt_toolset() {
+    local message
+    message="$(_dt_api "repos/$1/check-runs/$2/annotations" \
+        --jq '[.[] | select(.title == "msvc-toolset") | .message][0] // empty')" || return 1
+    message="$(tr ' ' '\n' <<<"$message" | grep -E '^(VCToolsVersion|cl)=' | paste -sd' ' -)"
+    case "$message" in *=unknown*) ;; *) printf '%s\n' "$message" ;; esac
+}
+
+# _dt_cause <repo> <walk-row> <deadline> — one line when the last-green → first-red step points
+# away from a commit; nothing when a commit can be the cause or the data is not there.
+_dt_cause() {
+    local red_sha red_job green_sha green_job was now files harmless
+    IFS=$'\t' read -r _ _ red_sha _ red_job green_sha green_job <<<"$2"
+    [ "$green_sha" != "-" ] && [ "$SECONDS" -lt "$3" ] || return 0
+    was="$(_dt_toolset "$1" "$green_job" || true)"
+    now="$(_dt_toolset "$1" "$red_job" || true)"
+    if [ -n "$was" ] && [ -n "$now" ] && [ "$was" != "$now" ]; then
+        printf 'toolset changed between the last green and the first red run: %s -> %s. Suspect the runner image before a commit.\n' "$was" "$now"
+        return 0
+    fi
+    [ "$SECONDS" -lt "$3" ] || return 0
+    # Only a lane that reports a toolset is known to be a build. For any other lane (docs, shell
+    # lint, bats) every path can be an input, so only an empty diff clears the commits.
+    if [ -n "$now" ]; then harmless="$_DT_DOCS_RE"; else harmless='^$'; fi
+    # A renamed file counts under both names. The compare API lists at most 300 files, so a list
+    # that long proves nothing.
+    files="$(_dt_api "repos/$1/compare/$green_sha...$red_sha" --jq '.files[] | .filename, (.previous_filename // empty)')" || return 0
+    [ "$(printf '%s\n' "$files" | wc -l)" -lt 300 ] || return 0
+    grep -Evq -- "($harmless)|^\$" <<<"$files" ||
+        echo "no input of this lane changed between the last green and the first red run. Suspect the runner image or an outside service."
+}
+
+# _dt_age <walk-row> — the age sentence.
+_dt_age() {
+    local count red_sha red_date green_sha floor=""
+    IFS=$'\t' read -r _ count red_sha red_date _ green_sha _ <<<"$1"
+    [ "$green_sha" != "-" ] || floor="at least "
+    if [ "$green_sha" = "-" ]; then green_sha="none in the runs read"; else green_sha="${green_sha:0:12}"; fi
+    printf 'red for %s%s run(s), since %s (%s); last green: %s\n' "$floor" "$count" "${red_sha:0:12}" "${red_date%%T*}" "$green_sha"
+}
+
+# _dt_issues <repo> — `<number>\t<check-name>\t<run-url|->` for each open Issue the sweep wrote.
+# Anyone can open an Issue that holds the marker, and this one decides what a session reads first
+# and whether a red gets an Issue, so only the workflow's own bot and repo members count.
+_dt_issues() {
+    _dt_api "repos/$1/issues?state=open&per_page=100" --paginate \
+        --jq '.[] | select(.pull_request | not)
+              | select(.user.login == "github-actions[bot]" or (.author_association | IN("OWNER", "MEMBER", "COLLABORATOR")))
+              | .number as $n | (.body // "")
+              | capture("(?:^|\\n)'"$_DT_MARKER_HEAD"'(?<name>[^\\r\\n]+) -->") as $m
+              | [$n, $m.name, ((capture("Latest failing run: (?<u>https://[^[:space:]]+)") | .u) // "-")] | @tsv'
+}
+
+# _dt_issue_for <issue-rows> <check-name> — the number of the sweep's Issue for the check.
+_dt_issue_for() {
+    printf '%s\n' "$1" | CHECK="$2" awk -F'\t' '$2 == ENVIRON["CHECK"] {print $1; exit}'
+}
 
 # ---------------------------------------------------------------------------
 # Pure detector: given the required-check names and the tip's latest per-check
@@ -92,7 +267,7 @@ devtip_not_green() {
     while IFS= read -r name; do
         [ -n "$name" ] || continue
         status=""; concl=""
-        while IFS=$'\t' read -r r_name r_status r_concl; do
+        while IFS=$'\t' read -r r_name r_status r_concl _; do
             [ "$r_name" = "$name" ] || continue
             status="$r_status"; concl="$r_concl"   # newest last wins
         done <<EOF
@@ -203,7 +378,7 @@ run_selftest() {
 
 # ---------------------------------------------------------------------------
 gather_and_nudge() {
-    local owner_repo tip required_lines runs_lines pr_hint
+    local owner_repo="" tip required_lines runs_lines pr_hint
 
     if [ -n "${SMATCHET_DEVTIP_REQUIRED_FIXTURE:-}" ]; then
         required_lines="$(cat "$SMATCHET_DEVTIP_REQUIRED_FIXTURE" 2>/dev/null || true)"
@@ -212,29 +387,19 @@ gather_and_nudge() {
         pr_hint="${SMATCHET_DEVTIP_PRHINT:-}"
     else
         command -v gh >/dev/null 2>&1 || return 0   # no gh -> silent (never wedge)
-        owner_repo="$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null)" || return 0
+        owner_repo="$(_dt_repo)" || return 0
         [ -n "$owner_repo" ] || return 0
-        tip="$(gh api "repos/$owner_repo/commits/develop" --jq .sha 2>/dev/null)" || return 0
+        tip="$(_dt_api "repos/$owner_repo/commits/develop" --jq .sha)" || return 0
         [ -n "$tip" ] || return 0
-        required_lines="$(gh api "repos/$owner_repo/branches/develop/protection/required_status_checks" \
-            --jq '.contexts[]?' 2>/dev/null || true)"
+        required_lines="$(_dt_api "repos/$owner_repo/branches/develop/protection/required_status_checks" \
+            --jq '.contexts[]?' || true)"
         # required_lines may legitimately come back EMPTY (no classic branch
         # protection visible to this token, rulesets instead, or a transient
         # failure — indistinguishable from here). The sweep still runs: the
         # detector degrades kind to "unknown" rather than dropping reds, so
         # the nudge is not permanently blind on such checkouts.
-        #
-        # Latest run per check-name on the tip. --paginate does NOT guarantee chronological row
-        # order (a re-run can arrive newest-first), and gh applies --jq PER PAGE, so an in-jq
-        # sort_by never sees the whole set — cross-page order was still wrong beyond 100 runs
-        # (#1752's fix was incomplete). Emit the timestamp as the FIRST field from each page,
-        # sort the combined stream on it in the shell (ISO-8601 sorts lexicographically;
-        # LC_ALL=C for byte order), then strip it — "newest last" then holds globally before
-        # the detector's last-wins keys off it.
-        runs_lines="$(gh api "repos/$owner_repo/commits/$tip/check-runs" --paginate \
-            --jq '.check_runs[] | [(.started_at // .completed_at // ""), .name, .status, (.conclusion // "")] | @tsv' 2>/dev/null \
-            | LC_ALL=C sort | cut -f2- || true)"
-        pr_hint="$(gh api "repos/$owner_repo/commits/$tip/pulls" --jq '.[0].number // empty' 2>/dev/null || true)"
+        runs_lines="$(_dt_check_runs "$owner_repo" "$tip" || true)"
+        pr_hint="$(_dt_api "repos/$owner_repo/commits/$tip/pulls" --jq '.[0].number // empty' || true)"
     fi
 
     local reds
@@ -247,9 +412,25 @@ gather_and_nudge() {
     echo "the whole repo is blocked until it's fixed. A red *non-required* backstop blocks"
     echo "nothing, which is exactly how it hides (#1957: red across three merges) — it is the"
     echo "only coverage for what PR checks structurally cannot run, so fix it, don't ignore it:"
-    printf '%s\n' "$reds" | while IFS="$(printf '\t')" read -r name kind why; do
+    local name kind why url walk cause number issues="" walked=0 max_walks deadline
+    max_walks="$(_dt_int "${SMATCHET_DEVTIP_WALK_CHECKS:-}" 3)"
+    # Counted from the script's start: the reads above spend the same hook timeout.
+    deadline="$(_dt_int "${SMATCHET_DEVTIP_BUDGET_SECS:-}" 15)"
+    [ -z "$owner_repo" ] || issues="$(_dt_issues "$owner_repo" || true)"
+    while IFS=$'\t' read -r name kind why; do
         echo "  - NOT GREEN [$kind]: $name — $why"
-    done
+        [ -n "$owner_repo" ] || continue
+        number="$(_dt_issue_for "$issues" "$name")"
+        [ -z "$number" ] || echo "      tracked in Issue #$number — read it before starting a second investigation"
+        [ "$walked" -lt "$max_walks" ] && [ "$SECONDS" -lt "$deadline" ] || continue
+        walked=$((walked + 1))
+        url="$(printf '%s\n' "$runs_lines" | awk -F'\t' -v n="$name" '$1 == n {u = $4} END {print u}')"
+        walk="$(_dt_walk "$owner_repo" "$name" "$url" "$deadline")" || [ -n "$walk" ] || continue
+        [ "$(cut -f2 <<<"$walk")" != 0 ] || continue
+        echo "      $(_dt_age "$walk")"
+        cause="$(_dt_cause "$owner_repo" "$walk" "$deadline")"
+        [ -z "$cause" ] || echo "      $cause"
+    done <<<"$reds"
     if printf '%s\n' "$reds" | grep -q "$(printf '\t')unknown$(printf '\t')"; then
         echo "(kind=unknown: the branch-protection required set was not readable from here, so"
         echo " whether these block PRs is unverified — treat them as potentially blocking.)"
@@ -259,8 +440,126 @@ gather_and_nudge() {
     return 0
 }
 
+# _dt_latest_executed <repo> <commits> — `<name>\t<conclusion>\t<details_url>`: each check's newest
+# run that finished with a verdict, over the last <commits> develop commits.
+_dt_latest_executed() {
+    local shas sha rows all=""
+    shas="$(_dt_api "repos/$1/commits?sha=develop&per_page=$2" --jq '.[].sha')" || return 1
+    [ -n "$shas" ] || return 1
+    while IFS= read -r sha; do
+        rows="$(_dt_check_runs "$1" "$sha")" || return 1
+        # Reversed, so the newest run of a name on this commit comes first.
+        all+="$(printf '%s\n' "$rows" | awk '{l[NR] = $0} END {for (i = NR; i > 0; i--) print l[i]}')"$'\n'
+    done <<<"$shas"
+    printf '%s' "$all" | awk -F'\t' '$2 == "completed" && $3 != "" && $3 != "skipped" && $3 != "cancelled" && !seen[$1]++ {print $1 "\t" $3 "\t" $4}'
+}
+
+# _dt_issue_body <repo> <check> <walk-row> <details-url> <deadline>
+_dt_issue_body() {
+    local cause red_sha green_sha
+    IFS=$'\t' read -r _ _ red_sha _ _ green_sha _ <<<"$3"
+    cause="$(_dt_cause "$1" "$3" "$5")"
+    printf '%s\n' "$_DT_MARKER_HEAD$2 -->" "\`$2\` is red on \`develop\`: $(_dt_age "$3")." "" \
+        "- Latest failing run: $4" "- First red commit: $red_sha"
+    [ "$green_sha" = "-" ] || echo "- Changes since the last green run: https://github.com/$1/compare/$green_sha...$red_sha"
+    [ -z "$cause" ] || echo "- $cause"
+    printf '%s\n' "" "_Written by \`develop-tip-required-green.sh --sweep\`. It refreshes this block while the lane is red and closes the Issue when the lane is green again. Text below the block is kept._" \
+        "$_DT_MARKER_END"
+}
+
+# _dt_refresh <repo> <number> <block> — replace the sweep's block in the Issue body. Fails, and
+# writes nothing, when the block's end line is gone: the rest of the body is then a person's.
+_dt_refresh() {
+    local old new
+    old="$(_dt_api "repos/$1/issues/$2" --jq '.body // ""')" || return 1
+    new="$(tr -d '\r' <<<"$old" | BLOCK="$3" HEAD="$_DT_MARKER_HEAD" END_LINE="$_DT_MARKER_END" awk '
+        !done && index($0, ENVIRON["HEAD"]) == 1 {skip = 1; done = 1; print ENVIRON["BLOCK"]; next}
+        skip && $0 == ENVIRON["END_LINE"] {skip = 0; closed = 1; next}
+        !skip {print}
+        END {exit !closed}')" || return 1
+    _dt_api -X PATCH "repos/$1/issues/$2" -f body="$new" >/dev/null
+}
+
+# _dt_close <repo> <number> <url> — close first: a failed comment must not repeat on every sweep.
+_dt_close() {
+    _dt_api -X PATCH "repos/$1/issues/$2" -f state=closed -f state_reason=completed >/dev/null || return 1
+    _dt_api -X POST "repos/$1/issues/$2/comments" -f body="Green again on \`develop\`: $3" >/dev/null ||
+        echo "develop-tip sweep: closed #$2 without its comment" >&2
+}
+
+sweep() {
+    local repo rows issues name concl url walk walked count number body min deadline rc=0
+    command -v gh >/dev/null 2>&1 || { echo "develop-tip sweep: gh not on PATH" >&2; return 1; }
+    repo="$(_dt_repo)" || { echo "develop-tip sweep: cannot resolve the repo (set REPO)" >&2; return 1; }
+    min="$(_dt_int "${SMATCHET_DEVTIP_ISSUE_RUNS:-}" 3)"
+    deadline="$(_dt_int "${SMATCHET_DEVTIP_BUDGET_SECS:-}" 240)"
+    rows="$(_dt_latest_executed "$repo" "$(_dt_int "${SMATCHET_DEVTIP_COMMITS:-}" 30)")" || { echo "develop-tip sweep: cannot read develop's check runs" >&2; return 1; }
+    # An unreadable Issue list would read as "no Issue yet" and open a duplicate.
+    issues="$(_dt_issues "$repo")" || { echo "develop-tip sweep: cannot list the open Issues" >&2; return 1; }
+    # A lane that last ran before those commits still owns its Issue: walk it from the recorded run.
+    while IFS=$'\t' read -r number name url; do
+        [ -n "$number" ] || continue
+        [ "$url" != "-" ] || { echo "Issue #$number names no run, so an old lane cannot be looked up: $name"; continue; }
+        CHECK="$name" awk -F'\t' '$1 == ENVIRON["CHECK"] {f = 1} END {exit !f}' <<<"$rows" ||
+            rows+=$'\n'"$name"$'\tunseen\t'"$url"
+    done <<<"$issues"
+    while IFS=$'\t' read -r name concl url; do
+        [ -n "$name" ] || continue
+        number="$(_dt_issue_for "$issues" "$name")"
+        case "$concl" in
+            success | neutral)
+                [ -n "$number" ] || continue
+                if _dt_close "$repo" "$number" "$url"; then
+                    echo "closed #$number: $name is green"
+                else
+                    echo "develop-tip sweep: could not close #$number" >&2; rc=1
+                fi
+                continue
+                ;;
+        esac
+        case "$name" in *[Aa][Dd][Vv][Ii][Ss][Oo][Rr][Yy]*) continue ;; esac
+        # Push runs only: a lane red on its schedule or a manual run alone is not develop's red.
+        walk="$(_dt_walk "$repo" "$name" "$url" "$deadline" push)"
+        walked=$?
+        IFS=$'\t' read -r _ count _ <<<"$walk"
+        if [ "$walked" -eq 1 ]; then echo "no push run with a verdict: $name"; continue; fi
+        # A floor that already reaches the threshold is enough to report; less is not a reading.
+        if [ "$walked" -eq 2 ] && { [ -z "$count" ] || { [ -z "$number" ] && [ "$count" -lt "$min" ]; }; }; then
+            echo "develop-tip sweep: could not read the run history of $name" >&2; rc=1; continue
+        fi
+        if [ "$count" = 0 ]; then
+            if [ "$concl" != unseen ]; then echo "red, but its newest push run is green: $name"
+            elif _dt_close "$repo" "$number" "the newest push run of the lane"; then echo "closed #$number: $name is green"
+            else echo "develop-tip sweep: could not close #$number" >&2; rc=1; fi
+            continue
+        fi
+        if [ -z "$number" ] && [ "$count" -lt "$min" ]; then
+            echo "red for $count run(s), below $min: $name"; continue
+        fi
+        body="$(_dt_issue_body "$repo" "$name" "$walk" "$url" "$deadline")"
+        if [ -n "$number" ]; then
+            if _dt_refresh "$repo" "$number" "$body"; then
+                echo "refreshed #$number: $name"
+            else
+                echo "develop-tip sweep: could not refresh #$number" >&2; rc=1
+            fi
+        elif number="$(_dt_api -X POST "repos/$repo/issues" -f title="$_DT_ISSUE_PREFIX$name" -f body="$body" \
+            -f 'labels[]=build-break' --jq .number)"; then
+            echo "opened #$number: $name"
+        else
+            echo "develop-tip sweep: could not open an Issue for $name" >&2; rc=1
+        fi
+    done <<<"$rows"
+    return "$rc"
+}
+
+usage="usage: $0 [--nudge|--sweep|--selftest]"
+# --sweep writes Issues, so an argument it does not know must not start it.
+if [ "$#" -gt 1 ]; then echo "$usage" >&2; exit 2; fi
 case "${1:-}" in
+    -h | --help) echo "$usage"; exit 0 ;;
+    --sweep) sweep; exit $? ;;
     --selftest) run_selftest; exit $? ;;
     --nudge | "") gather_and_nudge; exit 0 ;;
-    *) echo "usage: $0 [--nudge|--selftest]" >&2; exit 2 ;;
+    *) echo "$usage" >&2; exit 2 ;;
 esac

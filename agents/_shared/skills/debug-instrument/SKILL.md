@@ -37,7 +37,7 @@ The trigger keywords, and the rule that a debug request suspends **both** the gi
 
 - **Pause-loop is not pause-everything.** Inside a round, edit instrumentation, build, run the reproducer and read logs freely; the pause is at the **round boundary** (§ 7.5), once the hypotheses are re-marked.
 - No commit, push, PR or merge, and no speculative product edit until a hypothesis is confirmed. The default ship-loop would collapse diagnosis, ship the first plausible fix and discard the evidence; the pause-loop keeps each round's evidence in the user's hands.
-- Resume only on a user signal: "fixed" · "still broken, here's the log" · "try hypothesis N" · "use this repro instead" · "the metric now reads X" · "skip to handoff" · "abort". A next-round signal loops back to § 2 (new hypotheses), or straight to § 4 when the call sites are already chosen.
+- Outside autonomous mode (§ Autonomous mode), resume only on a user signal: "fixed" · "still broken, here's the log" · "try hypothesis N" · "use this repro instead" · "the metric now reads X" · "skip to handoff" · "abort". A next-round signal loops back to § 2 (new hypotheses), or straight to § 4 when the call sites are already chosen.
 - After § 12 cleanup and the user's acceptance of `propose-fix`, the ship-loop resumes **in the same session**: implement the fix from the § 11 handoff packet under the touched subsystem's leaf `AGENTS.md` invariants, or hand the packet to a spawned implementer.
 
 ## Headless auto-act (sanitizer CI failure)
@@ -47,6 +47,15 @@ When the merge-watcher's sanitizer auto-act (`MERGE_WATCH_AUTO_ACT_ON_SANITIZER`
 - **The sanitizer stderr is the reproducer.** The failing test re-run under the same sanitizer preset replays it deterministically; phase 0 is satisfied by construction — skip its question.
 - **Skip the § 7.5 pause.** Run the rounds back to back. The three-round re-frame (§ 10) becomes a stop: report `## Outcome: failed` with the evidence instead of guessing.
 - **After `propose-fix`, apply the fix in this session** — the smallest change that resolves the finding, with § 11's adversarial RCA first (a memory-safety finding is crash-class). Then run § 12 cleanup, rebuild, re-run the failing test under the same preset, and commit + push as the auto-act prompt directs. The prompt's head-SHA and attempt-budget guards override this skill.
+
+## Autonomous mode
+
+When autonomous mode is on (the SessionStart `## === autonomy: on ===` banner, or `autonomy-mode.sh status` prints `on`; the script is in `agents/scripts/core/` under the layer root, which is `agent-layer/` in a host checkout), run the loop without pausing, in an interactive session too ([`autonomy-mode.md`](../../../../docs/agent-rules/autonomy-mode.md) owns the defaults). The reproducer-first contract, the evidence rules and § 12 cleanup stay as written.
+
+- **Phase 0**: ask nothing. Derive the missing dimensions from the report, logs and code, try every setup the question would have listed, and state what you assumed.
+- **§ 7.5**: post the mid-loop report as a progress note and start the next round.
+- **`propose-fix`** is accepted once the cause is confirmed, § 11's adversarial RCA is done where it applies, and the reproducer fails on the unfixed code. Log a `pause` grant, run § 12, then apply the fix as the ship-loop's **fix** step. Commit only when the same reproducer passes; if it still fails, take the fix back out and start the next round.
+- **No reproducer, or no confirmed cause after the § 10 re-frame**: ship no guess. Park the bug: report `## Outcome: failed` with the evidence and the one missing fact, and finish the rest of the task.
 
 ## Loop
 
@@ -58,7 +67,7 @@ Before any state-mutating call (no edit, no build, no instrumentation), classify
 - **(b) Observable failure** — assertion text, exact log line, sanitizer excerpt, screenshot diff, perf delta, golden-image mismatch, or a symptom tied to a file:line / feature path ("looks wrong" alone fails).
 - **(c) Input shape** — CLI args, scenario name, fixture path, Lua snippet, failing-doctest name, or a click-path that maps to a registered bucket-E UI-test action ("click around the UI until it breaks" fails; `scenario.run --name=... --frames=... --fixture=...` passes).
 
-If any dimension is missing, batch **every** uncertainty into **one** `AskUserQuestion`: the missing dimension(s) plus symptom precision (exact error text / screenshot), reproducer availability, build target (iter / debug / publish; standalone or engine-embedded), the last-known-good commit or "worked yesterday" window, and the severity gate (blocking a ship = sanitizer build pre-authorised and longer cycles fine; background = short cycles). Never ask what you can derive (file existence, signatures, log paths) and never drip-feed later: this is the **only** user-input point in the loop — § 7.5 routes user *signals*, not questions. A fully specified input (a CI sanitizer stack + failing-test name, a failing scenario the session found, a review finding with file:line) needs zero questions — go to phase 0.5 and say so in the report.
+If any dimension is missing, batch **every** uncertainty into **one** `AskUserQuestion`: the missing dimension(s) plus symptom precision (exact error text / screenshot), reproducer availability, build target (iter / debug / publish; standalone or engine-embedded), the last-known-good commit or "worked yesterday" window, and the severity gate (blocking a ship = sanitizer build pre-authorised and longer cycles fine; background = short cycles). Never ask what you can derive (file existence, signatures, log paths) and never drip-feed later: this is the **only** user-input point in the loop — § 7.5 routes user *signals*, not questions. A fully specified input (a CI sanitizer stack + failing-test name, a failing scenario the session found, a review finding with file:line) needs zero questions — go to phase 0.5 and say so in the report. In autonomous mode skip the question (§ Autonomous mode).
 
 ### Phase 0.5 — Existing-scenario reuse search
 
@@ -98,14 +107,14 @@ Parse the log (REFERENCE.md § Read evidence). Mark each hypothesis confirmed, r
 
 ### 7.5. Wait-for-feedback gate
 
-**Hard pause** after every instrument → build → run → read cycle: emit the mid-loop report (§ Report shapes) with exactly one next step —
+**Hard pause** (autonomous mode: no pause, § Autonomous mode) after every instrument → build → run → read cycle: emit the mid-loop report (§ Report shapes) with exactly one next step —
 
 - `propose-fix` — the cause is pinned (after § 11's adversarial RCA where it applies); ready to hand off.
 - `next-round` — survivors need another round; name the new call sites and the new metric.
 - `re-frame` — three rounds without progress (§ 10); ask whether the reproducer, the suspected subsystem or the symptom classification must change.
 - `blocked` — missing repro, log, sanitizer build or CLI command; state the specific ask.
 
-Until a resume signal arrives (§ Debug-mode pause-loop) do not edit, build or run anything: silent re-instrumentation across the pause produces stale logs and conflated evidence.
+When paused, until a resume signal arrives (§ Debug-mode pause-loop) do not edit, build or run anything: silent re-instrumentation across the pause produces stale logs and conflated evidence.
 
 ### 8. Crash
 
@@ -179,7 +188,7 @@ API: `SmatchetAgentNdjsonLog(location, hypothesisId, message, dataInt)` appends 
 
 ## Report shapes
 
-**Mid-loop report** — at every § 7.5 pause:
+**Mid-loop report** — at every § 7.5 pause (in autonomous mode drop the `AWAITING USER FEEDBACK` block, close with `## Outcome: partial`, and continue):
 
 ```markdown
 ## Cycle <N>
@@ -246,7 +255,7 @@ Fresh exe: <absolute path + mtime>
 ## Outcome: applied
 ```
 
-**`## Outcome:` values**: `halted` — mid-loop pause awaiting user feedback (every § 7.5 gate); `applied` — cause pinned, cleanup done, handoff packet ready (or, headless, the fix pushed); `partial` — ≥ 1 hypothesis confirmed but more rounds needed, and the user approved a concurrent partial fix; `failed` — three rounds with no progress and the user chose to stop at the re-frame (or the headless stop); `aborted` — the user aborted before the cause was pinned, or the session id was unknown (§ Production helper contract).
+**`## Outcome:` values**: `halted` — mid-loop pause awaiting user feedback (every § 7.5 gate); `applied` — cause pinned, cleanup done, handoff packet ready (or, headless, the fix pushed); `partial` — ≥ 1 hypothesis confirmed but more rounds needed, and the user approved a concurrent partial fix, or in autonomous mode a mid-loop report with the next round already starting; `failed` — three rounds with no progress and the user chose to stop at the re-frame (or the headless stop, or the autonomous-mode park); `aborted` — the user aborted before the cause was pinned, or the session id was unknown (§ Production helper contract).
 
 ## Self-improvement
 

@@ -70,7 +70,13 @@
 #     stale-override freshness conjunct is NOT ported: the two label-reactive
 #     checks it guards are themselves required contexts, so GitHub still waits on
 #     their post-label re-run directly, and that re-run's completion triggers a
-#     fresh evaluation.
+#     fresh evaluation;
+#   * usage-capped Bugbot: a "Cursor Bugbot" check run left `queued` after
+#     cursor[bot] commented that it hit its usage limit will never finish (#2410),
+#     so it is reported as CAPPED and does not hold the verdict: the poller's
+#     no-wedge rule. The comment must be about this run (posted at or after its
+#     start, less a minute), the run must be older than ACG_SETTLE_SECONDS (60), and
+#     it must not be a required context. An unreadable comment list leaves it pending.
 #
 # LIVE MODE (default — the workflow): one evaluation of one commit, no sleep.
 # Env: ACG_REPO (owner/name), ACG_SHA (the commit), GH_TOKEN with checks: write
@@ -194,7 +200,9 @@ acg_jq() { jq --arg self "$SELF_NAME" --arg selfwf "$SELF_WORKFLOW" "$@"; }
 #     {kind, name, id, cancelled, state, detail};
 #   acg_planlock_waiver_id — the id of the red "Plan-lock gate" run that
 #     plan-lock-out-of-band + a plan-lock-disposition would waive (empty when no
-#     waiver is in play). The per-slug rule reads that run's annotations.
+#     waiver is in play). The per-slug rule reads that run's annotations;
+#   acg_bugbot_queued — the "Cursor Bugbot" run when it is still queued (empty
+#     otherwise), with its start time.
 # shellcheck disable=SC2016  # single-quoted jq program — $-refs are jq variables
 ACG_DEFS="$_MG_JQ_DISPOSITION_DEF"'
 def acg_labels: [.labels[]? | if type == "object" then (.name // "") else . end];
@@ -212,6 +220,7 @@ def acg_runs:
                                 and ($g[0:-1] | any((.check_suite.id // 0) != ($g[-1].check_suite.id // 0)
                                                     and (.conclusion // "") != "cancelled")))})
   | map({kind: "check", name: (.name // ""), id: (.id // 0), cancelled: ((.conclusion // "") == "cancelled"),
+         started: (.started_at // ""),
          state: (if (.status // "") != "completed" then "pending"
                  elif ((.conclusion // "") | acg_red) then "fail"
                  else "pass" end),
@@ -232,6 +241,8 @@ def acg_red_runs:
                                     and ($jobs | any(.r == $t and (.red or $c == "success")))))) | not)
         | {kind: "run", name: "workflow run: \(.name // "?")", id: .id, cancelled: (.conclusion == "cancelled"), state: "fail",
            detail: "\(.conclusion) with no red job to show for it; re-run it: \(.html_url // "see the Actions tab")"});
+def acg_bugbot_queued:
+  acg_runs | map(select(.name == "Cursor Bugbot" and .state == "pending" and .detail == "queued")) | .[0] // empty;
 def acg_planlock_waiver_id:
   acg_labels as $labels
   | if ($labels | any(. == "plan-lock-out-of-band"))
@@ -255,6 +266,7 @@ acg_labels as $labels
 | disposition($labels; .body; "cr-disposition") as $crdisp
 | disposition($labels; .body; "plan-lock-disposition") as $planlockdisp
 | ([$req[] | select(. != $self)]) as $reqNames
+| ((.bugbot_capped_run // "") | tostring) as $bbcapped
 | acg_runs as $runs
 | acg_unfinished as $unfinished
 | ([.statuses[]? | select((.context // "") != $self)]
@@ -278,9 +290,11 @@ acg_labels as $labels
                   or ($intent and .kind == "check" and .name == "Intent section")
                   or ($planlock and $planlockdisp and $plnamed and .kind == "check" and .name == "Plan-lock gate")
                   or crwaived;
+  def capped: $bbcapped != "" and .kind == "check" and .name == "Cursor Bugbot" and .detail == "queued"
+              and ((.id | tostring) == $bbcapped) and ((.name as $n | $reqNames | any(. == $n)) | not);
   def show: "\(.name) (\(.detail))" | gsub("[[:cntrl:]]"; " ");
   ([$all[] | select(.state == "fail" and (exempt | not) and (downgraded | not))]) as $failing
-| ([$all[] | select(.state == "pending" and (exempt | not) and (crwaived | not))]) as $pending
+| ([$all[] | select(.state == "pending" and (exempt | not) and (crwaived | not) and (capped | not))]) as $pending
 | (($unfinished | length) > 0 and ($failing | all(.cancelled == true))) as $replaceable
 | {verdict: (if ($failing | length) > 0 and ($replaceable | not) then "failure"
              elif (($failing | length) + ($pending | length) + ($absent | length) + ($unfinished | length)) > 0
@@ -290,6 +304,7 @@ acg_labels as $labels
    pending: ([$pending[] | show] + [$unfinished[] | {name: "workflow run: \(.name // "?")", detail: (.status // "queued")} | show]),
    absent: $absent,
    downgraded: [$all[] | select(.state == "fail" and (exempt | not) and downgraded) | show],
+   capped: [$all[] | select(.state == "pending" and (exempt | not) and capped) | show],
    exempt: [$all[] | select(.state != "pass" and exempt) | show],
    total: ($all | length)}
 '
@@ -359,6 +374,7 @@ report() {
            (.pending[] | "  PENDING     \(.)"),
            (.absent[] | "  NOT-YET     \(.) (required context, not reported)"),
            (.downgraded[] | "  DOWNGRADED  \(.) (out-of-band label)"),
+           (.capped[] | "  CAPPED      \(.) (Bugbot hit its usage limit; the run will never finish)"),
            (.exempt[] | "  ADVISORY    \(.) (advisory-named, never blocks)")' <<<"$1"
 }
 
@@ -408,6 +424,7 @@ SHA="${ACG_SHA:-}"
 int_or() { if [[ "${1:-}" =~ ^[0-9]+$ ]]; then echo "$1"; else echo "$2"; fi; }
 PER_PAGE="$(int_or "${ACG_PER_PAGE:-}" 100)"
 [ "$PER_PAGE" -ge 1 ] && [ "$PER_PAGE" -le 100 ] || PER_PAGE=100
+SETTLE="$(int_or "${ACG_SETTLE_SECONDS:-}" 60)"
 DONE_RUN_ID="$(int_or "${ACG_DONE_RUN_ID:-}" 0)"
 DONE_RUN_ATTEMPT="$(int_or "${ACG_DONE_RUN_ATTEMPT:-}" 1)"
 DONE_RUN_CONCLUSION="${ACG_DONE_RUN_CONCLUSION:-}"
@@ -527,7 +544,25 @@ judge_pr() {
             else [$a[0][] | select((.annotation_level // "failure") == "failure") | (.message // "")] end)' \
             "$WORK/doc.json" > "$WORK/doc.new" && mv "$WORK/doc.new" "$WORK/doc.json" || return 1
     fi
+    bugbot_cap "$1" || return 1
     v="$(evaluate "$WORK/doc.json" "$REQ")"
+}
+
+# bugbot_cap <pr> — put the id of a queued Cursor Bugbot run that cursor[bot] said it
+# cannot serve (its usage-limit comment on this PR) into the document. A comment list
+# that cannot be read leaves the run pending: this shortcut must not cost the verdict.
+bugbot_cap() {
+    local run id since
+    run="$(acg_jq -r --argjson settle "$SETTLE" "$ACG_DEFS"'
+        acg_bugbot_queued | (.started | fromdateiso8601? // null) as $t
+        | select($t != null and (now - $t) >= $settle)
+        | "\(.id) \($t - 60 | todateiso8601)"' "$WORK/doc.json")" || return 1
+    [ -n "$run" ] || return 0
+    id="${run%% *}"; since="${run#* }"
+    rest_get "repos/$REPO/issues/$1/comments?since=$since&per_page=100" "$WORK/bugbot.json" || return 0
+    jq -e --arg since "$since" 'any(.[]?; .user.login == "cursor[bot]" and .created_at >= $since
+            and ((.body // "") | test("usage limit"; "i")))' "$WORK/bugbot.json" >/dev/null || return 0
+    jq --arg id "$id" '.bugbot_capped_run = $id' "$WORK/doc.json" > "$WORK/doc.new" && mv "$WORK/doc.new" "$WORK/doc.json"
 }
 
 fetch_prs() {
@@ -547,11 +582,11 @@ list_stuck() {
     while IFS= read -r sha; do
         [ "$(wc -l < "$WORK/stuck")" -lt "$max" ] || break
         fetch_list checks "repos/$REPO/commits/$sha/check-runs?filter=latest" '.check_runs' \
-            '{id, name, status, completed_at}' || continue
+            '{id, name, status, ended: (.completed_at // .started_at)}' || continue
         jq -e --arg self "$SELF_NAME" '([.[] | select(.name == $self)] | sort_by(.id) | last) as $own
             | $own.status == "completed"
               and ([.[] | select(.name != $self and (.name | ascii_downcase | contains("advisory") | not))
-                    | select(.status != "completed" or (.completed_at // "") > ($own.completed_at // ""))] | length == 0)' \
+                    | select((.ended // "") > ($own.ended // ""))] | length == 0)' \
             "$WORK/checks.json" >/dev/null && continue
         fetch_list runs "repos/$REPO/actions/runs?head_sha=$sha" '.workflow_runs' '{path, status, conclusion}' || continue
         acg_jq -e "$ACG_DEFS"' {workflow_runs: .} | acg_unfinished | length == 0' "$WORK/runs.json" >/dev/null || continue
@@ -578,7 +613,7 @@ fetch_list runs "repos/$REPO/actions/runs?head_sha=$SHA" '.workflow_runs' \
        then .status = \"completed\" | .conclusion = (\"$DONE_RUN_CONCLUSION\" | if . == \"\" then null else . end) else . end" \
     || fail_closed "the head's workflow runs could not be read"
 fetch_list checks "repos/$REPO/commits/$SHA/check-runs?filter=all" '.check_runs' \
-    '{id, name, status, conclusion, external_id, details_url, check_suite: {id: .check_suite.id}}' \
+    '{id, name, status, conclusion, started_at, external_id, details_url, check_suite: {id: .check_suite.id}}' \
     || fail_closed "the head's check runs could not be read"
 fetch_list stats "repos/$REPO/commits/$SHA/status" '.statuses' \
     '{id, context, state, created_at, updated_at}' \

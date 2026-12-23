@@ -237,6 +237,51 @@ assert_allowed() {
     assert_denied
 }
 
+# A PATH with every tool the hook needs except jq.
+_path_without_jq() {
+    local bin="$SANDBOX/nojq" t
+    mkdir -p "$bin"
+    for t in bash git sed grep head cut cat dirname tr; do
+        ln -s "$(command -v "$t")" "$bin/$t"
+    done
+    printf '%s' "$bin"
+}
+invoke_hook_nojq() { # $1 = tool_name, $2 = command, $3 = description
+    local ev
+    ev="$(jq -cn --arg sid "$SID" --arg tool "$1" --arg cmd "$2" --arg d "${3:-}" \
+        '{session_id:$sid, tool_name:$tool, tool_input:{command:$cmd, description:$d}}')"
+    printf '%s' "$ev" | PATH="$(_path_without_jq)" bash "$HOOK"
+}
+
+@test "no jq: a commit after a quoted argument is still denied, a bare one too" {
+    run invoke_hook_nojq Bash "git -c \"user.name=a b\" commit -m x"
+    assert_denied
+    rm -rf "$SANDBOX/nojq"
+    run invoke_hook_nojq Bash "echo \"C:\\dir\"; git commit"
+    assert_denied
+    rm -rf "$SANDBOX/nojq"
+    run invoke_hook_nojq Bash $'git\tcommit -m x'
+    assert_denied
+}
+
+@test "no jq: a command with no git op, and a commit in a feature worktree, still pass" {
+    run invoke_hook_nojq Bash "echo \"commit\" && git status"
+    assert_allowed
+    rm -rf "$SANDBOX/nojq"
+    run invoke_hook_nojq Bash "git -C \"$WT\" commit -m x" "run git commit in the worktree"
+    assert_allowed
+}
+
+@test "vcs.protected_branches in project.config.json extends the direct-commit guard" {
+    git -C "$MAIN" checkout -q -b release
+    printf 'branch=release\nsha=%s\n' "$(git -C "$MAIN" rev-parse HEAD)" > "$MAIN/.claude/.active-sessions/$SID"
+    run invoke_hook Bash "git commit -m x"
+    assert_allowed
+    printf '{"vcs":{"protected_branches":["bug-report-assets","release"]}}' > "$MAIN/project.config.json"
+    run invoke_hook Bash "git commit -m x"
+    assert_denied
+}
+
 @test "no session baseline entry -> allow (never false-block)" {
     rm -f "$MAIN/.claude/.active-sessions/$SID"
     run invoke_hook Bash "git commit -m x"
@@ -246,4 +291,22 @@ assert_allowed() {
 @test "SMATCHET_ACK_BRANCH_DRIFT=1 overrides the deny" {
     SMATCHET_ACK_BRANCH_DRIFT=1 run invoke_hook Bash "git commit -m x"
     assert_allowed
+}
+
+# A hook that exits before reading its input breaks the harness's (and a test's) write into the pipe. The writer
+# starts late here, and SIGPIPE is ignored as on a CI runner, so the broken write is reliably reported.
+@test "a switched-off hook still reads its input, so a late writer is not cut off" {
+    local hook setting
+    while read -r hook setting; do
+        run bash -c 'trap "" PIPE; { sleep 0.3; printf "%s\n" "{}"; } | env "$1" bash "$2"' _ \
+            "$setting" "$(dirname "$HOOK")/$hook"
+        [ "$status" -eq 0 ]
+        [ -z "$output" ] || { echo "$hook: $output"; false; }
+    done <<'HOOKS'
+guard-head-drift.sh SMATCHET_ACK_BRANCH_DRIFT=1
+guard-plan-lock.sh SMATCHET_REQUIRE_PLAN_LOCK=0
+guard-shared-tree.sh SMATCHET_ALLOW_SHARED_SWITCH=1
+pretool-workflow-fleet-preflight.sh SMATCHET_FLEET_PREFLIGHT_HOOK=0
+pretool-edit-p4-lock-check.sh SMATCHET_AGENT_VCS=git
+HOOKS
 }

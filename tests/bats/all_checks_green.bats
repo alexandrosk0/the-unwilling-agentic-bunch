@@ -772,6 +772,7 @@ case "$endpoint" in
     */check-runs\?filter=all*) kind=checks; field=.check_runs ;;
     */status\?*) kind=status; field=.statuses ;;
     */pulls\?state=open*) kind=prs; field=. ;;
+    */issues/2286/comments\?since=*) kind=bugbot; field=. ;;
     *) echo "stub gh: unexpected endpoint $endpoint" >&2; exit 1 ;;
 esac
 n=$(( $(cat "$STUB/$kind.count" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$STUB/$kind.count"
@@ -1021,11 +1022,11 @@ writes() { cat "$STUB/writes" 2>/dev/null || true; }
 }
 
 @test "list-stuck: only open heads whose verdict is missing, pending or out of date, with no workflow run left" {
-    local a b c d e own
+    local a b c d e f own
     a="$(printf 'a%.0s' {1..40})"; b="$(printf 'b%.0s' {1..40})"; c="$(printf 'c%.0s' {1..40})"
-    d="$(printf 'd%.0s' {1..40})"; e="$(printf 'e%.0s' {1..40})"
+    d="$(printf 'd%.0s' {1..40})"; e="$(printf 'e%.0s' {1..40})"; f="$(printf 'f%.0s' {1..40})"
     stub_gh
-    { pr_json 1 "$a"; pr_json 2 "$b"; pr_json 3 "$c"; pr_json 5 "$d"; pr_json 6 "$e"
+    { pr_json 1 "$a"; pr_json 2 "$b"; pr_json 3 "$c"; pr_json 5 "$d"; pr_json 6 "$e"; pr_json 7 "$f"
       pr_json 4 "$HEAD_SHA" | jq '.base.ref = "release"'; } | jq -s . > "$STUB/prs.json"
     own='{name: $n, status: "completed", completed_at: "2026-10-04T02:00:00Z"}'
     heads() { jq -n --arg n "$SELF" "{check_runs: $2}" > "$STUB/own.$1.json"; }
@@ -1036,7 +1037,9 @@ writes() { cat "$STUB/writes" 2>/dev/null || true; }
         {id: 4, name: \"Evaluate the PR head (advisory)\", status: \"completed\", completed_at: \"2026-10-04T02:05:00Z\"}]"
     # d, e: another app's check ended, or started again, after the verdict.
     heads "$d" "[$own + {id: 2}, {id: 3, name: \"x\", status: \"completed\", completed_at: \"2026-10-04T02:01:00Z\"}]"
-    heads "$e" "[$own + {id: 2}, {id: 3, name: \"x\", status: \"queued\"}]"
+    heads "$e" "[$own + {id: 2}, {id: 3, name: \"x\", status: \"queued\", started_at: \"2026-10-04T02:01:00Z\"}]"
+    # f: a Bugbot run its usage cap left queued before the verdict does not relist it.
+    heads "$f" "[$own + {id: 2}, {id: 3, name: \"Cursor Bugbot\", status: \"queued\", started_at: \"2026-10-04T01:00:00Z\"}]"
     run_stuck
     [ "$status" -eq 0 ]
     [ "$(jq -c sort <<<"$output")" = "[\"$a\",\"$b\",\"$d\",\"$e\"]" ]
@@ -1053,6 +1056,69 @@ writes() { cat "$STUB/writes" 2>/dev/null || true; }
     run_stuck
     [ "$output" = "[]" ]
     [ -z "$(writes)" ]
+}
+
+# ---------- usage-capped Bugbot (#2410) ----------
+
+# queued_bugbot <started_at> — the green baseline plus a Cursor Bugbot run that
+# never left `queued`.
+queued_bugbot() {
+    replay final "$GREEN_EDIT | .check_runs += [{id: 999999999999, name: \"Cursor Bugbot\", status: \"queued\",
+        conclusion: null, started_at: \"$1\", completed_at: null, details_url: \"\", check_suite: {id: 999999999999}}]"
+    stub_gh; serve
+}
+
+# bugbot_says <login> <created_at> <body> — the PR's one conversation comment.
+bugbot_says() {
+    jq -n --arg u "$1" --arg t "$2" --arg b "$3" '[{user: {login: $u}, created_at: $t, body: $b}]' > "$STUB/bugbot.json"
+}
+CAPPED="<h3>Bugbot couldn't run - usage limit reached</h3>"
+
+@test "bugbot cap: a queued run its usage-limit comment answers does not hold the verdict (#2410)" {
+    queued_bugbot "2026-11-12T20:13:10Z"
+    bugbot_says "cursor[bot]" "2026-11-12T20:13:12Z" "$CAPPED"
+    run_live
+    [ "$(published)" = "completed/success" ]
+    [[ "$output" == *"CAPPED      Cursor Bugbot (queued)"* ]]
+}
+
+@test "bugbot cap: only cursor[bot]'s usage-limit comment about this run declares it" {
+    queued_bugbot "2026-11-12T20:13:10Z"
+    bugbot_says "cursor[bot]" "2026-11-12T20:13:12Z" "Bugbot is reviewing your changes"
+    run_live
+    [ "$(published)" = "in_progress/null" ]
+    [[ "$output" == *"PENDING     Cursor Bugbot (queued)"* ]]
+    bugbot_says "cursor[bot]" "2026-11-12T13:28:18Z" "$CAPPED"
+    run_live
+    [ "$(published)" = "in_progress/null" ]
+    bugbot_says "someone" "2026-11-12T20:13:12Z" "$CAPPED"
+    run_live
+    [ "$(published)" = "in_progress/null" ]
+}
+
+@test "bugbot cap: a run queued for less than the settle window stays pending, comments unread" {
+    queued_bugbot "$(jq -nr 'now | todateiso8601')"
+    bugbot_says "cursor[bot]" "$(jq -nr 'now | todateiso8601')" "$CAPPED"
+    run_live
+    [ "$(published)" = "in_progress/null" ]
+    [ ! -f "$STUB/bugbot.count" ]
+}
+
+@test "bugbot cap: an unreadable comment list leaves the run pending, not an evaluation error" {
+    queued_bugbot "2026-11-12T20:13:10Z"
+    bugbot_says "cursor[bot]" "2026-11-12T20:13:12Z" "$CAPPED"
+    touch "$STUB/bugbot.fail"
+    run_live
+    [ "$status" -eq 0 ]
+    [ "$(published)" = "in_progress/null" ]
+    [[ "$output" == *"PENDING     Cursor Bugbot (queued)"* ]]
+}
+
+@test "bugbot cap: a required Cursor Bugbot is never waived" {
+    queued_bugbot "2026-11-12T20:13:10Z"
+    bugbot_says "cursor[bot]" "2026-11-12T20:13:12Z" "$CAPPED"
+    run_live ACG_REQUIRED_CONTEXTS="Cursor Bugbot"
+    [ "$(published)" = "in_progress/null" ]
 }
 
 # ---------- live mode: whose project.config.json ----------

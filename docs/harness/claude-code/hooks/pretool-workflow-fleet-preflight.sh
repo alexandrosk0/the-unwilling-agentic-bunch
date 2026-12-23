@@ -34,7 +34,7 @@
 set -u
 
 # --- opt-out -----------------------------------------------------------------
-[ "${SMATCHET_FLEET_PREFLIGHT_HOOK:-1}" = "0" ] && exit 0
+[ "${SMATCHET_FLEET_PREFLIGHT_HOOK:-1}" = "0" ] && { cat >/dev/null; exit 0; }
 
 MIN_AGENTS="${SMATCHET_FLEET_PREFLIGHT_HOOK_MIN_AGENTS:-2}"
 case "$MIN_AGENTS" in ''|*[!0-9]*) MIN_AGENTS=2 ;; esac

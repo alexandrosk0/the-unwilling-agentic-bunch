@@ -52,7 +52,7 @@ strip_heredoc() {
   printf '%s' "$out"
 }
 
-[ "${SMATCHET_ALLOW_SHARED_SWITCH:-}" = "1" ] && exit 0
+[ "${SMATCHET_ALLOW_SHARED_SWITCH:-}" = "1" ] && { cat >/dev/null; exit 0; }
 
 PROJ="${CLAUDE_PROJECT_DIR:-$(pwd)}"
 # Integration tree only (main worktree has a .git directory).

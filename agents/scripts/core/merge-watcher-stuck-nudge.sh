@@ -163,7 +163,7 @@ if mode == "nudge":
         print("## === merge-watcher: PR(s) STUCK_NEEDS_ATTENTION ===")
         print(
             "The merge-watcher escalated these wedged PR(s) -- they will NOT merge "
-            "without a human action:"
+            "until a session or a human clears the blocker:"
         )
         for pr, reason, streak in stuck:
             print(f"  - PR #{pr}: {reason} (stuck {streak} cycles)")

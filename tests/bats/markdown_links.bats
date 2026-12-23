@@ -853,3 +853,61 @@ _mk_host_fixture() {
     [ "$status" -eq 2 ]
     [[ "$output" == *"leaf-docs.sh is missing"* ]]
 }
+
+# ---------- git output is decoded as UTF-8, whatever the locale ----------
+
+@test "a changed backlog entry with characters the locale cannot decode is checked, not crashed on" {
+    # cp1252 on Windows has no character for byte 0x8f (in the warning-sign emoji);
+    # an ASCII locale rejects the same bytes on Linux.
+    W="$FIXTURE_DIR/repo"
+    E="docs/self-improvement/categories/tooling/2026-01-01-x.md"
+    mkdir -p "$W/$(dirname "$E")"
+    git -C "$W" init -q -b develop
+    printf '# Entry\n' > "$W/$E"
+    git -C "$W" add -A
+    git -C "$W" -c user.email=t@t -c user.name=t commit -qm seed
+    git -C "$W" update-ref refs/remotes/origin/develop HEAD
+    printf '\nConcrete next action: warn with \xe2\x9a\xa0\xef\xb8\x8f, see [gone](./missing.md).\n' >> "$W/$E"
+    run bash -c 'cd "$1" && SMATCHET_PROJECT_ROOT_OVERRIDE=1 PROJECT_ROOT="$1" \
+        LC_ALL=C PYTHONUTF8=0 PYTHONCOERCECLOCALE=0 bash "$LINT"' _ "$W"
+    [[ "$output" != *"Traceback"* ]]
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"missing.md"* ]]
+}
+
+@test "no script decodes subprocess output with the locale's encoding" {
+    cd "$REPO_ROOT"
+    run "$PY" - <<'PY'
+import re, subprocess
+files = subprocess.run(["git", "ls-files", "agents", "docs/harness", "scripts"],
+                       capture_output=True, encoding="utf-8", check=True).stdout.split("\n")
+seen = 0
+for path in files:
+    if not path.endswith((".py", ".sh")):
+        continue
+    text = open(path, encoding="utf-8", errors="replace").read()
+    for m in re.finditer(r"\b(?:text|universal_newlines)\s*=\s*True\b", text):
+        # Walk out to the enclosing call's parentheses.
+        depth, i = 0, m.start()
+        while i > 0:
+            i -= 1
+            if text[i] == ")":
+                depth += 1
+            elif text[i] == "(":
+                if depth == 0:
+                    break
+                depth -= 1
+        depth, j = 0, i
+        while j < len(text):
+            depth += {"(": 1, ")": -1}.get(text[j], 0)
+            j += 1
+            if depth == 0:
+                break
+        seen += 1
+        if "encoding=" not in text[i:j]:
+            print("%s:%d: text=True without encoding=" % (path, text.count("\n", 0, m.start()) + 1))
+print("checked %d" % seen)
+PY
+    [ "$status" -eq 0 ]
+    [[ "$output" == "checked "[1-9]* ]]
+}

@@ -43,10 +43,11 @@
 #     network, budget) -> FAIL OPEN: allow with a warning.
 #     Bounded: each claim script makes one push attempt (LOCK_RETRY_MAX=1), and
 #     every network step runs under timeout(1)/gtimeout inside one wall-clock
-#     budget (SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT, default 8 s) counted from the
-#     hook's start, so a slow lock-table read leaves less for the claim. With neither
-#     timeout(1) nor gtimeout, auto-claim does not run: the classic deny (fail
-#     closed), never an unbounded network step.
+#     budget (SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT, default 8 s; 25 s in Git Bash
+#     on Windows, see AC_DEFAULT) counted from the hook's start, so a slow
+#     lock-table read leaves less for the claim. With neither timeout(1) nor
+#     gtimeout, auto-claim does not run: the classic deny (fail closed), never
+#     an unbounded network step.
 #     Every claim, extend or rollback drops the cached lock table.
 #     Lock lookups and claims run in the session's checkout, whose remote they use.
 # The two gitignored review artifacts the commit/push gates require are never
@@ -74,9 +75,9 @@
 #   SMATCHET_REQUIRE_PLAN_LOCK=0    disable the hook entirely.
 #   SMATCHET_PLAN_LOCK_AUTOCLAIM=0  no auto-claim: an uncovered contended edit is
 #                                   denied with a lock-claim.sh remediation.
-#   SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT=<secs>  auto-claim budget (default 8, at least 2);
+#   SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT=<secs>  auto-claim budget (default 8, Windows 25; at least 2);
 #                                   keep it under this hook's harness timeout
-#                                   (30 s in settings.json.tmpl).
+#                                   (60 s in settings.json.tmpl).
 #
 # See docs/plans/shipped/plan-lock-enforcement.md (Layer A) +
 #     docs/agent-rules/process-rules.md § Concurrent interactive sessions.
@@ -89,7 +90,7 @@ HOOK_T0=$SECONDS
 # Override reaches the hook only via the session env (the hook reads its own env
 # before the tool runs; an inline `SMATCHET_REQUIRE_PLAN_LOCK=0 <edit>` prefix
 # does NOT work).
-[ "${SMATCHET_REQUIRE_PLAN_LOCK:-1}" = "0" ] && exit 0
+[ "${SMATCHET_REQUIRE_PLAN_LOCK:-1}" = "0" ] && { cat >/dev/null; exit 0; }
 
 json_escape() { # backslash, double-quote and every control character (U+0001-U+001F, U+007F)
   local s="$1" out="" c i
@@ -267,6 +268,11 @@ review_artifact_exempt() { # $1 = checkout-relative path, $2 = checkout top, $3 
 }
 review_artifact_exempt "$rel" "$PROJ_TOP" "$FP_N" && exit 0
 
+# A generated file (plan_locks.generated_paths) can be held by no lock, so there
+# is nothing to claim and nobody to collide with. A substrate that predates the
+# helper falls through to the ordinary path.
+if command -v ltc_is_generated_path >/dev/null 2>&1 && ltc_is_generated_path "$rel"; then exit 0; fi
+
 
 # locks-show.sh and the lock-claim scripts resolve the remote from the current
 # directory, so every lock lookup and claim below runs in the session's checkout.
@@ -404,10 +410,18 @@ _release="$_LTC_DIR/lock-release.sh"
 # push attempt (LOCK_RETRY_MAX=1); an extend whose pinned lease went stale re-reads
 # and tries once more. Keep the budget under the harness's hook timeout for this
 # hook (settings.json.tmpl), or a slow claim is killed without its warning note.
-AC_BUDGET="${SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT:-8}"
-case "$AC_BUDGET" in ''|*[!0-9]*) AC_BUDGET=8 ;; esac
+# Git Bash on Windows starts a process in tens of milliseconds, and one claim or
+# extend starts well over a hundred: 13-20 s even against a local remote. Under
+# 8 s no claim ever landed there, so every contended edit failed open and the
+# lock covered nothing.
+case "${OSTYPE:-}" in
+  msys*|cygwin*) AC_DEFAULT=25 ;;
+  *) AC_DEFAULT=8 ;;
+esac
+AC_BUDGET="${SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT:-$AC_DEFAULT}"
+case "$AC_BUDGET" in ''|*[!0-9]*) AC_BUDGET=$AC_DEFAULT ;; esac
 AC_BUDGET=$((10#$AC_BUDGET)) # a leading 0 is not octal
-[ "$AC_BUDGET" -gt 0 ] || AC_BUDGET=8
+[ "$AC_BUDGET" -gt 0 ] || AC_BUDGET=$AC_DEFAULT
 # $SECONDS has whole-second resolution and can tick 1 well before a second has
 # passed, so a budget under 2 s could read as spent at once: 2 s is the floor.
 [ "$AC_BUDGET" -ge 2 ] || AC_BUDGET=2
@@ -613,7 +627,7 @@ fi
 claim_sha=""
 printf '%s\n' "$rel" >"$ws" || fail_open "could not write the write-set file"
 out="$(LOCK_BRANCH="$mybr" LOCK_NOTES="auto-claimed by the guard-plan-lock.sh edit hook" LOCK_REMOTE="$remote" \
-  LOCK_RETRY_MAX=1 run_bounded bash "$_claim" "$aslug" "$ws" 2>&1)"; rc=$?
+  LOCK_PR_OVERLAP=off LOCK_RETRY_MAX=1 run_bounded bash "$_claim" "$aslug" "$ws" 2>&1)"; rc=$?
 case "$rc" in
   0)
     claim_sha="$(printf '%s\n' "$out" | sed -n 's/.* claimed at \([0-9a-f]\{40,64\}\) (owner=.*/\1/p' | tail -n 1)"

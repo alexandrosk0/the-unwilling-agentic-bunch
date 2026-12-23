@@ -7,8 +7,8 @@
 # Autonomous mode is a human-set, revocable switch. When ON, the per-action
 # human approvals the project rules require (override labels, pre-push gate
 # override, goldens, ship-loop pauses + sign-offs, SKIP_MERGE_GATES, layer
-# merges + pointer bumps, plan-lock overrides, PR comments + issues, relayed
-# approvals) are granted automatically — and every such grant is LOGGED to an
+# merges + pointer bumps, plan-lock overrides, PR comments + issues, acting on a
+# coordinator's assignment) are granted automatically — and every such grant is LOGGED to an
 # append-only JSONL ledger BEFORE the action is taken, so the trail stays
 # auditable. A fixed set of actions is never granted (EXCLUDED_KINDS below).
 #
@@ -181,7 +181,7 @@ autonomy_grant() {
     fi
     local kind="$1" target="$2" reason="$3"
     if _autonomy_in_list "$kind" "$AUTONOMY_EXCLUDED_KINDS"; then
-        echo "autonomy-mode: REFUSED — '$kind' is never auto-granted, even in autonomous mode (docs/agent-rules/autonomy-mode.md § Never granted). Ask the user." >&2
+        echo "autonomy-mode: REFUSED — '$kind' is never auto-granted, even in autonomous mode (docs/agent-rules/autonomy-mode.md § Never granted). Do not do it: park the item, report it, continue with the rest." >&2
         return 4
     fi
     if ! _autonomy_in_list "$kind" "$AUTONOMY_GRANT_KINDS"; then

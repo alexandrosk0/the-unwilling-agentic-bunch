@@ -69,7 +69,7 @@ max_round() {
 # next_step <dir> — classify the item's next step from the artifact sequence
 # present. Walked BACKWARDS (latest artifact wins): a folder holding 3-plan.md
 # and 4-review-* is past authoring and inside the pre gate. The two
-# "user sign-off" steps are exactly the two gates of ship-loops.md exception 7.
+# sign-off steps are exactly the two gates of ship-loops.md exception 7.
 # A gate counts as resolved only when the highest resolution round covers the
 # highest review round (a resolution is named for the highest round it drains —
 # address-review-feedback skill), so 5-review-2 with only 5-resolution-1 still
@@ -88,7 +88,7 @@ next_step() {
     rev="$(max_round "$d" "4-review")"
     res="$(max_round "$d" "4-resolution")"
     if [ -n "$res" ] && [ "$res" -ge "${rev:-0}" ]; then
-        echo "user sign-off on the pre gate, then implementation"
+        echo "sign-off on the pre gate (user; autonomous mode: a logged pause grant), then implementation"
     elif [ -n "$rev" ]; then
         echo "resolve the pre-implementation review (address-review-feedback skill)"
     elif has_file "$d" "3-plan.md"; then
@@ -153,7 +153,7 @@ if [ "$MODE" = "selftest" ]; then
     assert_next "01-spec-only"     "author 2-design.md"
     assert_next "02-plan-ready"    "pre-implementation review (run-review.sh --gate pre)"
     assert_next "03-pre-gated"     "resolve the pre-implementation review (address-review-feedback skill)"
-    assert_next "04-implementing"  "user sign-off on the pre gate, then implementation"
+    assert_next "04-implementing"  "sign-off on the pre gate (user; autonomous mode: a logged pause grant), then implementation"
     assert_next "05-post-reviewed" "resolve the post-implementation review (address-review-feedback skill)"
     assert_next "06-closing"       "retro + close (drain Spawned.md, collapse to docs/work/closed/ — close-work-item skill)"
     assert_next "07-post-partial"  "resolve the post-implementation review (address-review-feedback skill)"
@@ -182,7 +182,8 @@ fi
 if [ "$MODE" = "nudge" ]; then
     echo "## === open work item(s) (${#owed[@]}) ==="
     echo "Open item(s) under docs/work/items/ (docs/agent-rules/work-items.md — the oldest"
-    echo "open item finishes before the next begins implementing; sign-off gates still pause):"
+    echo "open item finishes before the next begins implementing; sign-off gates still pause,"
+    echo "except in autonomous mode, docs/agent-rules/autonomy-mode.md):"
     for o in "${owed[@]}"; do echo "  - $o"; done
 else
     for o in "${owed[@]}"; do echo "work item open: $o"; done

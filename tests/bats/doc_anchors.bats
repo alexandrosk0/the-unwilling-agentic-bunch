@@ -271,3 +271,32 @@ _run() { run env PROJECT_ROOT="$SANDBOX" python3 "$CHECKER"; }
     _run
     [ "$status" -eq 0 ]
 }
+
+# ---------- tier-less plan citations ----------
+
+@test "a tier-less docs/plans/<slug>.md citation resolves in whichever tier holds the plan" {
+    mkdir -p "$SANDBOX/docs/plans/shipped"
+    printf '# Plan\n\n## Rollout order\n' > "$SANDBOX/docs/plans/shipped/my-plan.md"
+    git -C "$SANDBOX" add -- docs
+    _refs docs/good.md "See \`docs/plans/my-plan.md\` $S Rollout order."
+    _run
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"names no existing file): 0"* ]]
+    _refs docs/bad.md "See docs/plans/my-plan.md $S No such part."
+    _run
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"'No such part' in docs/plans/shipped/my-plan.md"* ]]
+}
+
+@test "a citation naming no file WARNs only on a line the branch adds, and never fails" {
+    _refs docs/old.md "See docs/plans/gone.md $S Anything."
+    git -C "$SANDBOX" -c user.email=t@t -c user.name=t commit -qm base
+    git -C "$SANDBOX" branch base-ref
+    _run
+    [[ "$output" != *"WARN"* ]]
+    _refs docs/new.md "$(printf 'intro\n++ b/docs/fake.md\nSee docs/plans/typo.md %s Anything.' "$S")"
+    run env PROJECT_ROOT="$SANDBOX" DOC_ANCHORS_BASE=base-ref python3 "$CHECKER"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"WARN: docs/new.md:3 cites docs/plans/typo.md"* ]]
+    [[ "$output" != *"docs/old.md:1 cites"* ]]
+}

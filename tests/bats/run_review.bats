@@ -91,6 +91,8 @@ make_stub() {
                 echo '[ -n "$out" ] || exit 1'
                 echo 'printf "stub review\n" > "$out"'
                 echo 'printf "scribble\n" > leg-scribble.txt' ;;
+            empty)
+                echo ': > "$out"' ;;
             noop)
                 echo 'exit 0' ;;
         esac
@@ -279,4 +281,33 @@ PY
     [ "$status" -eq 2 ]
     [[ "$output" == *"claude legs must run Opus"* ]]
     [[ "$output" == *"sonnet"* ]]
+}
+
+# ---------- review-panel-live-smoke.sh (stub CLIs stand in for the real ones) ----------
+
+_live_smoke() { # [args...] — from this tree, with the fixture's roster
+    env -u AGENT_LAYER_ROOT TMPDIR="$BATS_TEST_TMPDIR" PATH="$RESTRICTED_PATH" SMATCHET_PROJECT_ROOT_OVERRIDE=1 \
+        PROJECT_ROOT="$FIX" bash "$ROOT/agents/scripts/core/review-panel-live-smoke.sh" "$@"
+}
+
+@test "live smoke: does nothing unless it is asked for" {
+    make_stub claude
+    run _live_smoke
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"SKIP"* ]]
+    [[ "$output" != *"PASS"* ]]
+}
+
+@test "live smoke: passes when each installed leg lands, fails when one lands an empty file" {
+    make_stub claude
+    make_stub codex
+    SMATCHET_LIVE_PANEL_SMOKE=1 run _live_smoke
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PASS (2 leg(s) landed)"* ]]
+    make_stub codex empty
+    SMATCHET_LIVE_PANEL_SMOKE=1 run _live_smoke --legs codex
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"is empty"* ]]
+    kept="$(sed -n 's/.*fixture kept at //p' <<< "$output")"
+    [ -d "$kept" ]
 }
