@@ -121,7 +121,13 @@ case "$1" in
             */actions/runs/*)
                 id="${path##*/actions/runs/}"
                 printf '%s\n' "$id" >> "$PM_DATA/run_lookups.log"
-                if [ -f "$PM_DATA/run_${id}.txt" ]; then cat "$PM_DATA/run_${id}.txt"; exit 0; fi
+                if [ -f "$PM_DATA/run_${id}.txt" ]; then
+                    case "$*" in
+                        *run_attempt*) echo "$(cat "$PM_DATA/run_${id}.txt") $(cat "$PM_DATA/run_${id}_attempt.txt" 2>/dev/null || echo 1)" ;;
+                        *) cat "$PM_DATA/run_${id}.txt" ;;
+                    esac
+                    exit 0
+                fi
                 echo '{"message":"Not Found"}'
                 exit 1 ;;
             # cr-context-not-green exemption probes (REST). Defaults model an
@@ -131,8 +137,28 @@ case "$1" in
                 pr="${path#*/pulls/}"; pr="${pr%%/*}"
                 if [ -f "$PM_DATA/prfiles_${pr}.txt" ]; then cat "$PM_DATA/prfiles_${pr}.txt"; else echo "Source/Core/src/Feature.cpp"; fi
                 exit 0 ;;
+            # CR findings status history (cr_ruling_at_merge). The head sha of PR
+            # <n> is head<n>; statuses_<n>.json overrides the history, which by
+            # default is the StatusContexts of the PR's own rollup fixture.
+            # STUB_STATUSES_FAIL makes the history unreadable.
+            */commits/head*/statuses*)
+                [ -n "${STUB_STATUSES_FAIL:-}" ] && { echo "HTTP 502" >&2; exit 1; }
+                pr="${path#*/commits/head}"; pr="${pr%%/*}"
+                jqf=""; prev=""
+                for a in "$@"; do [ "$prev" = "--jq" ] && jqf="$a"; prev="$a"; done
+                if [ -f "$PM_DATA/statuses_${pr}.json" ]; then
+                    jq -r "$jqf" "$PM_DATA/statuses_${pr}.json"
+                else
+                    jq --argjson n "$pr" '[.[] | select(.number == $n) | .statusCheckRollup[]?
+                        | select(.__typename == "StatusContext")
+                        | {context, state: (.state | ascii_downcase),
+                           created_at: (.createdAt // .startedAt // null), description: "fixture"}]
+                        | reverse' "$PM_PRLIST_FIXTURE" | jq -r "$jqf"
+                fi
+                exit 0 ;;
             */pulls/*)
                 pr="${path##*/pulls/}"
+                case "$*" in *".head.sha"*) echo "head$pr"; exit 0 ;; esac
                 if [ -f "$PM_DATA/prmeta_${pr}.txt" ]; then cat "$PM_DATA/prmeta_${pr}.txt"; else echo "someone feature/branch"; fi
                 exit 0 ;;
         esac
@@ -648,6 +674,28 @@ JSON
     # Auditable WARN present (never silently dropped); NOT an owed escape.
     [[ "$output" == *"WARN — PR #6001 — broken-lane"* ]]
     [[ "$output" != *"postmortem owed: PR #6001"* ]]
+}
+
+@test "broken-lane: matching survives a grep that aborts on -iF (Git for Windows, C locale)" {
+    # GNU grep 3.0 as shipped with Git for Windows aborts (rc 134) on -i with -F
+    # when the locale is unset, so every lane read as a non-match and still owed.
+    # The stub reproduces the abort on every platform.
+    REAL_GREP="$(command -v grep)"
+    export REAL_GREP
+    cat > "$STUB_BIN_DIR/grep" <<'STUB'
+#!/usr/bin/env bash
+case "${1:-}" in -*i*F*|-*F*i*) exit 134 ;; esac
+exec "$REAL_GREP" "$@"
+STUB
+    chmod +x "$STUB_BIN_DIR/grep"
+    export POSTMORTEM_BROKEN_LANES="coverage (WINDOWS-2022"   # any case, substring
+    prlist <<'JSON'
+[{"number":6006,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"d6"},"labels":[],
+  "statusCheckRollup":[{"__typename":"CheckRun","name":"Coverage (windows-2022 + OpenCppCoverage)","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-06-10T09:00:00Z"}]}]
+JSON
+    run_detector
+    [[ "$output" == *"WARN — PR #6006 — broken-lane"* ]]
+    [[ "$output" != *"postmortem owed: PR #6006"* ]]
 }
 
 @test "broken-lane downgrade does NOT apply to a GATES_SKIPPED row whose reds are all broken lanes" {
@@ -1196,7 +1244,8 @@ JSON
 }
 
 @test "post-merge-only: a required check that first ran after the merge and is red still owes" {
-    # required-absent cannot catch this: the late run counts as present.
+    # The red column keeps it even where required-absent stays silent (grace,
+    # or a context the window cannot date).
     echo "2026-06-10T10:00:04Z" > "$PM_DATA/run_511.txt"
     prlist <<'JSON'
 [{"number":8211,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p8211"},"labels":[],
@@ -1224,6 +1273,7 @@ JSON
 
 @test "post-merge-only: behind a late run, a green re-run of a pre-merge run owes nothing" {
     echo "2026-06-10T08:59:00Z" > "$PM_DATA/run_512.txt"
+    echo 2 > "$PM_DATA/run_512_attempt.txt"
     echo "2026-06-10T10:00:04Z" > "$PM_DATA/run_511.txt"
     prlist <<'JSON'
 [{"number":8213,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p8213"},"labels":[],
@@ -1333,6 +1383,219 @@ JSON
     _rollup_size_case 8221 99
     [ "$status" -eq 0 ]
     [[ "$output" != *"PR #8221"* ]]
+}
+
+@test "post-merge-only: a job still queued at the merge does not clear a later red" {
+    # One attempt, so its start after the merge is its first: unfinished then.
+    echo "2026-06-10T09:00:00Z" > "$PM_DATA/run_520.txt"
+    echo "2026-06-10T10:00:04Z" > "$PM_DATA/run_511.txt"
+    prlist <<'JSON'
+[{"number":8222,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p8222"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Coverage (windows-2022)","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T10:03:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/520/job/1"},
+    {"__typename":"CheckRun","name":"Coverage (windows-2022)","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-06-10T10:40:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/511/job/1"}]}]
+JSON
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PR #8222 — red-check: Coverage (windows-2022)"* ]]
+}
+
+# ============================================================================
+# required-absent counts only checks that existed AT THE MERGE
+# ============================================================================
+
+# late_required <pr> <run-id> — window: #<pr-1> reported all three required
+# contexts (which dates them), #<pr> has a green "Perf PR-fast" that started 20
+# minutes after its merge.
+late_required() {
+    export POSTMORTEM_ABSENT_GRACE_SECONDS=0
+    prlist <<JSON
+[{"number":$(($1 - 1)),"mergedAt":"2026-06-09T10:00:00Z","mergeCommit":{"oid":"m0"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Test-delta gate","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-09T09:00:00Z"},
+    {"__typename":"CheckRun","name":"Windows + MSVC","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-09T09:00:00Z"},
+    {"__typename":"CheckRun","name":"Perf PR-fast (windows-2022)","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-09T09:00:00Z"}]},
+ {"number":$1,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"m1"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Test-delta gate","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T09:00:00Z"},
+    {"__typename":"CheckRun","name":"Windows + MSVC","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T09:00:00Z"},
+    {"__typename":"CheckRun","name":"Perf PR-fast (windows-2022)","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T10:20:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/$2/job/1"}]}]
+JSON
+}
+
+@test "required-absent: a required check from a run created after the merge owes" {
+    echo "2026-06-10T10:00:04Z" > "$PM_DATA/run_601.txt"
+    late_required 8301 601
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PR #8301 — required-absent: Perf PR-fast (windows-2022)"* ]]
+    [[ "$output" != *"PR #8300"* ]]
+}
+
+@test "required-absent: a job that first started after the merge owes, even in an older run" {
+    # Run created before the merge, one attempt: the start time IS the first
+    # start, so the check had not reported when the PR merged.
+    echo "2026-06-10T09:00:00Z" > "$PM_DATA/run_602.txt"
+    late_required 8303 602
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PR #8303 — required-absent: Perf PR-fast (windows-2022)"* ]]
+}
+
+@test "required-absent: a post-merge re-run of a pre-merge run is still present" {
+    echo "2026-06-10T09:00:00Z" > "$PM_DATA/run_603.txt"
+    echo 2 > "$PM_DATA/run_603_attempt.txt"
+    late_required 8305 603
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"no gate escapes owed"* ]]
+}
+
+@test "required-absent: a failed run lookup does not count the late check as present" {
+    late_required 8307 604
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PR #8307 — required-absent: Perf PR-fast (windows-2022)"* ]]
+}
+
+@test "required-absent: a same-named run from before the merge costs no lookup" {
+    export POSTMORTEM_ABSENT_GRACE_SECONDS=0
+    prlist <<'JSON'
+[{"number":8309,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"m9"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Test-delta gate","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T09:00:00Z"},
+    {"__typename":"CheckRun","name":"Windows + MSVC","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T09:00:00Z"},
+    {"__typename":"CheckRun","name":"Perf PR-fast (windows-2022)","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T09:00:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/605/job/1"},
+    {"__typename":"CheckRun","name":"Perf PR-fast (windows-2022)","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T10:20:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/606/job/1"}]}]
+JSON
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"no gate escapes owed"* ]]
+    [ ! -f "$PM_DATA/run_lookups.log" ]
+}
+
+@test "required-absent: a post-merge run does not date a context for older merges" {
+    # #8310 predates Perf PR-fast; a later run on it must not make #8311, merged
+    # before the context first reported at any merge, look like an escape.
+    export POSTMORTEM_ABSENT_GRACE_SECONDS=0
+    echo "2026-06-12T10:00:00Z" > "$PM_DATA/run_607.txt"
+    prlist <<'JSON'
+[{"number":8310,"mergedAt":"2026-06-08T10:00:00Z","mergeCommit":{"oid":"n0"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Test-delta gate","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-08T09:00:00Z"},
+    {"__typename":"CheckRun","name":"Windows + MSVC","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-08T09:00:00Z"},
+    {"__typename":"CheckRun","name":"Perf PR-fast (windows-2022)","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-12T10:05:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/607/job/1"}]},
+ {"number":8311,"mergedAt":"2026-06-09T10:00:00Z","mergeCommit":{"oid":"n1"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Test-delta gate","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-09T09:00:00Z"},
+    {"__typename":"CheckRun","name":"Windows + MSVC","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-09T09:00:00Z"}]},
+ {"number":8312,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"n2"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Test-delta gate","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T09:00:00Z"},
+    {"__typename":"CheckRun","name":"Windows + MSVC","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T09:00:00Z"},
+    {"__typename":"CheckRun","name":"Perf PR-fast (windows-2022)","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T09:00:00Z"}]}]
+JSON
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"no gate escapes owed"* ]]
+}
+
+@test "required-absent: a rollup holding only post-merge runs counts as empty" {
+    # #8313 merged with no workflow run at all; a later `pull_request: closed`
+    # job must not hide that behind the dating gate.
+    export POSTMORTEM_ABSENT_GRACE_SECONDS=0
+    echo "2026-06-09T10:00:04Z" > "$PM_DATA/run_608.txt"
+    prlist <<'JSON'
+[{"number":8313,"mergedAt":"2026-06-09T10:00:00Z","mergeCommit":{"oid":"o0"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Release refs/locks/<slug> on PR close","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-09T10:00:15Z","detailsUrl":"https://github.com/test/repo/actions/runs/608/job/1"}]},
+ {"number":8314,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"o1"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Test-delta gate","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T09:00:00Z"},
+    {"__typename":"CheckRun","name":"Windows + MSVC","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T09:00:00Z"},
+    {"__typename":"CheckRun","name":"Perf PR-fast (windows-2022)","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T09:00:00Z"}]}]
+JSON
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PR #8313 — required-absent: Test-delta gate, Windows + MSVC, Perf PR-fast (windows-2022)"* ]]
+}
+
+@test "required-absent: the merge-time set also ignores a check created after the merge" {
+    export POSTMORTEM_ABSENT_GRACE_SECONDS=0
+    echo "2026-06-10T10:00:04Z" > "$PM_DATA/run_609.txt"
+    prlist <<'JSON'
+[{"number":8315,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"q0"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Test-delta gate","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T09:00:00Z"},
+    {"__typename":"CheckRun","name":"Retired gate","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T10:20:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/609/job/1"}]}]
+JSON
+    echo '{"pr":8315,"mergeCommit":"q0","redChecks":[],"overrideLabels":[],"requiredContexts":["Test-delta gate","Retired gate"],"schema":2}' > "$SNAPSHOT_LEDGER"
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PR #8315 — required-absent: Retired gate [merge-time set]"* ]]
+}
+
+@test "required-absent: a late required check with no Actions run URL is not present" {
+    export POSTMORTEM_ABSENT_GRACE_SECONDS=0
+    export POSTMORTEM_REQUIRED_CONTEXTS="Windows + MSVC"
+    prlist <<'JSON'
+[{"number":8316,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"r0"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Windows + MSVC","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T10:20:00Z"}]}]
+JSON
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PR #8316 — required-absent: Windows + MSVC"* ]]
+    [ ! -f "$PM_DATA/run_lookups.log" ]
+}
+
+@test "required-absent: a re-run of a non-required job keeps a rollup from counting as empty" {
+    export POSTMORTEM_ABSENT_GRACE_SECONDS=0
+    echo "2026-06-09T09:00:00Z" > "$PM_DATA/run_610.txt"
+    echo 2 > "$PM_DATA/run_610_attempt.txt"
+    prlist <<'JSON'
+[{"number":8317,"mergedAt":"2026-06-09T10:00:00Z","mergeCommit":{"oid":"s0"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Docs lane","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-09T10:30:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/610/job/1"}]},
+ {"number":8318,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"s1"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Test-delta gate","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T09:00:00Z"},
+    {"__typename":"CheckRun","name":"Windows + MSVC","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T09:00:00Z"},
+    {"__typename":"CheckRun","name":"Perf PR-fast (windows-2022)","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T09:00:00Z"}]}]
+JSON
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"no gate escapes owed"* ]]
+}
+
+@test "absence-present: a post-merge re-run of an expected-present check owes nothing" {
+    export POSTMORTEM_EXPECTED_PRESENT="Coverage (windows-2022 + OpenCppCoverage)"
+    echo "2026-06-10T09:00:00Z" > "$PM_DATA/run_611.txt"
+    echo 2 > "$PM_DATA/run_611_attempt.txt"
+    prlist <<'JSON'
+[{"number":7004,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"e4"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Windows + MSVC","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T09:00:00Z"},
+    {"__typename":"CheckRun","name":"Coverage (windows-2022 + OpenCppCoverage)","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T10:20:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/611/job/1"}]}]
+JSON
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"no gate escapes owed"* ]]
+}
+
+@test "absence-present: an expected-present check that ran only after the merge owes" {
+    # With no required set too: the expected-present names are judged on their own.
+    export POSTMORTEM_REQUIRED_CONTEXTS=""
+    export POSTMORTEM_EXPECTED_PRESENT="Coverage (windows-2022 + OpenCppCoverage)"
+    echo "2026-06-10T10:00:04Z" > "$PM_DATA/run_612.txt"
+    prlist <<'JSON'
+[{"number":7005,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"e5"},"labels":[],
+  "statusCheckRollup":[
+    {"__typename":"CheckRun","name":"Coverage (windows-2022 + OpenCppCoverage)","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-06-10T10:20:00Z","detailsUrl":"https://github.com/test/repo/actions/runs/612/job/1"}]}]
+JSON
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PR #7005 — absent-allowlisted: Coverage (windows-2022 + OpenCppCoverage)"* ]]
 }
 
 @test "required-absent: the #1941 --admin merge (zero rollup, no red, no label) owes" {
@@ -2079,4 +2342,225 @@ JSON
 JSON
     run_detector
     [[ "$output" != *"PR #9315"* ]]
+}
+
+# ============================================================================
+# CR findings evidence is read AT THE MERGE, and a waiver's own green is not one
+# ============================================================================
+
+# cr_pr <number> <labels-json> <live-state> — one merged PR (merged 10:00) whose
+# rollup carries one CR findings context.
+cr_pr() {
+    printf '[{"number":%s,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"m%s"},"labels":%s,
+      "statusCheckRollup":[{"__typename":"StatusContext","context":"CR findings (0 actionable)","state":"%s","startedAt":"2026-06-10T10:05:00Z"}]}]\n' \
+        "$1" "$1" "$2" "$3" > "$PM_PRLIST_FIXTURE"
+    # The same head as gh pr view serves it, so a reader of the live rollup sees it too.
+    jq '{statusCheckRollup: .[0].statusCheckRollup}' "$PM_PRLIST_FIXTURE" > "$PM_DATA/rollup_$1.json"
+}
+
+# cr_status <state> <HH:MM> <description> — one REST status object.
+cr_status() {
+    printf '{"context":"CR findings (0 actionable)","state":"%s","created_at":"2026-06-10T%s:00Z","description":"%s"}' "$1" "$2" "$3"
+}
+
+WAIVED_DESC="cr-out-of-band + cr-disposition set — gate overridden"
+
+@test "cr at merge: a PENDING posted after the merge does not flag a head that was green at the merge" {
+    cr_pr 9401 '[]' PENDING
+    printf '[%s,%s]' "$(cr_status pending 10:05 awaiting)" "$(cr_status success 09:50 'CodeRabbit clean review')" > "$PM_DATA/statuses_9401.json"
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"PR #9401"* ]]
+}
+
+@test "cr at merge: PENDING before the merge is still flagged, whatever came after" {
+    cr_pr 9402 '[]' PENDING
+    printf '[%s,%s]' "$(cr_status pending 10:05 awaiting)" "$(cr_status pending 09:50 awaiting)" > "$PM_DATA/statuses_9402.json"
+    run_detector
+    [[ "$output" == *"PR #9402 — cr-context-not-green: PENDING"* ]]
+}
+
+@test "cr at merge: a waiver whose label was stripped after the merge owes as the override (#2370 shape)" {
+    cr_pr 9403 '[]' PENDING
+    printf '[%s,%s]' "$(cr_status pending 10:05 awaiting)" "$(cr_status success 09:50 "$WAIVED_DESC")" > "$PM_DATA/statuses_9403.json"
+    run_detector
+    [[ "$output" == *"PR #9403 — override: cr-out-of-band (label removed after the merge)"* ]]
+    [[ "$output" != *"cr-context-not-green"* ]]
+}
+
+@test "cr at merge: a FAILURE posted after the merge is no red check of a head that was green (#2791 shape)" {
+    cr_pr 9405 '[]' FAILURE
+    printf '[%s,%s]' "$(cr_status failure 10:05 'no review')" "$(cr_status success 09:50 'CodeRabbit clean review')" > "$PM_DATA/statuses_9405.json"
+    run_detector
+    [[ "$output" != *"PR #9405"* ]]
+}
+
+@test "cr at merge: a post-merge FAILURE over a waived green owes as the override, not as a red check" {
+    local n
+    for n in 9406 9407; do   # label stripped, label kept
+        if [ "$n" = 9406 ]; then cr_pr "$n" '[]' FAILURE; else cr_pr "$n" '[{"name":"cr-out-of-band"}]' FAILURE; fi
+        printf '[%s,%s]' "$(cr_status failure 10:05 'no review')" "$(cr_status success 09:50 "$WAIVED_DESC")" > "$PM_DATA/statuses_$n.json"
+        run_detector
+        [[ "$output" == *"PR #$n — override: cr-out-of-band"* ]] || { echo "$n: $output"; false; }
+        [[ "$output" != *"red-check"* && "$output" != *"cr-context-not-green"* ]]
+        [ "$(grep -o 'override:' <<< "$output" | wc -l)" -eq 1 ]
+    done
+}
+
+@test "cr at merge: a post-merge FAILURE over a pending gate names the pending gate, not a red check" {
+    cr_pr 9410 '[]' FAILURE
+    printf '[%s,%s]' "$(cr_status failure 10:05 'no review')" "$(cr_status pending 09:50 awaiting)" > "$PM_DATA/statuses_9410.json"
+    run_detector
+    [[ "$output" == *"PR #9410 — cr-context-not-green: PENDING"* ]]
+    [[ "$output" != *"red-check"* ]]
+}
+
+@test "cr at merge: FAILURE at the merge stays a red check, and other red checks survive the split" {
+    cr_pr 9408 '[]' FAILURE
+    printf '[%s]' "$(cr_status failure 09:50 '2 findings')" > "$PM_DATA/statuses_9408.json"
+    run_detector
+    [[ "$output" == *"PR #9408 — red-check: CR findings (0 actionable)"* ]]
+    cr_pr 9409 '[]' FAILURE
+    jq '.[0].statusCheckRollup += [{__typename: "CheckRun", name: "Windows + MSVC", status: "COMPLETED", conclusion: "FAILURE", startedAt: "2026-06-10T09:00:00Z"}]' \
+        "$PM_PRLIST_FIXTURE" > "$PM_PRLIST_FIXTURE.new" && mv "$PM_PRLIST_FIXTURE.new" "$PM_PRLIST_FIXTURE"
+    printf '[%s,%s]' "$(cr_status failure 10:05 'no review')" "$(cr_status success 09:50 'CodeRabbit clean review')" > "$PM_DATA/statuses_9409.json"
+    run_detector
+    [[ "$output" == *"PR #9409 — red-check: Windows + MSVC"* ]]
+    [[ "$output" != *"CR findings"* ]]
+}
+
+@test "cr at merge: an unreadable status history keeps the rollup verdict" {
+    cr_pr 9404 '[]' PENDING
+    export STUB_STATUSES_FAIL=1
+    run_detector
+    [[ "$output" == *"PR #9404 — cr-context-not-green: PENDING"* ]]
+}
+
+@test "cr waiver: a green the label posted owes on the live path, with and without Core source" {
+    local n
+    for n in 9411 9412; do
+        cr_pr "$n" '[{"name":"cr-out-of-band"}]' SUCCESS
+        printf '[%s]' "$(cr_status success 09:50 "$WAIVED_DESC")" > "$PM_DATA/statuses_$n.json"
+        [ "$n" = 9411 ] && echo '{"files":[{"path":"docs/plans/active/x.md"}]}' > "$PM_DATA/files_$n.json"
+        [ "$n" = 9412 ] && echo '{"files":[{"path":"Source/Core/src/X.cpp"}]}' > "$PM_DATA/files_$n.json"
+        run_detector
+        [[ "$output" == *"PR #$n — override: cr-out-of-band"* ]] || { echo "$n: $output"; false; }
+    done
+}
+
+@test "cr waiver: a green the label posted owes on the snapshot path, with and without Core source" {
+    local n
+    for n in 9413 9414; do
+        cr_pr "$n" '[]' SUCCESS
+        echo "{\"pr\":$n,\"mergeCommit\":\"m$n\",\"gates\":\"GATES_PASSED\",\"redChecks\":[],\"overrideLabels\":[\"cr-out-of-band\"]}" > "$SNAPSHOT_LEDGER"
+        printf '[%s]' "$(cr_status success 09:50 "$WAIVED_DESC")" > "$PM_DATA/statuses_$n.json"
+        [ "$n" = 9413 ] && echo '{"files":[{"path":"docs/plans/active/x.md"}]}' > "$PM_DATA/files_$n.json"
+        [ "$n" = 9414 ] && echo '{"files":[{"path":"Source/Core/src/X.cpp"}]}' > "$PM_DATA/files_$n.json"
+        run_detector
+        [[ "$output" == *"PR #$n — override: cr-out-of-band"* ]] || { echo "$n: $output"; false; }
+    done
+}
+
+@test "cr waiver: a real clean review under the label owes nothing on the live path" {
+    cr_pr 9415 '[{"name":"cr-out-of-band"}]' SUCCESS
+    printf '[%s]' "$(cr_status success 09:50 'CodeRabbit clean review')" > "$PM_DATA/statuses_9415.json"
+    echo '{"files":[{"path":"Source/Core/src/X.cpp"}]}' > "$PM_DATA/files_9415.json"
+    run_detector
+    [[ "$output" != *"PR #9415"* ]]
+}
+
+@test "cr waiver: a label-posted green on a policy-exempt diff dismissed nothing" {
+    cr_pr 9416 '[{"name":"cr-out-of-band"}]' SUCCESS
+    printf '[%s]' "$(cr_status success 09:50 "$WAIVED_DESC")" > "$PM_DATA/statuses_9416.json"
+    echo 'docs/self-improvement/postmortems.md' > "$PM_DATA/prfiles_9416.txt"
+    run_detector
+    [[ "$output" != *"PR #9416"* ]]
+}
+
+@test "cr waiver: an unreadable status history keeps the override trigger" {
+    cr_pr 9417 '[{"name":"cr-out-of-band"}]' SUCCESS
+    echo '{"files":[{"path":"docs/notes.md"}]}' > "$PM_DATA/files_9417.json"
+    export STUB_STATUSES_FAIL=1
+    run_detector
+    [[ "$output" == *"PR #9417 — override: cr-out-of-band"* ]]
+}
+
+# ============================================================================
+# plan-lock-out-of-band on a snapshot row is judged against its redChecks
+# ============================================================================
+
+# planlock_live <pr> <conclusion> — the Plan-lock gate run on the PR's live head.
+planlock_live() {
+    printf '{"statusCheckRollup":[{"__typename":"CheckRun","name":"Plan-lock gate","status":"COMPLETED","conclusion":"%s","startedAt":"2026-06-10T09:00:00Z"}]}' "$2" > "$PM_DATA/rollup_$1.json"
+}
+
+@test "plan-lock waiver: an empty redChecks does not hide a gate that was red, or not reported (hand-run append)" {
+    prlist <<'JSON'
+[{"number":9424,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p4"},"labels":[],"statusCheckRollup":[]},
+ {"number":9425,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p5"},"labels":[],"statusCheckRollup":[]}]
+JSON
+    {
+        echo '{"pr":9424,"mergeCommit":"p4","gates":"GATES_PASSED","redChecks":[],"overrideLabels":["plan-lock-out-of-band"]}'
+        echo '{"pr":9425,"mergeCommit":"p5","gates":"GATES_PASSED","redChecks":[],"overrideLabels":["plan-lock-out-of-band"]}'
+    } > "$SNAPSHOT_LEDGER"
+    planlock_live 9424 FAILURE
+    run_detector
+    [[ "$output" == *"PR #9424 — override: plan-lock-out-of-band"* ]]
+    [[ "$output" == *"PR #9425 — override: plan-lock-out-of-band"* ]]
+}
+
+@test "plan-lock waiver: a GATES_PASSED row without Plan-lock gate red owes nothing for the label" {
+    planlock_live 9420 SUCCESS
+    prlist <<'JSON'
+[{"number":9420,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p0"},"labels":[],"statusCheckRollup":[]}]
+JSON
+    echo '{"pr":9420,"mergeCommit":"p0","gates":"GATES_PASSED","redChecks":[],"overrideLabels":["plan-lock-out-of-band"]}' > "$SNAPSHOT_LEDGER"
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"PR #9420"* ]]
+}
+
+@test "plan-lock waiver: Plan-lock gate red, or a BACKFILLED row, still owes" {
+    planlock_live 9421 SUCCESS; planlock_live 9422 SUCCESS   # re-run green since
+    prlist <<'JSON'
+[{"number":9421,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p1"},"labels":[],"statusCheckRollup":[]},
+ {"number":9422,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p2"},"labels":[],"statusCheckRollup":[]}]
+JSON
+    {
+        echo '{"pr":9421,"mergeCommit":"p1","gates":"GATES_PASSED","redChecks":["Plan-lock gate"],"overrideLabels":["plan-lock-out-of-band"]}'
+        echo '{"pr":9422,"mergeCommit":"p2","gates":"BACKFILLED","redChecks":[],"overrideLabels":["plan-lock-out-of-band"]}'
+    } > "$SNAPSHOT_LEDGER"
+    run_detector
+    [[ "$output" == *"PR #9421 — red-check: Plan-lock gate; override: plan-lock-out-of-band"* ]]
+    [[ "$output" == *"PR #9422 — override: plan-lock-out-of-band"* ]]
+}
+
+@test "plan-lock waiver: dropping it keeps the other labels of the row" {
+    planlock_live 9423 SUCCESS
+    prlist <<'JSON'
+[{"number":9423,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p3"},"labels":[],"statusCheckRollup":[]}]
+JSON
+    echo '{"pr":9423,"mergeCommit":"p3","gates":"GATES_PASSED","redChecks":[],"overrideLabels":["plan-lock-out-of-band","perf-out-of-band"]}' > "$SNAPSHOT_LEDGER"
+    run_detector
+    [[ "$output" == *"PR #9423 — override: perf-out-of-band"* ]]
+    [[ "$output" != *"plan-lock-out-of-band"* ]]
+}
+
+@test "fetch: a window shrunk by a GitHub 504 says it is reduced" {
+    prlist <<'JSON'
+[{"number":9430,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"w0"},"labels":[],"statusCheckRollup":[]}]
+JSON
+    export STUB_PRLIST_FAIL_ABOVE=30
+    run_detector
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"REDUCED window (newest 30 PRs instead of 60"* ]]
+}
+
+@test "fetch: --nudge says it on stdout, the only stream a SessionStart hook passes on" {
+    prlist <<'JSON'
+[{"number":9431,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"w1"},"labels":[],"statusCheckRollup":[]}]
+JSON
+    export STUB_PRLIST_FAIL_ABOVE=30
+    run bash -c 'bash "$1" --nudge 2>/dev/null' _ "$SCRIPT"
+    [[ "$output" == *"REDUCED window"* ]]
 }

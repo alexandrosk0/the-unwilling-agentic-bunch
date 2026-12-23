@@ -268,6 +268,11 @@ review_artifact_exempt() { # $1 = checkout-relative path, $2 = checkout top, $3 
 }
 review_artifact_exempt "$rel" "$PROJ_TOP" "$FP_N" && exit 0
 
+# A generated file (plan_locks.generated_paths) can be held by no lock, so there
+# is nothing to claim and nobody to collide with. A substrate that predates the
+# helper falls through to the ordinary path.
+if command -v ltc_is_generated_path >/dev/null 2>&1 && ltc_is_generated_path "$rel"; then exit 0; fi
+
 
 # locks-show.sh and the lock-claim scripts resolve the remote from the current
 # directory, so every lock lookup and claim below runs in the session's checkout.
@@ -622,7 +627,7 @@ fi
 claim_sha=""
 printf '%s\n' "$rel" >"$ws" || fail_open "could not write the write-set file"
 out="$(LOCK_BRANCH="$mybr" LOCK_NOTES="auto-claimed by the guard-plan-lock.sh edit hook" LOCK_REMOTE="$remote" \
-  LOCK_RETRY_MAX=1 run_bounded bash "$_claim" "$aslug" "$ws" 2>&1)"; rc=$?
+  LOCK_PR_OVERLAP=off LOCK_RETRY_MAX=1 run_bounded bash "$_claim" "$aslug" "$ws" 2>&1)"; rc=$?
 case "$rc" in
   0)
     claim_sha="$(printf '%s\n' "$out" | sed -n 's/.* claimed at \([0-9a-f]\{40,64\}\) (owner=.*/\1/p' | tail -n 1)"

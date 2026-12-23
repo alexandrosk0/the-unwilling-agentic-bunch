@@ -323,7 +323,10 @@ is_broken_lane() {
         while IFS= read -r lane; do
             lane="${lane%$'\r'}"   # strip a trailing CR (git-bash jq output on Windows)
             [ -z "$lane" ] && continue
-            if printf '%s' "$name" | grep -qiF "$lane"; then matched=1; break; fi  # fail-open-ok: broken-lane tokens are config-controlled name fragments — substring membership is intended (POSTMORTEM_BROKEN_LANES)
+            # Substring match on purpose: lane tokens are config-controlled name
+            # fragments. No `grep -iF`: Git for Windows' grep aborts on it when
+            # the locale is unset, which read as "no match".
+            if [[ "${name,,}" == *"${lane,,}"* ]]; then matched=1; break; fi
         done <<EOF
 $BROKEN_LANES_RAW
 EOF
@@ -475,7 +478,87 @@ gate_conclusion() {
     ' 2>/dev/null | tr -d '\r' || echo ""
 }
 
-# override_is_moot <pr> <label> — return 0 (moot, drop) when the override was
+# cr_ruling_at_merge <pr> <merged-at> — set $CR_RULING to what the `CR findings`
+# gate said about the head AT THE MERGE: SUCCESS, OVERRIDDEN, PENDING, FAILURE,
+# ERROR, ABSENT, or UNKNOWN when it cannot be read. A global, not stdout, so the
+# last PR's answer is kept and the callers below share one lookup. Read from the REST status history, because the
+# rollup keeps only the NEWEST status per context and that one can postdate the
+# merge: stripping the labels off a merged PR re-runs the gate, which posts a
+# fresh PENDING (#2370, #2376) or FAILURE (#2751, #2791). A status with no timestamp is kept (unknown is
+# not "after").
+#
+# OVERRIDDEN is a `success` the cr-out-of-band label itself posted (description
+# "… gate overridden", .github/actions/cr-finding-gate). It says the waiver
+# worked, not that the head was reviewed, so it must never read as the gate
+# ruling green on its own (#2561 and six more).
+CR_RULING="" CR_RULING_PR=""
+cr_ruling_at_merge() {
+    local sha rows
+    [ "$CR_RULING_PR" != "$1" ] || return 0
+    CR_RULING_PR="$1" CR_RULING=UNKNOWN
+    sha="$(gh api "repos/$REPO/pulls/$1" --jq '.head.sha // ""' 2>/dev/null | tr -d '\r')" || sha=""
+    [ -n "$sha" ] || return 0
+    rows="$(gh api --paginate "repos/$REPO/commits/$sha/statuses?per_page=100" --jq '
+        .[] | select((.context // "") | startswith("CR findings"))
+        | [(.created_at // ""), (.state // ""), (.description // "")] | @tsv' 2>/dev/null)" || return 0
+    # Newest first from the API, so a strict `>` keeps the newest of a same-second tie.
+    CR_RULING="$(printf '%s\n' "$rows" | tr -d '\r' | awk -F '\t' -v merged="$2" '
+        NF >= 2 && (merged == "" || $1 == "" || ($1 "") <= (merged "")) {
+            if (!seen || ($1 "") > (best "")) { seen = 1; best = $1; state = toupper($2); desc = $3 }
+        }
+        END {
+            if (!seen) print "ABSENT"
+            else if (state == "SUCCESS" && desc ~ /gate overridden/) print "OVERRIDDEN"
+            else print state
+        }')" || CR_RULING=UNKNOWN
+}
+
+# cr_red_at_merge <trigger> — <trigger> with a `CR findings*` name taken out of its
+# red-check part when $CR_RULING says the context was not red at the merge.
+# Needed because the red-check column reads the newest status, which the gate
+# re-posts as FAILURE once the labels come off. OVERRIDDEN leaves the waiver as
+# the trigger, unless the label is still there to name it; PENDING and ABSENT are
+# left for the cr-context-not-green check below to name.
+cr_red_at_merge() {
+    local trig="$1"
+    case "$CR_RULING" in SUCCESS|OVERRIDDEN|PENDING|ABSENT) ;; *) printf '%s' "$trig"; return 0 ;; esac
+    trig="$(printf '%s' "$trig" | awk '
+        BEGIN { RS = "\001" }
+        {
+            n = split($0, part, "; ")
+            for (i = 1; i <= n; i++) {
+                if (part[i] ~ /^red-check: /) {
+                    m = split(substr(part[i], 12), name, ", "); kept = ""
+                    for (j = 1; j <= m; j++) if (name[j] !~ /^CR findings/) kept = kept (kept == "" ? "" : ", ") name[j]
+                    if (kept == "") continue
+                    part[i] = "red-check: " kept
+                }
+                out = out (out == "" ? "" : "; ") part[i]
+            }
+            printf "%s", out
+        }')"
+    if [ "$CR_RULING" = OVERRIDDEN ]; then
+        case "$trig" in
+            *"override: cr-out-of-band"*) ;;
+            *) trig="${trig:+$trig; }override: cr-out-of-band (label removed after the merge)" ;;
+        esac
+    fi
+    printf '%s' "$trig"
+}
+
+# cr_waiver_is_moot <pr> <merged-at> — 0 when cr-out-of-band dismissed nothing:
+# the gate ruled SUCCESS by itself, or the label greened a PR the gate passes by
+# policy anyway. PENDING / red / absent / unreadable keeps the trigger.
+cr_waiver_is_moot() {
+    cr_ruling_at_merge "$1" "$2"
+    case "$CR_RULING" in
+        SUCCESS) return 0 ;;
+        OVERRIDDEN) pr_cr_review_exempt "$1" ;;
+        *) return 1 ;;
+    esac
+}
+
+# override_is_moot <pr> <label> <merged-at> — return 0 (moot, drop) when the override was
 # NON-load-bearing: its gated check passed on the head on its own, so the label
 # dismissed nothing. Return 1 (load-bearing → keep / owes a postmortem) otherwise.
 # Only a load-bearing override owes a postmortem (postmortems.md 2026-06-08 #991).
@@ -484,7 +567,7 @@ gate_conclusion() {
 # path ONLY (see the trigger-1 loop) — never on a snapshot-derived trigger, where
 # re-judging against the lossy live rollup could drop a real load-bearing override.
 override_is_moot() {
-    local pr="$1" label="$2"
+    local pr="$1" label="$2" merged_at="$3"
     case "$label" in
         tests-out-of-band)
             # Moot iff Test-delta gate passed AND the diff actually carried a test
@@ -498,27 +581,28 @@ override_is_moot() {
             # Moot iff the Intent section gate passed on its own (gate-specific,
             # like Coverage/Perf). pr-intent-capture-hardening #5 / ADR-0022.
             [ "$(gate_conclusion "$pr" 'Intent section')" = "SUCCESS" ] ;;
-        cr-out-of-band)
+        cr-out-of-band|"cr-out-of-band (label removed after the merge)")
             # Moot iff the required `CR findings` StatusContext ruled SUCCESS on
-            # its own — then the label dismissed nothing. PENDING / non-SUCCESS /
+            # its own — then the label dismissed nothing. A SUCCESS the label
+            # itself posted is the waiver at work, not a ruling. PENDING / non-SUCCESS /
             # absent means the label was the exit from a wedged or red gate:
             # load-bearing, owes a postmortem, regardless of diff scope. This was
             # the one override exempted from the moot test (routed to a Core-cpp
             # scope heuristic instead), which hid the wedged-gate class (#1948) —
             # process/2026-08-06-postmortem-owed-cr-override-denoise-hides-wedged-gate.
-            [ "$(gate_conclusion "$pr" 'CR findings')" = "SUCCESS" ] ;;
+            cr_waiver_is_moot "$pr" "$merged_at" ;;
         *)
             # Unknown label: never treated as moot here.
             return 1 ;;
     esac
 }
 
-# filter_moot_overrides <pr> <trigger> — rebuild a `; `-joined trigger string
+# filter_moot_overrides <pr> <trigger> <merged-at> — rebuild a `; `-joined trigger string
 # keeping every `red-check: …` part and only the LOAD-BEARING `override: …` parts.
 # Applied to the LIVE-fallback trigger only (the snapshot path is authoritative —
 # see the trigger-1 loop). Prints the filtered trigger (possibly empty).
 filter_moot_overrides() {
-    local pr="$1" trig="$2" out="" part
+    local pr="$1" trig="$2" merged_at="$3" out="" part
     local IFS=';'
     set -f   # disable globbing — `for part in $trig` must not glob-expand a part
     for part in $trig; do
@@ -527,7 +611,7 @@ filter_moot_overrides() {
         case "$part" in
             "override: "*)
                 local lbl="${part#override: }"
-                if override_is_moot "$pr" "$lbl"; then
+                if override_is_moot "$pr" "$lbl" "$merged_at"; then
                     continue   # moot — drop
                 fi
                 out="${out:+$out; }$part" ;;
@@ -539,13 +623,25 @@ filter_moot_overrides() {
     printf '%s' "$out"
 }
 
-# run_created_after <run-id> <mergedAt> — 0 when the workflow run was created
-# after the merge, 1 when it was not, 2 when GitHub gave no usable answer.
-run_created_after() {
-    local created
-    created="$(gh api "repos/$REPO/actions/runs/$1" --jq '.created_at' 2>/dev/null | tr -d '\r')" || return 2
-    case "$created" in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*Z) ;; *) return 2 ;; esac
-    [[ "$created" > "$2" ]]
+# fetch_run_facts <run-id> — print "<created_at> <run_attempt>", or fail when
+# GitHub gives no usable answer.
+fetch_run_facts() {
+    local facts
+    facts="$(gh api "repos/$REPO/actions/runs/$1" --jq '"\(.created_at) \(.run_attempt)"' 2>/dev/null | tr -d '\r')" || return 1
+    case "$facts" in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*Z\ [0-9]*) ;; *) return 1 ;; esac
+    printf '%s' "$facts"
+}
+
+# run_at_merge <run-id> <mergedAt> — what a late job of this run says about the
+# merge: 0 the run was created after it (the job did not exist), 1 created by
+# then and re-run since (the latest attempt decides), 2 no proof of a green: no
+# usable answer, or a first attempt, whose job was still unfinished.
+run_at_merge() {
+    local facts
+    facts="$(fetch_run_facts "$1")" || return 2
+    [[ ! "${facts% *}" > "$2" ]] || return 0
+    [ "${facts##* }" -gt 1 ] || return 2
+    return 1
 }
 
 # is_required_context <name> — is it in the branch-protection required set?
@@ -557,15 +653,76 @@ is_required_context() {
     return 1
 }
 
+# run_had_started <run-id> <mergedAt> — 0 when GitHub shows that a job of this
+# run which started after the merge had also run before it: the run was created
+# by then AND has been re-run since. On a first attempt the job's start time is
+# its first start. No answer is no proof. Cached: one run holds many contexts.
+# This reads the run, not the job: a job still queued at the merge whose run was
+# re-run later passes as one that had started.
+declare -A RUN_FACTS=()
+run_had_started() {
+    local facts
+    [ -n "$1" ] || return 1
+    if [ -z "${RUN_FACTS[$1]+x}" ]; then
+        facts="$(fetch_run_facts "$1")" || facts=""
+        RUN_FACTS[$1]="$facts"
+    fi
+    facts="${RUN_FACTS[$1]}"
+    [ -n "$facts" ] || return 1
+    [[ ! "${facts% *}" > "$2" ]] && [ "${facts##* }" -gt 1 ]
+}
+
+# set_present_at_merge <present-column> <mergedAt> <judged-names, one per line>
+# Sets PRESENT_AT_MERGE to the `|||`-joined context names that existed at the
+# merge. An entry `name<US>id,id` has no run that started by then: it counts only
+# if run_had_started proves one of those runs. Judged names (a detector asks
+# whether they are present) are always asked about. Other names are asked about
+# only while nothing else is present, to tell an empty rollup from one holding
+# more than post-merge jobs.
+set_present_at_merge() {
+    local rest="$1" merged="$2" judged=$'\n'"$3"$'\n' entry name id ids pass want
+    local -a late=()
+    PRESENT_AT_MERGE=""
+    while [ -n "$rest" ]; do
+        entry="${rest%%'|||'*}"
+        case "$rest" in *'|||'*) rest="${rest#*'|||'}" ;; *) rest="" ;; esac
+        name="${entry%%$'\x1f'*}"
+        # No judged name at all → no detector asks, so ask GitHub nothing.
+        if [ "$name" = "$entry" ] || [ -z "$3" ]; then
+            PRESENT_AT_MERGE="${PRESENT_AT_MERGE:+$PRESENT_AT_MERGE|||}$name"
+        else
+            late+=("$entry")
+        fi
+    done
+    for pass in judged other; do
+        for entry in ${late[@]+"${late[@]}"}; do
+            [ "$pass" = "judged" ] || [ -z "$PRESENT_AT_MERGE" ] || return 0
+            name="${entry%%$'\x1f'*}"
+            case "$judged" in *$'\n'"$name"$'\n'*) want="judged" ;; *) want="other" ;; esac
+            [ "$want" = "$pass" ] || continue
+            IFS=',' read -r -a ids <<<"${entry#*$'\x1f'}"
+            for id in ${ids[@]+"${ids[@]}"}; do
+                if run_had_started "$id" "$merged"; then
+                    PRESENT_AT_MERGE="${PRESENT_AT_MERGE:+$PRESENT_AT_MERGE|||}$name"
+                    break
+                fi
+            done
+        done
+    done
+}
+
 # resolve_red_checks <red-column> <mergedAt> — print the column's `|||`-joined
 # entries as `name, name`. An entry `name<US>chain` has a red latest run that
 # started after the merge. Walking the chain newest-first, a run whose workflow
 # run was created after the merge did not exist then and is skipped; the first
-# other run decides. A failed lookup keeps the red (an over-nudge, never a silent
-# drop). With no run left the check is post-merge only and is dropped, unless it
-# is required (merging before a required check exists is itself the escape, and
-# required-absent counts the late run as present) or the chain ends in `!`: no
-# Actions run had started by the merge, so CI may not have been created yet.
+# other run decides, and counts as green only if it has been re-run since (on a
+# first attempt its late start is its first, so it was unfinished at the merge).
+# A failed lookup keeps the red (an over-nudge, never a silent drop). With no
+# run left the check is post-merge only and is dropped, unless it is required
+# (merging before a required check exists is itself the escape, and
+# required-absent stays silent inside the grace window and for a context it
+# cannot date) or the chain ends in `!`: no Actions run had started by the
+# merge, so CI may not have been created yet.
 resolve_red_checks() {
     local rest="$1" merged="$2" out="" entry name tok toks verdict unbuilt rc
     while [ -n "$rest" ]; do
@@ -582,7 +739,7 @@ resolve_red_checks() {
                     "!") unbuilt=1; continue ;;
                 esac
                 rc=0
-                run_created_after "${tok%:*}" "$merged" || rc=$?
+                run_at_merge "${tok%:*}" "$merged" || rc=$?
                 case "$rc" in
                     0) ;;
                     1) verdict="${tok#*:}"; break ;;
@@ -615,7 +772,7 @@ resolve_red_checks() {
 # blind). schema=1: {"pr","mergeCommit","redChecks":[...],"overrideLabels":[...]}.
 SNAPSHOT_LEDGER="${SNAPSHOT_LEDGER:-docs/self-improvement/merge-snapshots.jsonl}"
 
-# snapshot_trigger <pr> <mergeCommit> — print the trigger derived from the most
+# snapshot_trigger <pr> <mergeCommit> [<plan-lock-green>] — print the trigger derived from the most
 # recent ledger line matching BOTH pr and mergeCommit (redChecks / overrideLabels
 # non-empty, or the gates verdict GATES_SKIPPED), or nothing if no such line
 # exists. A GATES_SKIPPED row is a trigger on its own: SKIP_MERGE_GATES bypassed
@@ -624,18 +781,26 @@ SNAPSHOT_LEDGER="${SNAPSHOT_LEDGER:-docs/self-improvement/merge-snapshots.jsonl}
 # verdict — GATES_PASSED, another canonical token (merge-snapshot-append.sh
 # header) or an unknown one — adds nothing and is never an error: the
 # redChecks / overrideLabels parts still decide (fail open on the verdict, as
-# the ledger writer is). Requires jq; degrades to "no entry" (empty output)
+# the ledger writer is). <plan-lock-green> = 1 is the caller's evidence that
+# `Plan-lock gate`, the only check plan-lock-out-of-band waives, was green: then a
+# GATES_PASSED row that does not name that check red waived nothing with the
+# label, and it is no trigger. redChecks alone is not enough, since a hand-run
+# append writes it empty and safe-admin-merge.sh omits a waived PENDING gate.
+# A BACKFILLED row (read after the merge, lossy) keeps the label. Requires jq; degrades to "no entry" (empty output)
 # when jq is absent so the live fallback still runs.
 snapshot_trigger() {
     local pr="$1" mc="$2"
     [ -f "$SNAPSHOT_LEDGER" ] || return 0
     command -v jq >/dev/null 2>&1 || return 0
-    jq -rj --argjson pr "$pr" --arg mc "$mc" '
+    jq -rj --argjson pr "$pr" --arg mc "$mc" --arg plGreen "${3:-0}" '
         select(.pr == $pr and .mergeCommit == $mc)
         | [ (if (.gates // "") == "GATES_SKIPPED"
              then "gates-skipped: merge-gate poll bypassed (SKIP_MERGE_GATES)" else empty end),
             (if (.redChecks | length) > 0 then "red-check: " + (.redChecks | join(", ")) else empty end),
-            (.overrideLabels[]? | "override: " + .) ]
+            ( ($plGreen == "1" and .gates == "GATES_PASSED" and ((.redChecks // []) | index("Plan-lock gate") | not)) as $planLockGreen
+              | .overrideLabels[]?
+              | select((. == "plan-lock-out-of-band" and $planLockGreen) | not)
+              | "override: " + .) ]
         | join("; ")
     ' "$SNAPSHOT_LEDGER" 2>/dev/null | tail -1 || true
 }
@@ -753,7 +918,7 @@ merged_commits="" # space-delimited set of mergeCommit oids seen this run (trigg
 #       pre-merge run may be cut off). A start time past mergedAt is not proof,
 #       since the rollup keeps only the LATEST attempt and a re-run of a
 #       pre-merge run starts late too. resolve_red_checks asks for the workflow
-#       run's created_at, which re-runs do not move.
+#       run's created_at, which re-runs do not move, and its run_attempt.
 # (postmortems.md 2026-06-09 PR #1046–#1072 over-report; #923 allow-list.)
 #
 # `gh pr list` has no mergedAt sort key, so over-fetch by its default
@@ -830,11 +995,19 @@ JQ_ROWS='"All checks green (block-on-any-red)" as $aggregate
             )
           | if $chain == "" then $n else $n + "\u001f" + $chain end
         ] | unique | join("|||") ),
-    ( [ ( (.statusCheckRollup // [])
-          | .[] )
-        | (if .__typename == "CheckRun" then (.name // "") else (.context // "") end)
-        | select(length > 0)
-      ] | unique | join("|||") ),
+    # Field 5: every context name. A name none of whose runs started by the merge
+    # carries its Actions run ids (name<US>id,id) for set_present_at_merge.
+    ( (.mergedAt // "") as $merged
+      | [ (.statusCheckRollup // [])[]
+          | { n: (if .__typename == "CheckRun" then (.name // "") else (.context // "") end),
+              late: ($merged != "" and .__typename == "CheckRun" and ((.startedAt // "") > $merged)),
+              id: ((.detailsUrl // "") | [ capture("/actions/runs/(?<id>[0-9]+)") | .id ] | .[0] // "") }
+          | select(.n | length > 0) ]
+      | group_by(.n)
+      | map(if all(.[]; .late)
+            then .[0].n + "\u001f" + ([ .[] | .id | select(length > 0) ] | unique | join(","))
+            else .[0].n end)
+      | join("|||") ),
     ( if ((.mergedAt // "") | length) == 0 then "1"
       elif (.mergedAt < "__CUTOFF__") then "1" else "0" end ),
     ( (__REQ_CTX__) as $reqNames
@@ -922,7 +1095,17 @@ while :; do
     _fetch_out="$(gh pr list --repo "$REPO" --base develop --state merged --limit "$_fetch_limit" \
             --json number,labels,mergedAt,mergeCommit,statusCheckRollup --jq "$JQ_ROWS" \
             2>"$_fetch_err_file")" || _fetch_rc=$?
-    [ "$_fetch_rc" -eq 0 ] && break
+    if [ "$_fetch_rc" -eq 0 ]; then
+        # A smaller --limit reads fewer of the newest-CREATED PRs, so a long-lived
+        # PR merged recently can drop out of the window without a trace (#2620,
+        # #2642, #2659). Say so: the result below covers less than usual.
+        if [ "$_fetch_limit" -lt "$FETCH_N" ]; then
+            _reduced="postmortem-owed: scanned a REDUCED window (newest $_fetch_limit PRs instead of $FETCH_N, after a GitHub error) — an older PR merged recently may be missed; re-run later"
+            # The SessionStart hook hands the session stdout only.
+            if [ "$MODE" = nudge ]; then echo "$_reduced"; else echo "$_reduced" >&2; fi
+        fi
+        break
+    fi
     _fetch_first_err="$(head -n 1 "$_fetch_err_file" 2>/dev/null | tr -d '\r' || true)"
     if [ "$_fetch_retries" -gt 0 ] && [ "$_fetch_limit" -gt 1 ] \
        && grep -qiE 'HTTP 5[0-9][0-9]|time[d ]*out' "$_fetch_err_file"; then
@@ -958,6 +1141,32 @@ if [ "$REQ_CTX_JSON" != "[]" ] && command -v jq >/dev/null 2>&1; then
         [ -n "$_rq" ] && REQ_NAMES+=("$_rq")
     done < <(printf '%s\n' "$REQ_CTX_JSON" | jq -r '.[]' 2>/dev/null || true)
 fi
+
+# Field 5 → the names that existed at the merge, before anything reads it: the
+# dating below, required-absent and absent-allowlisted all mean "was there at the
+# merge". JUDGED_NAMES are the names those ask about: today's required set, every
+# merge-time set in the ledger (an extra name costs a lookup, never a verdict)
+# and the expected-present set. Built once: nearly every row has a late entry.
+JUDGED_NAMES="$(
+    {
+        [ "${#REQ_NAMES[@]}" -eq 0 ] || printf '%s\n' "${REQ_NAMES[@]}"
+        if [ -f "$SNAPSHOT_LEDGER" ] && command -v jq >/dev/null 2>&1 && \
+           { [ -z "${POSTMORTEM_REQUIRED_CONTEXTS+x}" ] || [ -n "$req_ctx_raw" ]; }; then
+            jq -r '(.requiredContexts // [])[]' "$SNAPSHOT_LEDGER" 2>/dev/null || true
+        fi
+        [ -z "$exp_present_raw" ] || printf '%s\n' "$exp_present_raw"
+    } | tr -d '\r' | sed '/^$/d' | sort -u
+)"
+for _i in "${!ROWS[@]}"; do
+    _r="${ROWS[$_i]}"
+    _rest="${_r#*$'\t'}"; _rest="${_rest#*$'\t'}"; _rest="${_rest#*$'\t'}"; _rest="${_rest#*$'\t'}"
+    _present="${_rest%%$'\t'*}"
+    case "$_present" in *$'\x1f'*) ;; *) continue ;; esac
+    _head="${_r%"$_rest"}"; _tail="${_rest#*$'\t'}"
+    _merged="${_r%$'\t'*}"; _merged="${_merged##*$'\t'}"
+    set_present_at_merge "$_present" "$_merged" "$JUDGED_NAMES"
+    ROWS[_i]="$_head$PRESENT_AT_MERGE"$'\t'"$_tail"
+done
 
 # Earliest merge in the window at which each required context was OBSERVED
 # PRESENT. A context absent from a PR that merged BEFORE that date is not an
@@ -1069,6 +1278,14 @@ for row in "${ROWS[@]}"; do
         # the lossy live rollup. The override-label part still flags regardless (a
         # bypass owes a postmortem); the red-check part adds WHAT it bypassed.
         trigger="$(snapshot_trigger "$num" "$mergecommit")"
+        case "$trigger" in
+            *"override: plan-lock-out-of-band"*)
+                # The gate does not run on label events, so its live conclusion is
+                # evidence about the merge.
+                if [ "$(gate_conclusion "$num" '^Plan-lock gate$')" = "SUCCESS" ]; then
+                    trigger="$(snapshot_trigger "$num" "$mergecommit" 1)"
+                fi ;;
+        esac
     else
         # FALLBACK (documented degraded path): no ledger entry (un-instrumented /
         # pre-ledger merge) → derive from the live (curated) query, then drop moot
@@ -1084,7 +1301,14 @@ for row in "${ROWS[@]}"; do
                 esac
             done
         fi
-        [ -n "$trigger" ] && trigger="$(filter_moot_overrides "$num" "$trigger")"
+        case "$trigger" in
+            *"override: cr-out-of-band"*|*"red-check: "*"CR findings"*)
+                # Looked up here, not in the subshells below, so it is read once.
+                cr_ruling_at_merge "$num" "$merged_at"
+                trigger="$(cr_red_at_merge "$trigger")"
+                case "$CR_RULING" in SUCCESS|OVERRIDDEN) cr_state="" ;; esac ;;   # settled here
+        esac
+        [ -n "$trigger" ] && trigger="$(filter_moot_overrides "$num" "$trigger" "$merged_at")"
     fi
     # Broken-lane downgrade (bucket-lane-status-broken-sentinel-auditable, PR-3):
     # a block-scope lane whose harness is DEAD reports RED but is not a regression
@@ -1240,6 +1464,10 @@ for row in "${ROWS[@]}"; do
     # be live (some PR in the window carried the context, merged no later than
     # this one). A FAILURE trigger 1 already named is not repeated. Lossy in the
     # safe direction only: a post-merge re-run that greens the context hides it.
+    # The opposite re-run — the gate posting PENDING after the merge, when the
+    # labels come off — is settled by the status history (cr_ruling_at_merge): a
+    # head that was green at the merge owes nothing, and one the waiver greened
+    # owes for the waiver, which nothing else records once the label is gone.
     cr_part=""
     case "$cr_state" in
         SUCCESS|"") ;;
@@ -1253,7 +1481,17 @@ for row in "${ROWS[@]}"; do
     case "$trigger" in *"red-check: "*"CR findings"*) cr_part="" ;; esac
     if [ -n "$cr_part" ] && ! pr_has_cr_oob "$num" "$labels" "$mergecommit" \
        && ! pr_cr_review_exempt "$num"; then
-        trigger="${trigger:+$trigger; }$cr_part"
+        if [ "$cr_state" != "ABSENT" ]; then
+            cr_ruling_at_merge "$num" "$merged_at"
+            case "$CR_RULING" in
+                SUCCESS)    cr_part="" ;;
+                OVERRIDDEN) cr_part="override: cr-out-of-band (label removed after the merge)" ;;
+                ABSENT)     cr_part="cr-context-not-green: absent" ;;
+                UNKNOWN)    ;;   # unreadable: keep what the rollup said
+                *)          cr_part="cr-context-not-green: $CR_RULING" ;;
+            esac
+        fi
+        [ -n "$cr_part" ] && trigger="${trigger:+$trigger; }$cr_part"
     fi
     # De-noise: Core-cpp-scoped trigger(s) on a PR that touched no Core cpp = false
     # escape. A trigger carrying the cr-out-of-band part is dropped only when the
@@ -1262,14 +1500,12 @@ for row in "${ROWS[@]}"; do
     # irrelevant; #1948). Evidence source: a snapshot that names a bypassed-RED gate
     # carries a red-check part that already breaks the shape match above (kept), so
     # the triggers reaching this test are redChecks=[] snapshots and live fallbacks —
-    # for those, gate_conclusion's live rollup is the only per-context evidence.
-    # That rollup is re-run-lossy (the documented fallback caveat): a post-merge
-    # re-run stamping green can still over-drop, but a wedged-PENDING context that
-    # nobody re-ran now correctly KEEPS the trigger instead of vanishing.
+    # for those the head's status history, bounded to the merge, is the evidence
+    # (cr_waiver_is_moot). A green the waiver itself posted is not one.
     if [ -n "$trigger" ] && core_scoped_only_trigger "$trigger" && ! pr_touches_core_cpp "$num"; then
         case "$trigger" in
             *"override: cr-out-of-band"*)
-                [ "$(gate_conclusion "$num" 'CR findings')" = "SUCCESS" ] && continue ;;
+                cr_waiver_is_moot "$num" "$merged_at" && continue ;;
             *)
                 continue ;;
         esac

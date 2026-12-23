@@ -44,6 +44,15 @@
 
 set -euo pipefail
 
+# Checked before anything runs: a mistyped flag must never start the default action.
+usage="usage: bash agents/scripts/core/lock-staleness-sweep.sh"
+case "${1:-}" in
+    -h|--help) echo "$usage"; exit 0 ;;
+    "") ;;
+    *) echo "$usage" >&2; exit 2 ;;
+esac
+[ "$#" -le 1 ] || { echo "$usage" >&2; exit 2; }
+
 command -v gh >/dev/null 2>&1 || { echo "gh required" >&2; exit 2; }
 
 # REPO: the workflow sets it explicitly; in a local shell fall back to the repo

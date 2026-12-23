@@ -46,7 +46,7 @@ Run it at four points: **before the first behaviour edit** (confirm coverage, ch
 | **A. Headless CLI probe / unit test** | "Function X returns Y" / "Lua snippet outputs Z" | A doctest case (§ Unit rig), or `debug.lua_eval` / a new `debug.<feature>_test` returning JSON that bash asserts on (§ Pattern A) |
 | **B. Scenario + perf snapshot** | "Frame budget under N ms" / "Cache hit rate = 100% in steady state" | An `IScenario` subclass drives N frames and returns rows; bash asserts on row values (§ Pattern B) |
 | **C. Screenshot diff** | "Cell renders red text" / "Icon visible" | A screenshot-scenario PNG capture + sentinel-colour scan or golden diff (§ Pattern C) |
-| **D. Sanitizer build** | "No UAF on shutdown" / "No leak after N runs" | Run the scenario on a sanitizer build (ASan; UBSan only on a native-Clang lane); the exit code is the assertion (§ Pattern D) |
+| **D. Sanitizer build** | "No UAF on shutdown" / "No leak after N runs" | Run the scenario on a sanitizer build (ASan; UBSan only on a Clang preset, § Pattern D); the exit code is the assertion (§ Pattern D) |
 | **E. UI test engine** | "Drag column to position X" / "Type into editor and see autocomplete" / "Click menu item and observe state" | The ImGui Test Engine drives the real widget tree — clicks, typing and drags become recorded test cases (§ Bucket E). Nothing escapes automation here; it only costs more setup. |
 
 Every plan § Verification item maps to A, B, C, D or E. An item that fits no bucket marks a gap in the **test infrastructure**, not in the item: name the missing piece (e.g. "needs new CLI probe `debug.dock.layout_dump`", "needs a UI-engine harness for the dock layout") and file it as a **bucket-E follow-up** — never "manual forever". The same rule applies when drafting a plan: classify each Verification item into a bucket before coding; a step that is interactive today is bucket E with an explicit "wire the UI-engine test before or alongside the slice" follow-up.
@@ -118,6 +118,10 @@ Rules for pure-logic unit tests (doctest + CTest). The project's targets, test-l
 - **Append to the END of explicit test lists.** When the project lists test files by hand, add the new test and its production sources at the end of the relevant list, so parallel PRs that each add a test do not conflict; the merge order serialises them.
 - **Never link production-only adapter TUs into a unit-test target.** An adapter that implements a deps interface against the live application controller drags that controller's unresolved symbols into the test link. Test through the fake deps fixtures instead.
 - **Prefer pure units.** Lift the pure decision logic out of a heavy subsystem (a retry cap, a conflict-priority rule) into a free function or small header so it tests without the heavy dependency. A heavier surface (database, HTTP, UI state) is tested through the project's shared fixtures (in-memory or temp-file databases, fake deps, a loopback HTTP server), not skipped; widget interaction belongs in bucket E.
+- **Show that a new test can fail**, for a high-risk case (parser, security check, concurrency, data loss). Which way depends on what the task lets you edit:
+  - *Production code is in scope*: break the asserted branch, see the test go red, revert before the commit.
+  - *Production code is out of scope*: do not edit it. Say which assertion covers the branch and why it would fail, and report the check as deferred.
+  - *Changing the test's own input*: only when it does not remove the invariant that makes the case high-risk.
 - **A failing new test means one side is wrong.** Fix the assertion when your reading of the contract was wrong. When the production code is wrong, that is a bug with its own diagnosis and fix; never bend the assertion to match it.
 - **Build and run once, at the slice boundary**, after every test file and test-list edit is in place (`process-rules.md` § Cadence and verification). Run the full local suite before declaring a test-bearing slice done.
 
@@ -256,7 +260,7 @@ Then prove it: capture twice back-to-back and require the self-diff within toler
 
 ### Pattern D — Sanitizer build run
 
-For UAF / leak / heap-overflow checks at shutdown, run the scenario on a sanitizer build of the app; the exit code is the assertion. `cmake/Sanitizers.cmake` wires the flags and the host build doc lists the sanitizer presets. An MSVC or `clang-cl` ASan preset applies **ASan only**; undefined-behaviour checks (UBSan) need a native-Clang sanitizer lane — when that lane builds only the unit tests, cover the UB item with a doctest case (§ Unit rig) run there. Placeholders: `<asan>` and `<target>` from `project.config.json` `build.presets` / `build.targets`, `<exe>` from `build.exe_path`.
+For UAF / leak / heap-overflow checks at shutdown, run the scenario on a sanitizer build of the app; the exit code is the assertion. `cmake/Sanitizers.cmake` wires the flags and the host build doc lists the sanitizer presets. An MSVC preset applies **ASan only**; undefined-behaviour checks (UBSan) need a Clang preset, native or `clang-cl` where the host's wiring adds it (the header of `cmake/Sanitizers.cmake` says so). When the only such lane builds just the unit tests, cover the UB item with a doctest case (§ Unit rig) run there. Placeholders: `<asan>` and `<target>` from `project.config.json` `build.presets` / `build.targets`, `<exe>` from `build.exe_path`.
 
 ```bash
 cmake --preset <asan>

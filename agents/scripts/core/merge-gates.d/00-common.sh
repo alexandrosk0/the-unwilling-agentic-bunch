@@ -51,7 +51,7 @@ fi
 
 # ----------------------------------------------------------------------------
 # _mg_head_runs <owner> <repo> <head sha> — the head's workflow runs, first page,
-# one "id<TAB>status<TAB>conclusion<TAB>name" line per run. Non-zero on a probe
+# one "id<TAB>status<TAB>conclusion<TAB>name<TAB>check-suite id" line per run. Non-zero on a probe
 # failure.
 # _mg_active_run_count <those lines> — how many are queued or running, i.e. can
 # still create check runs on the head.
@@ -59,13 +59,62 @@ fi
 _mg_head_runs() {
     gh api "repos/$1/$2/actions/runs" \
         -X GET -f "head_sha=$3" -f per_page=100 \
-        --jq '.workflow_runs[] | [.id, .status, (.conclusion // ""), .name] | @tsv' 2>/dev/null
+        --jq '.workflow_runs[] | [.id, .status, (.conclusion // ""), .name, (.check_suite_id // "")] | @tsv' 2>/dev/null
 }
 
 _mg_active_run_count() {
     printf '%s\n' "$1" \
         | awk -F'\t' '$2=="queued" || $2=="in_progress" || $2=="waiting" || $2=="pending" || $2=="requested"' \
         | grep -c . || true
+}
+
+# _mg_head_suites <owner> <repo> <head sha> — the head's GitHub Actions check
+# suites, one "id<TAB>status<TAB>conclusion<TAB>check-run count<TAB>age in
+# seconds" line each. The rollup cannot stand in for this list: it collapses
+# runs by name and holds no entry at all for a suite with zero check runs.
+_mg_head_suites() {
+    gh api "repos/$1/$2/commits/$3/check-suites" \
+        -X GET -f per_page=100 --paginate \
+        --jq '.check_suites[] | select(.app.slug == "github-actions")
+              | [.id, .status, (.conclusion // ""), (.latest_check_runs_count // 0),
+                 ((now - (.created_at | fromdateiso8601)) | floor)] | @tsv' 2>/dev/null
+}
+
+# _mg_phantom_blockers <owner> <repo> <pr> <head sha> — name the check suites that
+# can hold mergeStateStatus at BLOCKED while every named check is green, with the
+# command that clears each. Two shapes:
+#   * a CANCELLED suite: a later attempt passed under the same check name (#2483),
+#     or the run was cancelled before any job started (#2402) -> re-run that run;
+#   * a suite still QUEUED with no check run 5+ minutes after its creation
+#     (#2401, #2408, #2412): GitHub refuses to cancel or re-run it -> new head.
+# Prints nothing when neither exists; a failed listing says so. Diagnostic only:
+# writes to stdout and always returns 0, so it can never change a verdict.
+_mg_phantom_blockers() {
+    local owner="$1" repo="$2" pr="$3" sha="$4" suites runs="" cancelled stuck
+    if ! suites=$(_mg_head_suites "$owner" "$repo" "$sha"); then
+        echo "WARN: could not list the head's check suites; a cancelled or never-started suite may be what holds BLOCKED. List them with: gh api repos/${owner}/${repo}/commits/${sha}/check-suites"
+        return 0
+    fi
+    cancelled=$(awk -F'\t' '$2 == "completed" && $3 == "cancelled" { print $1 "\t" $4 }' <<< "$suites")
+    stuck=$(awk -F'\t' '$2 == "queued" && $4 == 0 && $5 >= 300 { printf "%s%s", (n++ ? ", " : ""), $1 }' <<< "$suites")
+    if [ -n "$cancelled" ]; then
+        # The run list only translates suite ids to run ids and workflow names; a
+        # suite it does not cover still prints, with the lookup command.
+        runs=$(_mg_head_runs "$owner" "$repo" "$sha") || runs=""
+        echo "BLOCK: cancelled check suite(s) on head ${sha:0:8} that the check list does not show; GitHub still evaluates them. Re-run ONE at a time (concurrency cancels simultaneous re-runs). For a check that reads the PR body or title, edit the body instead (merge-gates.md § Duplicate check-name divergence):"
+        awk -F'\t' -v api="repos/${owner}/${repo}/actions/runs?check_suite_id=" '
+            NR == FNR { if ($5 != "") { run[$5] = $1; name[$5] = $4 } next }
+            $1 == "" { next }
+            {
+                note = ($2 == 0 ? "cancelled before any job started" : "cancelled")
+                if ($1 in run) print "  gh run rerun " run[$1] "   # " name[$1] " (suite " $1 ", " note ")"
+                else print "  suite " $1 " (" note "): find its run with gh api \"" api $1 "\""
+            }' <(printf '%s\n' "$runs") <(printf '%s\n' "$cancelled")
+    fi
+    if [ -n "$stuck" ]; then
+        echo "BLOCK: check suite(s) queued with no check run for over 5 minutes on head ${sha:0:8}: ${stuck}. GitHub can neither cancel nor re-run a run that never started; give the PR a new head: gh pr update-branch ${pr} (no effect when the branch is already up to date with its base; then only its next commit clears this)"
+    fi
+    return 0
 }
 
 # ----------------------------------------------------------------------------
