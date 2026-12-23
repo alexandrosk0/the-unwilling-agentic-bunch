@@ -23,6 +23,9 @@
 # session merged, so a row still waiting for its commit in another worktree on
 # this machine is not a hole.
 #
+# A row on the pushed rolling branch origin/chore/ledger-rows counts as saved too:
+# it waits there for the next batched ledger PR (ship-loops.md, PR batching).
+#
 # STRANDED ROWS: a row in a worktree's ledger that origin/<branch> lacks is not a
 # hole, but it is one `git worktree remove` or `reset --hard` away from being lost,
 # and a backfill records less than the original. Both --list and --nudge name each
@@ -90,6 +93,9 @@ case "${1:-}" in
 esac
 
 LEDGER_REL="docs/self-improvement/merge-snapshots.jsonl"
+# Rows wait on this pushed branch between ledger PRs (ship-loops.md § PR batching),
+# so a row there is saved: neither a hole nor stranded.
+ROLLING_REF="origin/chore/ledger-rows"
 
 # notice <msg> — advisory degrade line. stderr in every mode: a SessionStart
 # nudge must not print a "clean-looking" stdout block for a scan that never ran.
@@ -170,6 +176,7 @@ stranded_rows() {
     local base_raw base_rows wt only="${1:-}"
     local key='select(.pr != null) | "\(.pr)|\(.mergeCommit // "")"'
     base_raw="$(git show "origin/$BASE:$LEDGER_REL" 2>/dev/null | tr -d '\r')" || return 1
+    base_raw+=$'\n'"$(git show "$ROLLING_REF:$LEDGER_REL" 2>/dev/null | tr -d '\r')"
     base_rows="$(jq -rR "fromjson? | $key" <<< "$base_raw" 2>/dev/null | tr -d '\r')" || return 1
     while IFS= read -r wt; do
         wt="${wt%$'\r'}"
@@ -228,7 +235,7 @@ fi
 if [ "${#STRANDED[@]}" -gt 0 ]; then
     if [ "$MODE" = nudge ]; then
         echo "## === merge-snapshot rows not on $BASE (${#STRANDED[@]}) ==="
-        echo "Copy these rows into the next ledger commit before the worktree is removed or reset:"
+        echo "Copy these rows into your next PR or push them to chore/ledger-rows before the worktree is removed or reset:"
         print_stranded "  - "
     else
         print_stranded "stranded snapshot row: "
@@ -311,6 +318,7 @@ ledger_prs() {
     fi
     [ -f "$LEDGER_REL" ] && jq -r '.pr // empty' "$LEDGER_REL" 2>/dev/null
     git show "origin/$BASE:$LEDGER_REL" 2>/dev/null | jq -r '.pr // empty' 2>/dev/null
+    git show "$ROLLING_REF:$LEDGER_REL" 2>/dev/null | jq -r '.pr // empty' 2>/dev/null
     local wt
     while IFS= read -r wt; do
         wt="${wt#worktree }"

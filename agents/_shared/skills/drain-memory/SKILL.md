@@ -39,4 +39,4 @@ Memories are point-in-time. Before implementing or backlogging, check every cite
 ## Boundaries
 
 - Never commit the local memory dir into the repo; it is user-private.
-- One pure-docs PR per drain; do not bundle unrelated changes.
+- A drain is docs only. Put it in an open docs or backlog PR of yours when there is one, else open one PR for the whole drain ([`ship-loops.md`](../../../../docs/agent-rules/ship-loops.md) § PR batching).

@@ -283,6 +283,12 @@ backfill_merge_snapshot() {
         echo "[git-janitor] ledger row for PR #${PR_NUMBER} already present (merge actor wrote it) — no backfill needed."
         return 0
     fi
+    # A row pushed to the rolling ledger branch is saved too (ship-loops.md § PR batching).
+    if git -C "$PROJECT_ROOT" show "origin/chore/ledger-rows:docs/self-improvement/merge-snapshots.jsonl" 2>/dev/null \
+        | grep -F "\"pr\":${PR_NUMBER}," >/dev/null; then
+        echo "[git-janitor] ledger row for PR #${PR_NUMBER} already on chore/ledger-rows — no backfill needed."
+        return 0
+    fi
     view="$(gh pr view "$PR_NUMBER" --json mergeCommit,mergedAt,headRefOid,labels,statusCheckRollup 2>/dev/null || echo "")"
     mc="$(jq -r '.mergeCommit.oid // ""' <<<"$view" 2>/dev/null || echo "")"
     merged_at="$(jq -r '.mergedAt // ""' <<<"$view" 2>/dev/null || echo "")"
@@ -353,7 +359,7 @@ backfill_merge_snapshot() {
     if MERGE_SNAPSHOT_LEDGER="$ledger" SNAPSHOT_MERGED_AT="$merged_at" SNAPSHOT_APPROVAL="$approval" \
         bash "$jdir/merge-snapshot-append.sh" \
         "$PR_NUMBER" "$mc" "$head_sha" BACKFILLED "$red_csv" "$override_csv" git-janitor; then
-        echo "[git-janitor] ledger row BACKFILLED for PR #${PR_NUMBER} (redChecks: ${red_csv:-none}; overrides: ${override_csv:-none}). Commit it with your next develop-bound commit (chore(ledger) if nothing else is in flight)."
+        echo "[git-janitor] ledger row BACKFILLED for PR #${PR_NUMBER} (redChecks: ${red_csv:-none}; overrides: ${override_csv:-none}). Commit it with your next PR, or on the rolling chore/ledger-rows branch; never a PR of its own (ship-loops.md, PR batching)."
     else
         echo "[git-janitor] WARN — ledger backfill append failed; live fallback covers PR #${PR_NUMBER}." >&2
     fi

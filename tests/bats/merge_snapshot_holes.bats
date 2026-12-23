@@ -247,6 +247,38 @@ stranded_host() {
     [[ "$output" != *"PR #1 "* ]]
 }
 
+# rolling_row <row> — add that row to $HOST's origin/chore/ledger-rows only.
+rolling_row() {
+    git -C "$HOST" switch -qc rolling
+    echo "$1" >> "$HOST/docs/self-improvement/merge-snapshots.jsonl"
+    git -C "$HOST" commit -qam rolling
+    git -C "$HOST" update-ref refs/remotes/origin/chore/ledger-rows HEAD
+    git -C "$HOST" switch -q develop
+}
+
+@test "a row pushed to the rolling ledger branch is not stranded" {
+    stranded_host
+    printf '%s\n' '{"pr":1,"mergeCommit":"aaa1"}' '{"pr":2,"mergeCommit":"bbb2"}' > "$WT_LEDGER"
+    run bash "$SCRIPT" --stranded "$HOLES_DATA/wt"
+    [ "$status" -eq 3 ]
+    rolling_row '{"pr":2,"mergeCommit":"bbb2"}'
+    run bash "$SCRIPT" --stranded "$HOLES_DATA/wt"
+    [ "$status" -eq 0 ]
+}
+
+@test "a row only on the rolling ledger branch is not a hole" {
+    stranded_host
+    echo '[{"number":21,"merged_at":"2026-10-04T11:00:00Z","updated_at":"2026-10-04T11:00:05Z"},
+           {"number":22,"merged_at":"2026-10-04T11:00:00Z","updated_at":"2026-10-04T11:00:05Z"}]' > "$HOLES_DATA/page_1.json"
+    run bash "$SCRIPT" --list
+    [[ "$output" == *"hole: PR #21 "* ]]
+    rolling_row '{"pr":21,"mergeCommit":"ccc3"}'
+    run bash "$SCRIPT" --list
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"hole: PR #22 "* ]]
+    [[ "$output" != *"hole: PR #21 "* ]]
+}
+
 @test "one malformed row on develop does not hide the stranded ones" {
     stranded_host
     printf '%s\n' '{"pr":7,"bad' >> "$HOST/docs/self-improvement/merge-snapshots.jsonl"

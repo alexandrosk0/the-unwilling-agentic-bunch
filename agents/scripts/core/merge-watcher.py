@@ -3057,7 +3057,7 @@ def maybe_emit_agent_event(
 # _append_merge_snapshot writes each merged-PR audit row to the WORKING COPY of
 # docs/self-improvement/merge-snapshots.jsonl on whatever branch the shared tree
 # has checked out, leaving the rows UNCOMMITTED — they only reach develop via an
-# irregular manual `chore(ledger)` harvest. So a `git reset`/`checkout`/`clean` of
+# irregular manual harvest (`chore/ledger-rows`). So a `git reset`/`checkout`/`clean` of
 # that tree (which the concurrent-session rules actively encourage for a stale
 # shared tree) silently DESTROYS every un-harvested row.
 #

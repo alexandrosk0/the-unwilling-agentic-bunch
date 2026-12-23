@@ -109,7 +109,9 @@ case "$rc" in
 esac
 
 # P4: no open bump PR, and auto-bump is not mid-run (terminal and older than 20 min).
-open=$(gh pr list --repo "$host_slug" --head bot/agent-layer-bump --base develop --state open --json number --jq length)
+# Any branch counts: a session may have opened the bump by hand.
+open=$(gh pr list --repo "$host_slug" --base develop --state open --limit 200 --json title \
+       --jq '[.[] | select(.title | startswith("chore(agent-layer): bump"))] | length')
 [ "$open" = 0 ] || exit 0
 last=$(gh run list --repo "$layer_slug" --workflow auto-bump.yml --limit 1 --json status,createdAt \
        --jq 'if length == 0 then "" else .[0] | "\(.status) \(.createdAt)" end')
@@ -232,7 +234,7 @@ grep -qF "\"pr\":$N," "$ledger" || echo "no ledger row for #$N yet" >&2
 
 - `safe-merge.sh` printed `SNAPSHOT PENDING` (the merge was still queued): once `MERGED`, run the paste-ready `merge-snapshot-append.sh` line it printed, with `<mergeCommit>` / `<mergedAt>` filled from `gh pr view "$N" --json mergeCommit,mergedAt`. The helper is idempotent on `pr` + `mergeCommit`.
 - `safe-merge.sh` warned that the PR merged at a head other than the gated one: no row is written, and the merge is a gate escape. HALT, surface it, and run the `gate-escape-postmortem` skill.
-- A hole that survives anyway is backfilled by `git-janitor.sh --post-merge "$N"` (verdict `BACKFILLED`, actor `git-janitor`) while the merge is at most 6 h old, and is nudged at SessionStart by `merge-snapshot-holes.sh`. Never compose a row by hand hours later: a stale row is worse than a hole. Rows land uncommitted; commit them with the next develop-bound commit.
+- A hole that survives anyway is backfilled by `git-janitor.sh --post-merge "$N"` (verdict `BACKFILLED`, actor `git-janitor`) while the merge is at most 6 h old, and is nudged at SessionStart by `merge-snapshot-holes.sh`. Never compose a row by hand hours later: a stale row is worse than a hole. Rows land uncommitted; commit them with the next PR, or on the rolling `chore/ledger-rows` branch.
 
 ## Protected-branch guards
 
@@ -321,7 +323,7 @@ if [ -n "$wt" ]; then
     bash agents/scripts/core/merge-snapshot-holes.sh --stranded "$wt"; rows=$?
     case "$rows" in
         0) ;;
-        3) echo "UNSAVED SNAPSHOT ROWS in $wt — commit them to develop's ledger first; skip"; continue ;;
+        3) echo "UNSAVED SNAPSHOT ROWS in $wt — push them to chore/ledger-rows first; skip"; continue ;;
         *) echo "$wt may hold unsaved snapshot rows (exit $rows, reason above) — skip, surface to user"; continue ;;
     esac
     git -C "$MAIN_REPO" worktree remove "$wt"

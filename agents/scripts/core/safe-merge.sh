@@ -54,7 +54,7 @@
 # (exit 0 — the arm succeeded). Without this the default merge path wrote no
 # row at all (tooling/2026-08-19-safe-merge-arms-automerge-and-execs-away-
 # before-writing-a-snapshot-row). The row lands uncommitted in the working
-# copy; commit it with the next develop-bound commit. Its verdict is
+# copy; commit it with the next PR or on chore/ledger-rows. Its verdict is
 # GATES_PASSED for a gated pass and GATES_SKIPPED when SKIP_MERGE_GATES=true
 # bypassed the poll (git-janitor's "Skip gates and merge anyway"), so a skip
 # stays visible in the ledger after the merge.
@@ -578,7 +578,7 @@ await_merge_and_snapshot() {
     fi
     if SNAPSHOT_CR_STATE="$cr_state" SNAPSHOT_MERGED_AT="$merged_at" bash "$SCRIPT_DIR/merge-snapshot-append.sh" \
         "$pr" "$mc" "$head_sha" "$verdict" "$red_csv" "$override_csv" orchestrator-automerge; then
-        echo "Merge snapshot appended for PR #$pr (verdict ${verdict}; actor orchestrator-automerge; redChecks: ${red_csv:-none}; overrides: ${override_csv:-none}; CR: ${cr_state:-n/a}). Commit it with your next develop-bound commit (chore(ledger) if nothing else is in flight)."
+        echo "Merge snapshot appended for PR #$pr (verdict ${verdict}; actor orchestrator-automerge; redChecks: ${red_csv:-none}; overrides: ${override_csv:-none}; CR: ${cr_state:-n/a}). Commit it with your next PR, or on the rolling chore/ledger-rows branch; never a PR of its own (ship-loops.md, PR batching)."
     else
         echo "safe-merge: WARN — merge-snapshot-append failed; ledger row NOT written. Retry with:" >&2
         print_snapshot_paste "$pr" "$mc" "$head_sha" "$red_csv" "$override_csv" "$merged_at" "$cr_state" "$verdict" >&2

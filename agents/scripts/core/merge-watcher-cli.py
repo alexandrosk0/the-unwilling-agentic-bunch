@@ -566,7 +566,7 @@ def cmd_ledger_guard(args: argparse.Namespace) -> int:
     print(
         f"merge-watch ledger-guard: REFUSING — {rel} has UNCOMMITTED rows in "
         f"'{clone_path}':\n{porcelain}\n"
-        "Harvest them first (commit to a `chore(ledger)` PR) before any "
+        "Harvest them first (commit to the `chore/ledger-rows` branch) before any "
         "reset/checkout/clean, or they are lost.",
         file=sys.stderr,
     )
