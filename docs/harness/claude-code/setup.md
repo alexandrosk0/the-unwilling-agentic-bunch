@@ -88,6 +88,7 @@ On Windows the agent drives two shells with opposite strengths; using the wrong 
 `.claude/settings.json` wires these hook surfaces:
 
 - **SessionStart** — `agents/scripts/core/clear-session-context.sh` archives the prior session scratchpad.
+- **PreToolUse** (Bash / PowerShell / MCP `create_pull_request`) — `agents/scripts/core/pr-batch-guard.sh` refuses a PR that belongs in an open one ([`ship-loops.md`](../../agent-rules/ship-loops.md) § PR batching).
 - **PostToolUse** (Edit/Write) — `.claude/hooks/lint-cpp.sh` runs `clang-format`, `cppcheck`, `clang-tidy` on edited C++ files.
 - **PostToolUse** (Bash) — `.claude/hooks/autoregister-pr.sh` registers a newly-created PR (`gh pr create`) with smatchet-merge-watcher so the daemon owns it (gate-poll + auto-merge).
 - **SubagentStop** — `.claude/hooks/agent-token-log.py` appends per-agent token usage to `.claude/.agent-tokens.jsonl`.

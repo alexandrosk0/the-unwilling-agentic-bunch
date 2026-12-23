@@ -33,7 +33,7 @@ Any **write** fan-out (parallel editors mutating disjoint zones) is NOT default-
 ## The two boundaries (hard rules)
 
 1. **Write fan-out needs isolation + a lock check.** Two agents editing the same shared clone in parallel clobber each other. A workflow that mutates files gives each writer its own git worktree (`isolation: 'worktree'` per `agent()`) AND passes `bash agents/scripts/core/locks-show.sh` (plan-lock collision check, [`delegation.md`](delegation.md) § Orchestrator delegation packet) before dispatch. Default to read-only fan-out; write fan-out only with disjoint zones + worktree + lock pass.
-2. **The gated ship-loop tail stays orchestrator-owned.** Workflows are scoped to **diagnose / review / analyze** phases. `commit → push → open PR → gate-check → squash-merge → git-janitor cleanup` is sequential, determinism-critical, and **never** wrapped in a Workflow ([`ship-loops.md`](ship-loops.md)). A workflow produces findings; the orchestrator acts on them through the gated tail.
+2. **The gated ship-loop tail stays orchestrator-owned.** Workflows are scoped to **diagnose / review / analyze** phases. `commit → push → open PR → gate-check → squash-merge → git-janitor cleanup` is sequential, determinism-critical, and **never** wrapped in a Workflow ([`ship-loops.md`](ship-loops.md)). A workflow produces findings; the orchestrator acts on them through the gated tail. The same holds for a fleet of writing sessions: workers push branches, and the coordinator opens a few batch PRs ([`ship-loops.md`](ship-loops.md) § PR batching).
 
 ## Cost guardrails
 

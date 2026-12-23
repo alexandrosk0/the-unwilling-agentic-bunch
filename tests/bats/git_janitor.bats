@@ -250,6 +250,23 @@ _seed_lock() {
     [ "${output// /}" = "1" ]
 }
 
+@test "backfill: row waiting on the rolling ledger branch -> no duplicate" {
+    export MERGE_SNAPSHOT_LEDGER="$STUB_BIN/ledger.jsonl" PROJECT_ROOT="$WORKDIR" SMATCHET_PROJECT_ROOT_OVERRIDE=1
+    GH_PR_MERGED_JSON='{"mergeCommit":{"oid":"mcrb1"},"mergedAt":"'"$(date -u +%Y-%m-%dT%H:%M:%SZ)"'","headRefOid":"headrb1","labels":[],"statusCheckRollup":[]}'
+    export GH_PR_MERGED_JSON
+    git -C "$WORKDIR" switch -qc rolling
+    mkdir -p "$WORKDIR/docs/self-improvement"
+    echo '{"pr":4242,"mergeCommit":"mcrb1"}' > "$WORKDIR/docs/self-improvement/merge-snapshots.jsonl"
+    git -C "$WORKDIR" add docs
+    git -C "$WORKDIR" commit -qm rolling
+    git -C "$WORKDIR" update-ref refs/remotes/origin/chore/ledger-rows HEAD
+    git -C "$WORKDIR" switch -q develop
+    janitor --post-merge 4242
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"already on chore/ledger-rows"* ]]
+    [ ! -s "$MERGE_SNAPSHOT_LEDGER" ]
+}
+
 @test "backfill: a GATES_SKIPPED row is present too -> kept as written, never overwritten as BACKFILLED" {
     # A skip-gates merge records GATES_SKIPPED; the backfill reads the row's
     # presence only, so it neither duplicates nor relabels that trace.

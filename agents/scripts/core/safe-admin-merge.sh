@@ -159,7 +159,7 @@
 # cr-out-of-band waived a real CR block). Best-effort: a write failure is
 # logged, never fatal, and the live statusCheckRollup fallback covers the hole.
 # The row lands uncommitted in the working copy — commit it with the next
-# develop-bound commit (ship-loops.md § Append a merge-time gate-verdict snapshot).
+# PR or on chore/ledger-rows (ship-loops.md § Append a merge-time gate-verdict snapshot).
 #
 # Return codes:
 #   0 — guard passed; admin-merge performed (or dry-run printed); ledger
@@ -619,8 +619,8 @@ pr_coords() {
 # helper as a CLI (NOT sourced — it sets -e). NEVER fails the caller: the
 # snapshot is detection telemetry; a write failure is logged and the merge
 # stands. The appended row lands in the working copy — commit it with the
-# session's next develop-bound commit (a `chore(ledger)` commit if nothing else
-# is in flight), per ship-loops.md § Append a merge-time gate-verdict snapshot.
+# session's next PR, or on the rolling chore/ledger-rows branch when nothing else
+# is in flight, per ship-loops.md § Append a merge-time gate-verdict snapshot.
 # ----------------------------------------------------------------------------
 append_admin_merge_snapshot() {
     local pr="$1" view_json="$2" cr_waived_red="$3" proof_waived="${4:-}"
@@ -669,7 +669,7 @@ append_admin_merge_snapshot() {
 
     if SNAPSHOT_MERGED_AT="$merged_at" bash "$SCRIPT_DIR/merge-snapshot-append.sh" \
         "$pr" "$mc" "$head_sha" GATES_PASSED "$red_csv" "$override_csv" safe-admin-merge; then
-        echo "Merge snapshot appended (actor safe-admin-merge; redChecks: ${red_csv:-none}; overrides: ${override_csv:-none}). Commit it with your next develop-bound commit (chore(ledger) if nothing else is in flight)."
+        echo "Merge snapshot appended (actor safe-admin-merge; redChecks: ${red_csv:-none}; overrides: ${override_csv:-none}). Commit it with your next PR, or on the rolling chore/ledger-rows branch; never a PR of its own (ship-loops.md, PR batching)."
     else
         echo "safe-admin-merge: WARN — merge-snapshot-append failed; ledger row NOT written (live fallback covers this PR)" >&2
     fi
