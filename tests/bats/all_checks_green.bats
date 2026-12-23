@@ -540,7 +540,17 @@ PY
 # does with one event: `<head it evaluates> <concurrency group>`, or `skip`. Runs the
 # real `if:`, matrix and group expressions through a small evaluator.
 gha() {
-    python3 - "$WF" "$@" <<'PY'
+    gha_eval "$WF" "$@"
+}
+
+# waiver_step <pull_request event json> — `run` or `skip`: whether CR finding gate puts
+# the aggregate back to pending on that event.
+waiver_step() {
+    gha_eval "$(dirname "$WF")/cr-finding-gate.yml" pull_request "$1"
+}
+
+gha_eval() {
+    python3 - "$@" <<'PY'
 import json, re, sys
 import yaml
 wf = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
@@ -563,8 +573,11 @@ def ev(expr):
         else:
             out.append(" " if t.isspace() else t)
     return eval("(" + "".join(out) + ")", {"get": get, "cancelled": lambda: False, "fromJSON": json.loads,
-        "contains": lambda a, b: b in a, "format": lambda f, *a: f.format(*a)})
+        "contains": lambda a, b: b.lower() in a.lower() if isinstance(a, str) else b in a, "format": lambda f, *a: f.format(*a)})
 unwrap = lambda s: re.search(r"\$\{\{(.*)\}\}", s, re.S).group(1)
+if "cr-gate" in wf["jobs"]:
+    print("run" if ev(wf["jobs"]["cr-gate"]["steps"][0]["if"]) else "skip")
+    sys.exit()
 job = wf["jobs"]["evaluate"]
 if not ev(job["if"]):
     print("skip")
@@ -595,10 +608,49 @@ PY
     [ "$(gha check_run '{"action": "completed", "check_run": {"head_sha": "S", "app": {"slug": "cursor"}}}')" = "S all-checks-green-S" ]
     [ "$(gha check_run '{"action": "completed", "check_run": {"head_sha": "S", "app": {"slug": "github-actions"}}}')" = "skip" ]
     [ "$(gha status '{"state": "success", "sha": "S"}')" = "S all-checks-green-S" ]
-    [ "$(gha status '{"state": "pending", "sha": "S"}')" = "skip" ]
+    # A service that starts again after a green must put it back to pending.
+    [ "$(gha status '{"state": "pending", "sha": "S"}')" = "S all-checks-green-S" ]
     [ "$(host_wf_query 'acg["jobs"]["evaluate"]["steps"][-1]["env"]["ACG_SHA"]')" = '${{ matrix.sha }}' ]
     [ "$(host_wf_query 'acg["jobs"]["evaluate"]["steps"][-1]["env"]["ACG_DONE_RUN_ID"]')" = "\${{ github.event.action == 'completed' && github.event.workflow_run.id || '' }}" ]
     [ "$(host_wf_query 'acg["jobs"]["evaluate"]["steps"][-1]["env"]["ACG_DONE_RUN_CONCLUSION"]')" = '${{ github.event.workflow_run.conclusion }}' ]
+}
+
+@test "workflow wiring: a waiver taken back puts the aggregate to pending before the required CR finding gate can pass" {
+    host_wf
+    local l open='"pull_request": {"state": "open"}' gate='wf["cr-finding-gate.yml"]["jobs"]["cr-gate"]'
+    for l in tests-out-of-band perf-out-of-band intent-out-of-band plan-lock-out-of-band cr-out-of-band \
+             "cr-disposition:rate-limited" "plan-lock-disposition:docs only"; do
+        [ "$(waiver_step "{\"action\": \"unlabeled\", \"label\": {\"name\": \"$l\"}, $open}")" = run ]
+    done
+    # Those are all the waiver labels the evaluator reads.
+    [ "$(grep -oE '\. == "[a-z-]+-out-of-band"' "$ACG" | sort -u | wc -l)" -eq 5 ]
+    [ "$(waiver_step "{\"action\": \"edited\", \"changes\": {\"body\": {\"from\": \"x\\nCR-Disposition: capped\"}}, $open}")" = run ]
+    [ "$(waiver_step "{\"action\": \"edited\", \"changes\": {\"body\": {\"from\": \"text\"}}, $open}")" = skip ]
+    [ "$(waiver_step "{\"action\": \"unlabeled\", \"label\": {\"name\": \"bug\"}, $open}")" = skip ]
+    [ "$(waiver_step "{\"action\": \"labeled\", \"label\": {\"name\": \"cr-out-of-band\"}, $open}")" = skip ]
+    [ "$(waiver_step "{\"action\": \"synchronize\", $open}")" = skip ]
+    # Nothing would ever finish the check on a merged head.
+    [ "$(waiver_step '{"action": "unlabeled", "label": {"name": "cr-out-of-band"}, "pull_request": {"state": "closed"}}')" = skip ]
+    # The gate blocks while queued only if it is required, and only if no run is dropped.
+    jq -e '.branch_protection.required_contexts | index("CR finding gate")' "$(dirname "$WF")/../../project.config.json" >/dev/null
+    [ "$(host_wf_query "$gate[\"name\"]")" = "CR finding gate" ]
+    [ "$(host_wf_query "\"concurrency\" in $gate or \"concurrency\" in wf[\"cr-finding-gate.yml\"]")" = "False" ]
+    [ "$(host_wf_query "$gate[\"steps\"][0].get(\"continue-on-error\", False)")" = "False" ]
+    # The step itself, against a stub gh: right name, right head, taken over by the script.
+    host_wf_query "$gate[\"steps\"][0][\"run\"]" > "$BATS_TEST_TMPDIR/reset.sh"
+    run grep -F '${{' "$BATS_TEST_TMPDIR/reset.sh"
+    [ "$status" -eq 1 ]
+    [ "$(host_wf_query "$gate[\"steps\"][0][\"env\"][\"SELF\"]")" = "$SELF" ]
+    mkdir -p "$BATS_TEST_TMPDIR/bin"
+    printf '#!/usr/bin/env bash\n[ ! -e "$GH_FAIL" ] || exit 1\nprintf "%%s\\n" "$@" > "$GH_LOG"\n' > "$BATS_TEST_TMPDIR/bin/gh"
+    chmod +x "$BATS_TEST_TMPDIR/bin/gh"
+    export GH_LOG="$BATS_TEST_TMPDIR/gh.log" GH_FAIL="$BATS_TEST_TMPDIR/fail"
+    REPO=o/r SHA=abc SELF="$SELF" DETAILS_URL=u PATH="$BATS_TEST_TMPDIR/bin:$PATH" run bash "$BATS_TEST_TMPDIR/reset.sh"
+    [ "$status" -eq 0 ]
+    for l in "repos/o/r/check-runs" "name=$SELF" "head_sha=abc" "status=in_progress" "external_id=acg:reset"; do grep -qxF "$l" "$GH_LOG"; done
+    touch "$GH_FAIL"
+    REPO=o/r SHA=abc SELF="$SELF" DETAILS_URL=u PATH="$BATS_TEST_TMPDIR/bin:$PATH" run bash "$BATS_TEST_TMPDIR/reset.sh"
+    [ "$status" -ne 0 ]
 }
 
 @test "nothing waits: neither the script nor the workflow sleeps or loops on other checks" {
@@ -754,6 +806,9 @@ done
 if [ "$method" != GET ]; then
     [ ! -e "$STUB/write.fail" ] || { echo "stub gh: HTTP 403" >&2; exit 1; }
     app="$(cat "$STUB/app" 2>/dev/null || echo 15368)"
+    # GitHub stamps the end of a completed run.
+    jq --arg t "$(cat "$STUB/now" 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        'if .status == "completed" then .completed_at = $t else . end' "$input" > "$STUB/sent"; input="$STUB/sent"
     if [ "$method" = POST ]; then
         [ "$endpoint" = repos/o/r/check-runs ]
         id="$(jq '([.check_runs[].id] | max // 0) + 1' "$STUB/checks.json")"
@@ -776,7 +831,11 @@ case "$endpoint" in
         # The per-head read of --list-stuck: one file per head.
         sha="${endpoint#*/commits/}"; cat "$STUB/own.${sha%%/*}.json"; exit 0 ;;
     */check-runs\?filter=all*) kind=checks; field=.check_runs ;;
-    */status\?*) kind=status; field=.statuses ;;
+    */status\?*)
+        # --list-stuck reads one status file per head when there is one.
+        sha="${endpoint#*/commits/}"
+        if [ -e "$STUB/status.${sha%%/*}.json" ]; then cat "$STUB/status.${sha%%/*}.json"; exit 0; fi
+        kind=status; field=.statuses ;;
     */pulls\?state=open*) kind=prs; field=. ;;
     */issues/2286/comments\?since=*) kind=bugbot; field=. ;;
     *) echo "stub gh: unexpected endpoint $endpoint" >&2; exit 1 ;;
@@ -785,9 +844,13 @@ n=$(( $(cat "$STUB/$kind.count" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$STU
 if [ -e "$STUB/$kind.fail" ] || [ -e "$STUB/$kind.$n.fail" ]; then echo "stub gh: HTTP 502" >&2; exit 1; fi
 page="$(sed -n 's/.*[?&]page=\([0-9]*\).*/\1/p' <<<"$endpoint")"
 per="$(sed -n 's/.*[?&]per_page=\([0-9]*\).*/\1/p' <<<"$endpoint")"
-jq -c --argjson p "${page:-1}" --argjson n "${per:-30}" "$field |= .[((\$p - 1) * \$n):(\$p * \$n)]" "$STUB/$kind.json"
+src="$STUB/$kind.json"; [ ! -e "$STUB/$kind.$n.json" ] || src="$STUB/$kind.$n.json"
+jq -c --argjson p "${page:-1}" --argjson n "${per:-30}" "$field |= .[((\$p - 1) * \$n):(\$p * \$n)]" "$src"
 GH
     chmod +x "$STUB/bin/gh"
+    # A test sets the time in $STUB/now.
+    printf '#!/usr/bin/env bash\nif [ -e "$STUB/now" ]; then cat "$STUB/now"; else exec %s "$@"; fi\n' "$(command -v date)" > "$STUB/bin/date"
+    chmod +x "$STUB/bin/date"
     export STUB
     echo '{"workflow_runs": []}' > "$STUB/runs.json"
     pr_json 2286 "$HEAD_SHA" | jq -s . > "$STUB/prs.json"
@@ -883,6 +946,58 @@ writes() { cat "$STUB/writes" 2>/dev/null || true; }
     [ "$status" -eq 0 ]
     [[ "$output" == *"verdict unchanged"* ]]
     [ "$(writes | wc -l)" -eq 1 ]
+}
+
+@test "live: a green is withheld when a waiver changed during the evaluation" {
+    stub_gh; replay final "$GREEN_EDIT"; serve
+    local edit
+    for edit in '.[0].labels = []' '.[0].body = "edited"' '.[0].head.sha = "x"' '. = []'; do
+        rm -f "$STUB/prs.count" "$STUB/writes"; serve
+        pr_json 2286 "$HEAD_SHA" intent-out-of-band | jq -s . > "$STUB/prs.json"
+        jq "$edit" "$STUB/prs.json" > "$STUB/prs.2.json"
+        run_live
+        [ "$status" -eq 0 ]
+        [ "$(published)" = "in_progress/null" ]
+    done
+    # The same labels in another order are no change.
+    rm -f "$STUB/prs.count"; serve
+    pr_json 2286 "$HEAD_SHA" a b | jq -s . > "$STUB/prs.json"
+    jq '.[0].labels |= reverse' "$STUB/prs.json" > "$STUB/prs.2.json"
+    run_live
+    [ "$(published)" = "completed/success" ]
+    # A second read that fails is no proof either.
+    rm -f "$STUB/prs.count" "$STUB/prs.2.json"; serve
+    touch "$STUB/prs.2.fail" "$STUB/prs.3.fail" "$STUB/prs.4.fail"
+    run_live
+    [ "$status" -eq 2 ]
+    [ "$(published)" = "in_progress/null" ]
+}
+
+@test "live: the pending run a waiver reset left is taken over in place" {
+    stub_gh; replay final "$GREEN_EDIT | .check_runs += [{id: 999999999999, name: \"$SELF\", status: \"in_progress\", conclusion: null, external_id: \"acg:reset\", app: {id: 15368}, check_suite: {id: 1}}]"; serve
+    run_live
+    [ "$(writes)" = "PATCH 999999999999" ]
+    [ "$(published)" = "completed/success" ]
+}
+
+@test "live: a green finishes every unfinished run of ours, also when the newest verdict stands" {
+    # The waiver step posted between an evaluation's read and its write.
+    local two="(.check_runs += [{id: 999999999998, name: \"$SELF\", status: \"in_progress\", conclusion: null, external_id: \"acg:reset\", app: {id: 15368}, check_suite: {id: 1}},
+                                {id: 999999999999, name: \"$SELF\", status: \"in_progress\", conclusion: null, external_id: \"acg:pending:1\", app: {id: 15368}, check_suite: {id: 1}}])"
+    stub_gh; replay final "$GREEN_EDIT | $two"; serve
+    run_live
+    [ "$status" -eq 0 ]
+    [ "$(writes)" = $'PATCH 999999999998\nPATCH 999999999999' ]
+    jq -e --arg n "$SELF" '[.check_runs[] | select(.name == $n and .id >= 999999999998) | .conclusion] == ["success", "success"]' "$STUB/checks.json"
+    # The older one appears only after the newest was finished.
+    jq '.check_runs |= map(if .id == 999999999998 then .status = "in_progress" | .conclusion = null | .external_id = "acg:reset" else . end)' "$STUB/checks.json" > "$STUB/c" && mv "$STUB/c" "$STUB/checks.json"
+    run_live
+    [[ "$output" == *"verdict unchanged"* ]]
+    [ "$(writes | tail -n 1)" = "PATCH 999999999998" ]
+    # While the head is red they only add to the block.
+    replay final "$GREEN_EDIT | $two | setrun(\"Bucket-E UI tests (Mesa headless GL)\"; \"failure\")"; serve; rm -f "$STUB/writes"
+    run_live
+    [ "$(writes)" = "PATCH 999999999999" ]
 }
 
 @test "live: an aggregate run this script did not write is superseded, never edited" {
@@ -1034,7 +1149,8 @@ writes() { cat "$STUB/writes" 2>/dev/null || true; }
     stub_gh
     { pr_json 1 "$a"; pr_json 2 "$b"; pr_json 3 "$c"; pr_json 5 "$d"; pr_json 6 "$e"; pr_json 7 "$f"
       pr_json 4 "$HEAD_SHA" | jq '.base.ref = "release"'; } | jq -s . > "$STUB/prs.json"
-    own='{name: $n, status: "completed", completed_at: "2026-10-04T02:00:00Z"}'
+    echo '{"statuses": []}' > "$STUB/status.json"
+    own='{name: $n, status: "completed", conclusion: "success", completed_at: "2026-10-04T02:00:00Z"}'
     heads() { jq -n --arg n "$SELF" "{check_runs: $2}" > "$STUB/own.$1.json"; }
     heads "$a" '[]'
     heads "$b" "[$own + {id: 1}, {id: 2, name: \$n, status: \"in_progress\"}]"
@@ -1062,6 +1178,52 @@ writes() { cat "$STUB/writes" 2>/dev/null || true; }
     run_stuck
     [ "$output" = "[]" ]
     [ -z "$(writes)" ]
+}
+
+@test "list-stuck: a commit status that turned after the verdict is listed" {
+    local h i=0 want=() late=2026-10-04T02:01:00Z early=2026-10-04T01:59:00Z
+    stub_gh; : > "$STUB/prs.lines"
+    # head <listed yes|no> <own conclusion> <status state> <status time> [context]
+    head() {
+        i=$(( i + 1 )); h="$(printf '%040d' "$i")"
+        pr_json "$i" "$h" >> "$STUB/prs.lines"
+        jq -n --arg n "$SELF" --arg c "$2" '{check_runs: [{id: 9, name: $n, status: "completed", conclusion: $c, completed_at: "2026-10-04T02:00:00Z"}]}' > "$STUB/own.$h.json"
+        jq -n --arg s "$3" --arg t "$4" --arg c "${5:-ext}" '{statuses: [{id: 1, context: $c, state: $s, updated_at: $t}]}' > "$STUB/status.$h.json"
+        [ "$1" = no ] || want+=("$h")
+    }
+    head yes success failure "$late"
+    head yes success pending "$late"
+    head no  success success "$late"
+    head no  success failure "$early"
+    head no  success failure "$late" "ext (advisory)"
+    head yes failure success "$late"
+    head no  failure failure "$early"
+    # It landed after the reads (started_at) but before the write.
+    head yes success failure "$early"
+    jq '.check_runs[0].started_at = "2026-10-04T01:58:00Z"' "$STUB/own.$h.json" > "$STUB/o" && mv "$STUB/o" "$STUB/own.$h.json"
+    jq -s . "$STUB/prs.lines" > "$STUB/prs.json"
+    run_stuck
+    [ "$status" -eq 0 ]
+    [ "$(jq -r 'sort[]' <<<"$output")" = "$(printf '%s\n' "${want[@]}")" ]
+}
+
+@test "live: an unchanged verdict that a later result made look old is posted once more, then left alone" {
+    stub_gh; replay final "$GREEN_EDIT | setrun(\"Bucket-E UI tests (Mesa headless GL)\"; \"failure\")"; serve
+    ext() { jq --arg t "$1" '.statuses |= map(select(.context != "ext")) + [{id: 99, context: "ext", state: "success", created_at: $t, updated_at: $t}]' "$STUB/status.json" > "$STUB/s" && mv "$STUB/s" "$STUB/status.json"; }
+    ext 2026-10-04T23:00:00Z
+    echo 2026-10-05T00:00:00Z > "$STUB/now"
+    run_live
+    [ "$(published)" = "completed/failure" ]
+    ext 2026-10-05T01:00:00Z
+    # Same red, but the sweep would list this head every hour if its verdict stayed older.
+    echo 2026-10-05T02:00:00Z > "$STUB/now"
+    run_live
+    [ "$(writes | wc -l)" -eq 2 ]
+    # The time the reads began goes along: the sweep compares with it.
+    [ "$(jq -r --arg n "$SELF" '[.check_runs[] | select(.name == $n)] | sort_by(.id) | last | .started_at' "$STUB/checks.json")" = 2026-10-05T02:00:00Z ]
+    run_live
+    [[ "$output" == *"verdict unchanged"* ]]
+    [ "$(writes | wc -l)" -eq 2 ]
 }
 
 # ---------- usage-capped Bugbot (#2410) ----------

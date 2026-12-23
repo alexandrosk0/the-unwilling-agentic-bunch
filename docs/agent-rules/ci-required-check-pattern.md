@@ -139,6 +139,12 @@ finished workflow, and publishes the context as a check run on the PR head.
   wildcard, and an unlisted workflow that finishes last leaves the context pending
   until the scheduled sweep (`all-checks-green.sh --list-stuck`) re-evaluates it.
   `tests/bats/all_checks_green.bats` fails when the list and the workflows differ.
+- A published green stands until the next evaluation gets a runner. A change that takes
+  a waiver back (an `*-out-of-band` / `*-disposition` label removed, a disposition
+  edited out of the PR body) must block before that. Do it from a **required** job that
+  starts on those events (`CR finding gate`): queued, it already blocks, and its first
+  step publishes the context as pending. Do not queue a second job under the context's
+  own name: GitHub ranks same-name checks by suite, so its red could outlive the verdict.
 - `workflow_run` carries a write token: never check out or run the PR's code.
 - Declare the name in the workflow file as
   `# ci-required-context: api-reported <exact context name>`, so the parity gate can
