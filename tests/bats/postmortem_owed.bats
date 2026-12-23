@@ -1313,8 +1313,8 @@ JSON
 }
 
 @test "post-merge-only: merged before any run existed keeps a non-required red" {
-    # The runs were created late. required-absent counts the late required run
-    # as present, so this red is the only trace of the merge.
+    # The runs were created late. required-absent stays silent inside the grace
+    # window and for a context it cannot date, so keep the red itself.
     echo "2026-06-10T10:27:00Z" > "$PM_DATA/run_520.txt"
     prlist <<'JSON'
 [{"number":8216,"mergedAt":"2026-06-10T10:00:00Z","mergeCommit":{"oid":"p8216"},"labels":[],
