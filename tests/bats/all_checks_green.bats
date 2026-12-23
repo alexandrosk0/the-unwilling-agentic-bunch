@@ -1201,6 +1201,8 @@ writes() { cat "$STUB/writes" 2>/dev/null || true; }
     # It landed after the reads (started_at) but before the write.
     head yes success failure "$early"
     jq '.check_runs[0].started_at = "2026-10-04T01:58:00Z"' "$STUB/own.$h.json" > "$STUB/o" && mv "$STUB/o" "$STUB/own.$h.json"
+    # The same second as the start of the reads: it may not have been read.
+    head yes success failure 2026-10-04T02:00:00Z
     jq -s . "$STUB/prs.lines" > "$STUB/prs.json"
     run_stuck
     [ "$status" -eq 0 ]
