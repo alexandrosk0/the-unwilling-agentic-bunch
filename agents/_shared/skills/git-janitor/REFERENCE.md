@@ -330,6 +330,19 @@ git -C "$MAIN_REPO" branch -D "$b"
 git -C "$MAIN_REPO" push origin --delete "$b" 2>/dev/null || true      # only if it had an upstream
 ```
 
+On Windows an open handle can leave the directory on disk after git has unregistered the worktree, so `git worktree list` looks clean while the disk fills. List what is left, and delete a directory only after looking inside it:
+
+```bash
+git -C "$MAIN_REPO" worktree prune
+registered=$(git -C "$MAIN_REPO" worktree list --porcelain | sed -n 's/^worktree //p')
+for d in "$MAIN_REPO"/.claude/worktrees/*/; do
+    d=${d%/}; [ -d "$d" ] || continue
+    printf '%s\n' "$registered" | grep -qixF -- "$d" || echo "LEFTOVER $d ($(du -sh "$d" 2>/dev/null | cut -f1))"
+done
+```
+
+A leftover holds no git state, so nothing can prove its files were committed. Report each one with its size; `rm -rf` it only when it holds nothing but build output, or the user says so.
+
 A clean, confirmed-merged worktree is safe to remove inline; dirty or unconfirmed → skip and surface, never force. Finish with `git -C "$MAIN_REPO" fetch origin --prune` and the sweep table (name · class · action) in the report; protected branches appear as `kept: PROTECTED`.
 
 ## Bringing develop to latest

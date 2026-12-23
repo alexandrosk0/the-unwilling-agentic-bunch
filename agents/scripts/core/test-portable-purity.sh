@@ -73,7 +73,7 @@ import subprocess
 # Only GIT-TRACKED files — never generated artifacts (__pycache__/*.pyc, etc.)
 # that exist on a CI runner but aren't part of the canonical tree.
 tracked = subprocess.run(["git", "ls-files", "--", *PORTABLE],
-                         capture_output=True, text=True).stdout.split("\n")
+                         capture_output=True, encoding="utf-8", errors="replace").stdout.split("\n")
 hits = []
 for fp in tracked:
     if not fp or fp.endswith(".tmpl"):  # *.tmpl = project-specific templates

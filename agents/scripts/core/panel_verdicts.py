@@ -99,7 +99,7 @@ def git_root() -> Path:
     try:
         out = subprocess.run(
             ["git", "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, check=True,
+            capture_output=True, encoding="utf-8", errors="replace", check=True,
         ).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         fail("not inside a git work tree")

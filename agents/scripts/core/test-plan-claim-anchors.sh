@@ -765,7 +765,7 @@ else:
     scoped = added_lines("origin/develop...HEAD") | added_lines("HEAD")
     try:
         untracked = subprocess.run(["git", "ls-files", "--others", "--exclude-standard"],
-                                   capture_output=True, text=True, check=True).stdout.splitlines()  # splitlines, not split(): a path with a space is one file, not two tokens
+                                   capture_output=True, encoding="utf-8", errors="replace", check=True).stdout.splitlines()  # splitlines, not split(): a path with a space is one file, not two tokens
     except subprocess.CalledProcessError:
         untracked = []
 

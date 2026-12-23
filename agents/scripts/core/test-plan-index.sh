@@ -302,7 +302,7 @@ archive_dir, index_file, begin, end, mode = sys.argv[1:6]
 def _git_first_date_at(git_path):
     try:
         out = subprocess.run(["git", "log", "--follow", "--format=%ad", "--date=short", "--", git_path],
-                             capture_output=True, text=True, check=False).stdout.strip().splitlines()
+                             capture_output=True, encoding="utf-8", errors="replace", check=False).stdout.strip().splitlines()
         return out[-1] if out else ""
     except Exception:
         return ""
@@ -409,7 +409,7 @@ def _touched_plans():
                  ["diff", "--name-only", "HEAD"],
                  ["ls-files", "--others", "--exclude-standard"]):
         try:
-            out = subprocess.run(["git", *args], capture_output=True, text=True, check=True).stdout
+            out = subprocess.run(["git", *args], capture_output=True, encoding="utf-8", errors="replace", check=True).stdout
         except (subprocess.CalledProcessError, OSError):
             continue
         touched.update(p.strip() for p in out.splitlines() if p.strip())

@@ -8,7 +8,10 @@ versa) before they slip into the codebase.
 
 Invoked by .claude/hooks/lint-cpp.sh as: python lint-syntax-both.py <file>
 Exits 0 silently on success; exits 1 with diagnostics on stderr if either
-target fails to syntax-check the file.
+target fails to syntax-check the file. When a compile fails on toolchain noise
+alone (no VS Developer shell, a skewed PCH) it never reached first-party code,
+so nothing was checked: that prints one `[syntax-check INCONCLUSIVE: ...]` line
+and still exits 0, because the file itself is not known to be wrong.
 """
 from __future__ import annotations
 
@@ -162,6 +165,7 @@ def main() -> int:
     env = _ensure_toolchain_on_path(os.environ.copy())
 
     failures: list[tuple[str, str]] = []
+    unchecked: list[str] = []
     for entry in matches:
         cmd = entry["command"]
         # Strip output flags so syntax-only doesn't write object files.
@@ -185,7 +189,7 @@ def main() -> int:
             shell=True,
             cwd=entry["directory"],
             capture_output=True,
-            text=True,
+            encoding="utf-8", errors="replace",
             env=env,
         )
         if result.returncode != 0:
@@ -202,7 +206,14 @@ def main() -> int:
             ]
             if real_lines:
                 failures.append((target, "\n".join(real_lines)))
+            else:
+                unchecked.append(target)
 
+    if unchecked:
+        fix = ("configure the ninja-iter-clang preset, which needs no VS Developer shell"
+               if preset != "ninja-iter-clang" else "rebuild build/ninja-iter-clang")
+        sys.stderr.write(f"[syntax-check INCONCLUSIVE: {', '.join(unchecked)}] {src.name} was "
+                         f"not checked: the compile stopped before first-party code; {fix}.\n")
     if failures:
         for target, diag in failures:
             sys.stderr.write(f"[syntax-check FAIL: {target}]\n{diag}\n\n")
