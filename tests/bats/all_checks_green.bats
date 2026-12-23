@@ -665,6 +665,12 @@ PY
     replay final "$GREEN_EDIT | .workflow_runs = ${cut/\"C\"/\"cancelled\"} | .check_runs += [$job + {conclusion: \"success\"}]"
     run bash "$ACG" --fixture "$SNAP"
     [ "$status" -eq 1 ]
+    # Three runs, all cancelled: the middle one's green job must not hide the first one's.
+    local run3='{name: "Coverage gate (test-delta)", path: ".github/workflows/coverage-gate.yml", status: "completed", conclusion: "cancelled"}'
+    replay final "$GREEN_EDIT | .workflow_runs = [$run3 + {id: 1}, $run3 + {id: 2}, $run3 + {id: 3}] | .check_runs += [$job + {conclusion: \"cancelled\"},
+        $job + {id: 7, conclusion: \"success\", check_suite: {id: 8}, details_url: \"https://github.com/o/r/actions/runs/2/job/7\"}]"
+    run bash "$ACG" --fixture "$SNAP"
+    [ "$status" -eq 1 ]
     # Only a cancellation defers: a newer run that could not start is red.
     replay final "$GREEN_EDIT | .workflow_runs = ${twins/\"C\"/\"startup_failure\"} | .check_runs += [$job + {conclusion: \"success\"}]"
     run bash "$ACG" --fixture "$SNAP"

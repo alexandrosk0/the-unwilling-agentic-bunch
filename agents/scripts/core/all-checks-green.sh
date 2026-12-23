@@ -41,7 +41,7 @@
 #     does not parse, a run cancelled while it waited), so the newest run of a
 #     workflow is itself red when it concluded red and none of its jobs did. One
 #     exception: a cancelled run counts for nothing when another run of the same
-#     workflow succeeded, or has a red job, on the head. Two events in the same second can make a
+#     workflow succeeded, or failed with a red job, on the head. Two events in the same second can make a
 #     concurrency group cancel the NEWER run and keep the older, whose jobs decide;
 #   * advisory-name exemption — a check whose NAME contains "advisory" (any case)
 #     never blocks, unless it is itself a required context;
@@ -238,7 +238,7 @@ def acg_red_runs:
         | select($jobs | any(.r == $rid and .red) | not)
         | select((.conclusion == "cancelled"
                   and ($twins | any(.rid as $t | .conclusion as $c | $t != $rid
-                                    and ($jobs | any(.r == $t and (.red or $c == "success")))))) | not)
+                                    and ($jobs | any(.r == $t and ($c == "success" or (.red and $c != "cancelled"))))))) | not)
         | {kind: "run", name: "workflow run: \(.name // "?")", id: .id, cancelled: (.conclusion == "cancelled"), state: "fail",
            detail: "\(.conclusion) with no red job to show for it; re-run it: \(.html_url // "see the Actions tab")"});
 def acg_bugbot_queued:
