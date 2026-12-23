@@ -11,6 +11,9 @@
 # ----------------------------------------------------------------------------
 
 setup() {
+    # The host config's plan_locks.generated_paths must not leak in: no lock can hold a
+    # path listed there, so a test's locked file would stop colliding.
+    export LTC_GENERATED_OVERRIDE=""
     # Autonomous mode must not leak in either direction: a host whose config
     # turns it on would stamp merges and append grant rows to the REAL ledger.
     # Every <prefix>_AUTONOMY override, whatever the enclosing project's prefix.

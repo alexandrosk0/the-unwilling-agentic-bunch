@@ -11,6 +11,9 @@
 # ----------------------------------------------------------------------------
 
 setup() {
+    # The host config's plan_locks.generated_paths must not leak in: no lock can hold a
+    # path listed there, so a test's locked file would stop colliding.
+    export LTC_GENERATED_OVERRIDE=""
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     export REPO_ROOT
     SCRIPT="$REPO_ROOT/agents/scripts/core/safe-admin-merge.sh"
