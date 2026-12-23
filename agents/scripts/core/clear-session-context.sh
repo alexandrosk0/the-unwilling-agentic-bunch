@@ -16,7 +16,8 @@
 #
 # Cross-session recall: see agents/_shared/skills/scratchpad-recall/SKILL.md.
 #
-# Silent on success; never blocks the user.
+# Silent on success, except that the autonomy banner also goes to stdout when the
+# mode is on (that is how it reaches the session); never blocks the user.
 
 set -euo pipefail
 
@@ -142,7 +143,8 @@ server: ${P4_PORT:-unknown}
 
 Orchestrator MUST follow the P4-gated ship-loop per
 \`docs/agent-rules/ship-loops.md\` § P4-gated ship-loop. Ask the sub-variant
-question (small-change vs task-stream) before any slice subagent. Avoid
+question (small-change vs task-stream; with autonomy on, do not ask, use
+small-change) before any slice subagent. Avoid
 \`git worktree add\` — use \`agents/scripts/project/p4-task-stream.sh\` instead. This
 overrides prompt-driven mode inference even when the user mentions PR
 numbers or gh URLs.
@@ -156,7 +158,8 @@ P4EOF
 \`SMATCHET_AGENT_VCS=p4\` set, but \`p4 info\` failed. Follow
 \`docs/perforce/SETUP.md\` to bootstrap, OR fall back to default git ship-loop
 for this session (orchestrator MUST ask the user via \`AskUserQuestion\` —
-never silently downgrade).
+never silently downgrade; with autonomy on, do not ask: use the git ship-loop,
+log a \`pause\` grant, and say so in the first message and the final report).
 
 P4EOF
     fi
@@ -217,7 +220,8 @@ if [ "$_loop_mode" = "on" ]; then
 human-on-the-loop (action-biased). Commit / push / open-PR autonomously;
 resolve reversible forks with a default + surface them; pause only on the
 enumerated ship-loop exceptions (incl. (6) cannot-autonomously-validate /
-cost-unbounded — escalate). See \`AI_POLICY.md\` § Two loop modes.
+cost-unbounded — escalate). With the autonomy banner below on, those exceptions
+do not pause either. See \`AI_POLICY.md\` § Two loop modes.
 
 LOOPEOF
 else
@@ -229,6 +233,7 @@ human-in-the-loop (prerelease default). Execute ONLY within an approved plan;
 pause at each decision point the plan does not cover; do not improvise scope.
 Escalate (don't assume) on anything not autonomously validatable —
 ship-loop exception (6). See \`AI_POLICY.md\` § Two loop modes + § Escalate.
+With the autonomy banner below on, do not ask: park what the plan does not cover.
 
 LOOPEOF
 fi
@@ -246,7 +251,9 @@ comments); only the asking is removed. A rate-limited / usage-capped CR or Bugbo
 is an out-of-band condition, not a finding: apply the named `cr-out-of-band` /
 `bugbot-out-of-band` label and proceed. STILL halt + escalate on a real blocker
 (red required check, a genuine CR/Bugbot finding, an unresolved user comment) and
-on the standard ship-loop pause exceptions.
+on the standard ship-loop pause exceptions. With autonomy on, do not ask: trigger
+CR once and wait before waiving it (merge-gates.md playbook), and fix a real
+blocker and re-poll, or park and report it; it still blocks the merge.
 
 LOOPEOF
 fi
@@ -260,36 +267,49 @@ if [ -f "$LAYER_DIR/agents/scripts/core/autonomy-mode.sh" ]; then
         bash "$LAYER_DIR/agents/scripts/core/autonomy-mode.sh" status 2>/dev/null | tr -d '\r\n' || true)"
 fi
 if [ "$_autonomy" = "on" ]; then
-    cat >> "$SCRATCHPAD" <<'LOOPEOF' || true
-
-## === autonomy: on ===
-
-Autonomous mode (project.config.json § governance.autonomy / <env_prefix>_AUTONOMY).
-The project's per-action human approvals are GRANTED: override labels, the
-pre-push gate override, goldens, ship-loop pauses + work-item sign-offs,
-SKIP_MERGE_GATES, layer merges + pointer bumps, plan-lock overrides, PR comments
-+ issues, approvals relayed by a coordinator. Before each such action, LOG it:
-`bash "__AUTONOMY_SCRIPT__" grant <kind> <target> <reason>`
-(exit 0 = proceed; anything else = do not). NEVER granted (ask the user):
-branch-protection changes, admin-merge past a red check, discarding another
-session's work, force-push. Harness permission prompts are not project
-approvals — this mode cannot answer them. See docs/agent-rules/autonomy-mode.md.
-
-LOOPEOF
-    # The grant command names the resolved layer path (agent-layer/ in a host
-    # mount, the checkout root standalone), relative to the project dir.
-    # Both sides go through `pwd` so a C:\ vs /c/ spelling (Windows) cannot
-    # defeat the prefix strip; the banner quotes the path for spaces.
+    # The banner names the resolved layer path (agent-layer/ in a host mount, the
+    # checkout root standalone), relative to the project dir. Both sides go through
+    # `pwd` so a C:\ vs /c/ spelling (Windows) cannot defeat the prefix strip; the
+    # banner quotes the path for spaces.
     _am_proj="$(cd "$PROJECT_DIR" 2>/dev/null && pwd)" || _am_proj="$PROJECT_DIR"
     _am_rel="$LAYER_DIR/agents/scripts/core/autonomy-mode.sh"
     case "$_am_rel" in "$_am_proj"/*) _am_rel="${_am_rel#"$_am_proj"/}" ;; esac
     _am_esc="$(printf '%s' "$_am_rel" | sed 's/[\\&|]/\\&/g')"
-    _am_tmp="$SCRATCHPAD.autonomy.$$"
-    if sed "s|__AUTONOMY_SCRIPT__|$_am_esc|" "$SCRATCHPAD" > "$_am_tmp" 2>/dev/null; then
-        mv -f "$_am_tmp" "$SCRATCHPAD" 2>/dev/null || rm -f "$_am_tmp"
-    else
-        rm -f "$_am_tmp"
-    fi
+    _am_doc="${_am_esc%agents/scripts/core/autonomy-mode.sh}docs/agent-rules/autonomy-mode.md"
+    _autonomy_banner() {
+        sed -e "s|__AUTONOMY_SCRIPT__|$_am_esc|" -e "s|__AUTONOMY_DOC__|$_am_doc|" <<'LOOPEOF'
+
+## === autonomy: on ===
+
+Autonomous mode (project.config.json § governance.autonomy / <env_prefix>_AUTONOMY).
+DO NOT ASK THE USER: no AskUserQuestion, no turn ending on a question or offer.
+Where a project rule or skill says ask / confirm / pause / wait for sign-off:
+take the recommended, most reversible option, log it, continue, and list it under
+"Decisions taken" in the final report. What you may not or cannot do is PARKED:
+leave it undone, finish the rest, state it once. A direct user instruction wins.
+The project's per-action human approvals are GRANTED: override labels, the
+pre-push gate override, goldens, ship-loop pauses + work-item sign-offs,
+SKIP_MERGE_GATES (poller code 5 only, all gates hand-checked), layer merges +
+pointer bumps, plan-lock overrides, PR comments + issues. Before each such action, LOG it:
+`bash "__AUTONOMY_SCRIPT__" grant <kind> <target> <reason>`
+(exit 0 = proceed; anything else = do not). NEVER granted (park and report):
+branch-protection changes, admin-merge past a red check, discarding another
+session's work, force-push. Also park any destructive, irreversible or
+external-service action the request does not name and no grant kind covers.
+Harness permission prompts are not project approvals: this mode cannot answer them, and a refusal is final (do not work
+around it). Read the defaults per stop before the first decision:
+`__AUTONOMY_DOC__` § With the mode on.
+
+LOOPEOF
+        # The plan limit must reach the session too, not only the scratchpad.
+        [ "$_loop_mode" = "on" ] || printf '%s\n\n' \
+            'loop-mode is "in": stay inside the approved plan; park any decision or work it does not cover.'
+    }
+    _autonomy_banner >> "$SCRATCHPAD" || true
+    # SessionStart stdout is what the harness adds to the session's context. The
+    # scratchpad is only a file, shared by every session with this project dir, so
+    # print the banner itself and never read it back from there.
+    _autonomy_banner || true
 fi
 
 exit 0

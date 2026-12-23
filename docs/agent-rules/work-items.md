@@ -114,6 +114,12 @@ effort switches before drafting, or delegates the draft to `architect`.
    gate's *outcome*, not a precondition for it — it unlocks the next **phase** (implementation, then
    close); the next stage meanwhile builds on the prior settled artifacts.
 
+**Autonomous mode** ([`autonomy-mode.md`](autonomy-mode.md)): the agent asks nothing. It answers its
+own clarifying questions from the goal, the ledgers and the code, and records them as assumptions in
+`1-specification.md`; the review panel takes the place of user iteration. The gate clears on a
+resolved panel round with no open blocking finding plus a logged `pause` grant naming the item and
+the gate. Record it as that grant, never as a user sign-off.
+
 **Spike unproven assumptions before designing on them.** When an artifact would hinge on an unproven
 engine/feasibility assumption, prove it with a throwaway spike **before** writing the design around
 it — don't design on paper around untested behavior. Optional and trigger-gated, scaled to the risk;
@@ -138,7 +144,8 @@ Each file **records only problems**: issues found, each with its disposition (fi
   plan *together*: does the plan fulfill the spec end-to-end; did design/plan **drift** from the
   spec's intent or from each other; is the plan actually buildable in its stated order; did a
   downstream cascade introduce a contradiction. It does **not** re-open decisions already settled.
-  Performed by a **multi-model panel** plus the user's sign-off; **scaled to the item** (a line for a
+  Performed by a **multi-model panel** plus the user's sign-off (autonomous mode: the logged grant of
+  [The cycle](#the-cycle)); **scaled to the item** (a line for a
   trivial one; a real pass for a substantial one). Findings cascade **downstream** per
   [Handling changes](#handling-changes). Each panel leg runs the
   [`pre-implementation-review`](../../agents/_shared/skills/pre-implementation-review/SKILL.md) skill.
@@ -181,7 +188,8 @@ post-implementation review.)
 These two sign-off points — pre-implementation and post-implementation — are the only places the
 ship-loop pauses **for user sign-off** inside an open work item; everything between them runs
 autonomously, with the global pause exceptions (destructive ops, escalate-don't-assume, …) still in
-force ([ship-loops.md](ship-loops.md) exception 7).
+force ([ship-loops.md](ship-loops.md) exception 7). In autonomous mode neither point pauses: the
+logged grant of [The cycle](#the-cycle) takes the place of the user's sign-off in both.
 
 ## Handling changes
 
@@ -198,7 +206,8 @@ sanction), changes a **spec acceptance criterion**, or **reverses a prior item's
 that level — a compile/type/include fix, local naming, an added guard, the mechanics of an assertion
 — it's **absorbed inline** and just noted (review/commit), no round trip. When the agent can't tell
 which side a change is on, a one-line *"this changes decision X — re-evaluate or absorb?"* beats
-both a needless cascade and silent drift. The point is to refresh a verdict that's gone stale: if a
+both a needless cascade and silent drift (autonomous mode: do not ask, treat it as re-evaluate and
+re-run the affected review). The point is to refresh a verdict that's gone stale: if a
 change makes an approved/reviewed claim false, that sign-off is void; if it's below the level the
 artifacts reasoned about, it isn't.
 

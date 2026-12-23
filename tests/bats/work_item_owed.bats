@@ -45,10 +45,10 @@ mkitem() {
     [[ "$output" == *"08-inflight — next: resolve the pre-implementation review"* ]]
 }
 
-@test "pre-gate resolution present: next is user sign-off, then implementation" {
+@test "pre-gate resolution present: next is sign-off, then implementation" {
     mkitem 09-gated 3-plan.md 4-review-1-claude-opus.md 4-resolution-1-claude-opus.md
     run bash "$SCRIPT" --list
-    [[ "$output" == *"09-gated — next: user sign-off on the pre gate, then implementation"* ]]
+    [[ "$output" == *"09-gated — next: sign-off on the pre gate (user; autonomous mode: a logged pause grant), then implementation"* ]]
 }
 
 @test "post-review resolution present: next is retro + close" {

@@ -124,7 +124,7 @@ When all four hold: **propose only**. Open the PR `auto-bump.yml` would open (br
 
 ## Merge-gate return codes
 
-The executable form of SKILL.md § Merge-gate return codes; keep the two in lockstep. `ask_user_question` is the shell shim from `merge-gates-prompt.sh`; in a live session ask with `AskUserQuestion` using the same option strings.
+The executable form of SKILL.md § Merge-gate return codes; keep the two in lockstep. `ask_user_question` is the shell shim from `merge-gates-prompt.sh`; in a live session ask with `AskUserQuestion` using the same option strings. In autonomous mode skip this block's prompts and follow the *Autonomous mode* column in [`merge-gates.md`](../../../../docs/agent-rules/merge-gates.md) (**Halt prompts**).
 ```bash
 gate_skip=false
 if [ "${SKIP_MERGE_GATES:-false}" != "true" ]; then
@@ -388,7 +388,7 @@ for f in $SCENARIO_GLOB; do                      # e.g. <src>/Commands/Scenarios
 done
 ```
 
-Surface every match in one combined `AskUserQuestion` (per orphan: `keep` / `archive to docs/reference/<name>.md` / `delete the .cpp + its registry line`). Default `keep`. Carry the three counts verbatim so the user can audit.
+Surface every match in one combined `AskUserQuestion` (per orphan: `keep` / `archive to docs/reference/<name>.md` / `delete the .cpp + its registry line`). Default `keep`. Carry the three counts verbatim so the user can audit. In autonomous mode do not ask: keep all, and list them with their counts in the report.
 
 ## Regression gate
 

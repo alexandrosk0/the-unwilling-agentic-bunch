@@ -35,12 +35,12 @@ These are non-negotiable stops; the bash that enforces the mechanical ones is in
 - **Force-push to `develop` / `main`** — never, even with `--force-with-lease`. A merge that needs public history rewritten goes back to the user.
 - **Revert a merged PR** — never. A regression that slipped through is flagged and the pass stops; the user authors the revert.
 - **Delete a protected or load-bearing branch** — never, even with no open PR and nothing unmerged. Some branches are runtime infrastructure (an asset-host branch the product pushes to, or one that mirrors a tarball fetched at configure time); deleting one breaks live behaviour and can red-wall the build. Before any local or remote branch delete, two guards run and a hit on either refuses: (1) `vcs.protected_branches` in `project.config.json`, (2) the code-reference net (the branch name appears in committed source). The branch literal lives only in `project.config.json`.
-- **Squash-merge a PR carrying unvalidated visual commits** — never. Intermediate commits on a draft PR can be visual iterations still awaiting a verdict ([`ship-loops.md`](../../../../docs/agent-rules/ship-loops.md) § Exceptions, the visual-validation exception). Confirm the user approved the latest visual state; the user-comment gate covers it when the user commented, otherwise ask.
+- **Squash-merge a PR carrying unvalidated visual commits** — never. Intermediate commits on a draft PR can be visual iterations still awaiting a verdict ([`ship-loops.md`](../../../../docs/agent-rules/ship-loops.md) § Exceptions, the visual-validation exception). Confirm the user approved the latest visual state; the user-comment gate covers it when the user commented, otherwise ask. In autonomous mode ([`autonomy-mode.md`](../../../../docs/agent-rules/autonomy-mode.md)) do not ask: inspect captures of the latest state, log a `pause` grant and list the change as *not checked by a human*; with no capture, leave the PR open and park it.
 - **Push directly to `develop`** — never, except § FF-clean docs-batch exception. Everything else lands by PR + squash-merge.
 - **Act on a rewritten layer history** — never. When the backstop bump proposer (REFERENCE.md § Backstop bump proposer) finds the host's pinned layer commit is not an ancestor of the layer's `develop`, HALT and surface it.
 - **One invocation cleans one repo.** The layer repo's PRs and branches are a second pass run against the layer repo, never a cross-repo delete from this one.
 - **Skip the regression gate** — never, even for a docs-only batch, except under the FF-clean exception (which substitutes `test-all.sh`). A broken `develop` blocks all future work.
-- **Merge without authorisation** — a user request to merge the open PRs (or a standing `governance.auto_merge: on`, "merge when green", a watcher entry with `authorized: true`) authorises those PRs. Report every other PR; do not merge it ([`merge-gates.md`](../../../../docs/agent-rules/merge-gates.md), **Auto-`gh pr ready` + merge**).
+- **Merge without authorisation** — a user request to merge the open PRs (or a standing `governance.auto_merge: on`, autonomous mode, "merge when green", a watcher entry with `authorized: true`) authorises those PRs. With autonomous mode on, a standing grant covers only PRs this session owns or the request names. Report every other PR; do not merge it ([`merge-gates.md`](../../../../docs/agent-rules/merge-gates.md), **Auto-`gh pr ready` + merge**).
 
 ## FF-clean docs-batch exception (the decision)
 
@@ -57,13 +57,13 @@ Why narrow: behaviour-changing code stays under PR review, and only the friction
 
 ## Pre-flight
 
-Before any mutation run REFERENCE.md § Path resolution, § Pre-flight (worktree list, fetch + prune, uncommitted-state audit, unmerged-branch audit, open-PR list, `ORCH_USER`, source the poller) and § Pre-flight cross-checks (worktree bookkeeping, detached-HEAD salvage tag, lock-staleness sweep, and on a two-repo host the backstop bump proposer). With more than one worktree, confirm which one is in scope; do not guess. When the cleanup must move HEAD in a tree where another live session is registered (`process-rules.md` § Git/p4 discipline, **Concurrent interactive sessions**), run the pass from your own worktree, or stop and ask.
+Before any mutation run REFERENCE.md § Path resolution, § Pre-flight (worktree list, fetch + prune, uncommitted-state audit, unmerged-branch audit, open-PR list, `ORCH_USER`, source the poller) and § Pre-flight cross-checks (worktree bookkeeping, detached-HEAD salvage tag, lock-staleness sweep, and on a two-repo host the backstop bump proposer). With more than one worktree, confirm which one is in scope; do not guess. When the cleanup must move HEAD in a tree where another live session is registered (`process-rules.md` § Git/p4 discipline, **Concurrent interactive sessions**), run the pass from your own worktree, or stop and ask. In autonomous mode do not ask: the scope is what the request names plus this session's own worktree and PRs ([`autonomy-mode.md`](../../../../docs/agent-rules/autonomy-mode.md)); run from your own worktree, and park what would need a sibling's.
 
 ## Cleanup loop
 
 For each authorised open PR targeting `develop`, in **dependency order** (oldest unmerged first; when two PRs touch the same file, the older merges first):
 
-1. **Verify merge state** with REFERENCE.md § Poll-until-stable. Require `MERGEABLE` + `CLEAN`; `CONFLICTING` → halt (the user resolves). `UNKNOWN` is transient, but `UNKNOWN` sustained for 20 s is itself halt-worthy (repo migration, rate limit, replication outage).
+1. **Verify merge state** with REFERENCE.md § Poll-until-stable. Require `MERGEABLE` + `CLEAN`; `CONFLICTING` → halt (the user resolves); in autonomous mode, merge `origin/develop` into the branch of a PR this session owns, resolve and re-poll, and skip and report another session's PR. `UNKNOWN` is transient, but `UNKNOWN` sustained for 20 s is itself halt-worthy (repo migration, rate limit, replication outage).
 2. **Best-effort draft → ready** (`gh_pr_ready_idempotent`) so a review bot that skips drafts reviews the PR. Non-blocking; the poll retries the flip. Return code 6 (unknown failure) → surface the error, do not merge.
 3. **Run the merge gates** unless `SKIP_MERGE_GATES=true` was set at session start: `MERGE_GATES_FLIP_READY=true poll_merge_gates`, then map the return code with the table below. Never fall through to a merge on an unexpected code.
 4. **Merge through `safe-merge.sh`** (REFERENCE.md § Merge and ledger row). It re-runs the full gate poll, arms `gh pr merge --squash --auto` bound to the gated head, waits for the merge and appends the merge-snapshot row (actor `orchestrator-automerge`); the janitor then waits for `MERGED` on a bounded budget and HALTs when it does not come. Never a bare `gh pr merge --auto` and never a direct REST `PUT …/merge`: both skip the review-bot, user-comment and Bugbot gates. Confirm the ledger row exists before moving on.
@@ -83,7 +83,7 @@ Then the regression gate.
 
 ### Merge-gate return codes (step 3)
 
-The options mirror the **Halt prompts (per return code)** table in [`merge-gates.md`](../../../../docs/agent-rules/merge-gates.md) row for row; ask with `AskUserQuestion`.
+The options mirror the **Halt prompts (per return code)** table in [`merge-gates.md`](../../../../docs/agent-rules/merge-gates.md) row for row; ask with `AskUserQuestion`. In autonomous mode do not ask: apply that table's *Autonomous mode* column and the limits below it.
 
 | rc | Meaning | Options |
 |---|---|---|
@@ -97,7 +97,7 @@ The options mirror the **Halt prompts (per return code)** table in [`merge-gates
 | 8 | Required run cancelled while pending | Rerun the named run(s) (`gh run rerun <id>` from the BLOCK output), then re-poll · Abandon — **no skip**, same reason as 7; a check fed by the PR body or title needs the body edited instead |
 | other | Unexpected | HALT |
 
-The user chooses a skip; the janitor never picks it on its own, also not under `governance.auto_merge: on`. A skip logs `WARN: user skipped gates: code=<rc>`, runs `safe-merge.sh` with `SKIP_MERGE_GATES=true` scoped to that one PR, and is listed in § Mutations applied. A skip bypasses only the poller: GitHub auto-merge still waits on a red or pending branch-protection required check, so the bounded wait HALTs there — surface it to the user (`safe-admin-merge.sh` only for a stale-BLOCKED PR whose checks are all green). The ledger row `safe-merge.sh` writes for a skipped PR records the verdict `GATES_SKIPPED`, never `GATES_PASSED`, so the skip stays visible in the ledger after the merge (and after GitHub strips the labels) and `postmortem-owed.sh` flags it as a gate-escape candidate; name it in § Mutations applied too. Executable form: REFERENCE.md § Merge-gate return codes.
+The user chooses a skip; the janitor never picks it on its own, also not under `governance.auto_merge: on`; in autonomous mode it may skip only where that table's *Autonomous mode* column allows it, never past a red or missing check or an untriaged finding, with the `merge-gates-skip` grant `safe-merge.sh` writes in place of the WARN line. A user-chosen skip logs `WARN: user skipped gates: code=<rc>`, runs `safe-merge.sh` with `SKIP_MERGE_GATES=true` scoped to that one PR, and is listed in § Mutations applied. A skip bypasses only the poller: GitHub auto-merge still waits on a red or pending branch-protection required check, so the bounded wait HALTs there — surface it to the user (`safe-admin-merge.sh` only for a stale-BLOCKED PR whose checks are all green). The ledger row `safe-merge.sh` writes for a skipped PR records the verdict `GATES_SKIPPED`, never `GATES_PASSED`, so the skip stays visible in the ledger after the merge (and after GitHub strips the labels) and `postmortem-owed.sh` flags it as a gate-escape candidate; name it in § Mutations applied too. Executable form: REFERENCE.md § Merge-gate return codes.
 
 ## Regression gate
 
@@ -105,7 +105,7 @@ After all merges and the sweep, before declaring done: build every target in `bu
 
 ## Dry-run mode
 
-When the request says `DRY RUN`: run the pre-flight and the audits, print every intended mutation verbatim (the `safe-merge.sh` calls, branch deletes, plan-revision text, backlog edits, the bump PR), apply none, and mark the report `[DRY RUN — no changes applied]`. Enter dry-run automatically when the batch holds 3 or more PRs, when any PR touches the project's code globs or build files, or when the dependency order is not obvious; the user then says "go" for the real run.
+When the request says `DRY RUN`: run the pre-flight and the audits, print every intended mutation verbatim (the `safe-merge.sh` calls, branch deletes, plan-revision text, backlog edits, the bump PR), apply none, and mark the report `[DRY RUN — no changes applied]`. Enter dry-run automatically when the batch holds 3 or more PRs, when any PR touches the project's code globs or build files, or when the dependency order is not obvious; the user then says "go" for the real run. In autonomous mode ([`autonomy-mode.md`](../../../../docs/agent-rules/autonomy-mode.md)) an automatic dry-run does not wait: print the plan, log one `pause` grant for the batch, then do the real run in the same turn. Only a request that itself says `DRY RUN` stays a dry run.
 
 ## Report contract
 

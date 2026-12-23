@@ -98,7 +98,9 @@ def check(ceiling: int, spent: int, blocking: bool) -> int:
         "(project.config.json § governance.session_token_ceiling). "
         "Per AI_POLICY.md § Cost control: pause before further delegation and "
         "confirm budget with the human (AskUserQuestion), or raise/disable the "
-        "ceiling deliberately."
+        "ceiling deliberately. In autonomous mode do not ask: log a `pause` grant, "
+        "start no new fan-out, finish with bounded spawns and report the spend; "
+        "an agent never raises the ceiling itself."
     )
     return 1 if blocking else 0
 

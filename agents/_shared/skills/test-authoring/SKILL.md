@@ -79,7 +79,7 @@ Characterization tests stay after the change ships: they are the regression net 
 
 ### Golden-image bootstrap pause
 
-Every checked-in reference artefact a gate diffs against (`tests/golden/<scenario>.png`, a JSON snapshot, a deterministic byte stream) ships under [`golden-image-approval.md`](../../../../docs/agent-rules/golden-image-approval.md): build → hand the file and the launched app to the user → **wait for an explicit approve-golden verdict before `git add`**. The pause holds in both loop modes; a golden captured while a bug is live certifies that bug forever. That doc also says where the committed bytes must come from. Prefer dual-capture-no-golden (§ Pattern C) whenever both states are produced at runtime.
+Every checked-in reference artefact a gate diffs against (`tests/golden/<scenario>.png`, a JSON snapshot, a deterministic byte stream) ships under [`golden-image-approval.md`](../../../../docs/agent-rules/golden-image-approval.md): build → hand the file and the launched app to the user → **wait for an explicit approve-golden verdict before `git add`**. The pause holds in both loop modes; in autonomous mode a golden from the CI bootstrap job needs no human verdict, but look at every PNG first, refuse any that shows the bug under test, and log a `golden` grant ([`autonomy-mode.md`](../../../../docs/agent-rules/autonomy-mode.md) § Granted). A golden captured while a bug is live certifies that bug forever. That doc also says where the committed bytes must come from. Prefer dual-capture-no-golden (§ Pattern C) whenever both states are produced at runtime.
 
 ### Report mapping
 

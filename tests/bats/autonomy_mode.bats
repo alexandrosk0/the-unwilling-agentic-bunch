@@ -338,3 +338,31 @@ STUB
     run grep -q 'autonomy: on' "$TMP/proj/.session-context.md"
     [ "$status" -ne 0 ]
 }
+
+# ---------- the banner reaches the session ----------
+
+@test "SessionStart stdout carries the do-not-ask banner when on, nothing when off" {
+    mkdir -p "$TMP/proj"
+    cp "$TMP/on.json" "$TMP/proj/project.config.json"
+    run bash -c 'CLAUDE_SESSION_ID=t CLAUDE_PROJECT_DIR="$TMP/proj" bash "$REPO_ROOT/agents/scripts/core/clear-session-context.sh" </dev/null 2>/dev/null'
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"=== autonomy: on ==="* ]]
+    [[ "$output" == *"DO NOT ASK THE USER"* ]]
+    [[ "$output" != *"__AUTONOMY_"* ]]
+    cp "$TMP/off.json" "$TMP/proj/project.config.json"
+    run bash -c 'CLAUDE_SESSION_ID=t CLAUDE_PROJECT_DIR="$TMP/proj" bash "$REPO_ROOT/agents/scripts/core/clear-session-context.sh" </dev/null 2>/dev/null'
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+}
+
+@test "SessionStart stdout carries the plan limit only when loop_mode is in" {
+    mkdir -p "$TMP/proj"
+    unset SMATCHET_LOOP_MODE
+    for lm in in on; do
+        printf '{"governance":{"autonomy":"on","loop_mode":"%s"}}' "$lm" > "$TMP/proj/project.config.json"
+        CLAUDE_SESSION_ID=t CLAUDE_PROJECT_DIR="$TMP/proj" bash "$REPO_ROOT/agents/scripts/core/clear-session-context.sh" </dev/null > "$TMP/out.$lm" 2>/dev/null
+    done
+    grep -q "stay inside the approved plan" "$TMP/out.in"
+    run grep -c "stay inside the approved plan" "$TMP/out.on"
+    [ "$output" = "0" ]
+}
