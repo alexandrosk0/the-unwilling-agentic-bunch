@@ -81,7 +81,11 @@
 #   * first blocking red -> exit 1 at once (fail fast), except when every red is a
 #     cancelled check run: a concurrency-cancelled run's newer twin can register
 #     seconds later, so that exact set gets one ACG_SETTLE_SECONDS re-poll, and
-#     is red only if it is still the newest afterwards;
+#     is red only if it is still the newest afterwards. It is not judged at all
+#     while a check of a NEWER suite is pending: the twin of a job behind `needs:`
+#     registers only once that job's predecessor got a runner, hours later on a
+#     backed-up queue. A cancelled job with nothing newer pending (its own
+#     timeout-minutes reads as cancelled too) goes red after the one re-poll;
 #   * all terminal + green -> re-poll after ACG_SETTLE_SECONDS (default 60) and
 #     pass only if the check set is unchanged (late checks: a dependent job, the
 #     code-scanning result check, a label-triggered re-run);
@@ -205,7 +209,7 @@ def acg_runs($self):
         | $g[-1] + {staleTwin: ((($g[-1].conclusion // "") == "cancelled")
                                 and ($g[0:-1] | any((.check_suite.id // 0) != ($g[-1].check_suite.id // 0)
                                                     and (.conclusion // "") != "cancelled")))})
-  | map({kind: "check", name: (.name // ""), id: (.id // 0), cancelled: ((.conclusion // "") == "cancelled"), started: (.started_at // ""),
+  | map({kind: "check", name: (.name // ""), id: (.id // 0), cancelled: ((.conclusion // "") == "cancelled"), suite: (.check_suite.id // 0), started: (.started_at // ""),
          state: (if (.status // "") != "completed" then "pending"
                  elif ((.conclusion // "") | IN("failure", "timed_out", "cancelled", "action_required", "startup_failure")) then "fail"
                  else "pass" end),
@@ -276,6 +280,9 @@ acg_labels as $labels
    exempt: [$all[] | select(.state != "pass" and exempt) | show],
    cancel_grace_fp: (if ($failing | length) > 0 and ($failing | all(.cancelled == true))
                      then ([$failing[] | "\(.name)|\(.id)"] | sort | join("\n")) else "" end),
+   cancel_wait: (($failing | length) > 0
+                 and ($failing | all(.cancelled == true
+                                     and (.suite as $s | $pending | any((.suite // 0) > $s))))),
    total: ($all | length),
    fingerprint: ([$all[] | "\(.kind)|\(.name)|\(.id)|\(.detail)"] | sort | join("\n"))}
 '
@@ -726,17 +733,23 @@ while :; do
             # A run its workflow's concurrency group cancelled always has a newer run behind
             # it, whose check runs can appear seconds later. When every red is a cancelled
             # check, give that exact set one settle interval to be superseded; the same set
-            # still newest after it is a real red.
-            cfp="$(jq -r .cancel_grace_fp <<<"$v")"
-            if [ -n "$cfp" ] && [ "$cfp" != "$cancel_grace_fp" ] && [ "$(date +%s)" -lt "$DEADLINE" ]; then
-                cancel_grace_fp="$cfp"
-                echo "all-checks-green: poll $poll (+${elapsed}s) — only cancelled check(s) are red: $(jq -r '.failing | join("; ")' <<<"$v"); re-polling in ${SETTLE}s in case a newer run of the same workflow has not registered yet."
-                nap "$SETTLE"
-                continue
+            # still newest after it is a real red. Not judged while a newer suite has a check
+            # pending: the twin may sit behind it (`needs:`), and there is time to find out.
+            if [ "$(jq -r .cancel_wait <<<"$v")" = true ]; then
+                cancel_grace_fp=""
+                echo "all-checks-green: poll $poll (+${elapsed}s) — cancelled, may still be replaced by a newer run: $(jq -r '.failing | join("; ")' <<<"$v")."
+            else
+                cfp="$(jq -r .cancel_grace_fp <<<"$v")"
+                if [ -n "$cfp" ] && [ "$cfp" != "$cancel_grace_fp" ] && [ "$(date +%s)" -lt "$DEADLINE" ]; then
+                    cancel_grace_fp="$cfp"
+                    echo "all-checks-green: poll $poll (+${elapsed}s) — only cancelled check(s) are red: $(jq -r '.failing | join("; ")' <<<"$v"); re-polling in ${SETTLE}s in case a newer run of the same workflow has not registered yet."
+                    nap "$SETTLE"
+                    continue
+                fi
+                report "$v"
+                echo "::error title=All checks green — blocking red::$(jq -r '.failing | join("; ")' <<<"$v")"
+                exit 1
             fi
-            report "$v"
-            echo "::error title=All checks green — blocking red::$(jq -r '.failing | join("; ")' <<<"$v")"
-            exit 1
             ;;
         success)
             fp="$(jq -r .fingerprint <<<"$v")"
@@ -763,7 +776,7 @@ while :; do
     echo "all-checks-green: poll $poll (+${elapsed}s) — waiting on: $(jq -r '(.pending + [.absent[] | "\(.) (not reported)"]) | .[0:6] | join("; ")' <<<"$v")$(jq -r 'if ((.pending | length) + (.absent | length)) > 6 then " …" else "" end' <<<"$v")"
     if [ "$(date +%s)" -ge "$DEADLINE" ]; then
         report "$v"
-        echo "::error title=All checks green — timed out::still pending after ${MAX_WAIT}s — a timeout is red (fail-closed). Re-run the job once the pending checks finish."
+        echo "::error title=All checks green — timed out::still pending after ${MAX_WAIT}s — a timeout is red (fail-closed). Re-run the job once the pending checks finish.$(jq -r 'if (.failing | length) > 0 then " Red already: " + (.failing | join("; ")) else "" end' <<<"$v")"
         exit 1
     fi
     poll_wait

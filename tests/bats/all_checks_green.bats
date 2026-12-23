@@ -578,6 +578,8 @@ serve() {
     esac
 }
 
+serve_status_from_final() { replay final "$GREEN_EDIT"; serve status; }
+
 serve_pr() { # <head-sha> [state]
     jq -n --arg h "$1" --arg s "${2:-open}" '{head: {sha: $h}, state: $s, labels: [], body: ""}' > "$STUB/pr.json"
 }
@@ -727,6 +729,87 @@ run_from_host() {
     [ "$(cat "$STUB/runs.count")" -eq 2 ]
     grep -qx 7 "$STUB/sleeps"
     [[ "$output" == *"::error title=All checks green — blocking red::TSan Linux subset (Clang) (cancelled)"* ]]
+}
+
+TSAN_CANCELLED='setrun("TSan Linux subset (Clang)"; "cancelled")'
+PILLAR_QUEUED='.check_runs |= map(if .name == "Pillar 2 scanner" then .status = "queued" | .conclusion = null | .check_suite.id = 999999999998 else . end)'
+PILLAR_QUEUED_OLD='.check_runs |= map(if .name == "Pillar 2 scanner" then .status = "queued" | .conclusion = null | .check_suite.id = 1 else . end)'
+
+@test "live: a cancelled run is not judged while a newer suite is pending, and its late twin supersedes it" {
+    # Smatchet#2831: three hours of runner queue sat between the cancelled perf run and the newer
+    # run's job, which registers only after its `needs:` predecessor ran.
+    stub_gh; serve_pr "$HEAD_SHA"; serve_status_from_final
+    replay final "$GREEN_EDIT | $TSAN_CANCELLED | $PILLAR_QUEUED"
+    serve runs.1; serve runs.2; serve runs.3
+    replay final "$GREEN_EDIT | $TSAN_CANCELLED
+                  | .check_runs += [{name: \"TSan Linux subset (Clang)\", status: \"completed\", conclusion: \"success\",
+                                     id: 999999999999, check_suite: {id: 999999999999}}]"
+    serve runs
+    run_live
+    echo "$output"
+    [ "$status" -eq 0 ]
+    [ "$(grep -c 'may still be replaced by a newer run: TSan Linux subset (Clang) (cancelled)' <<<"$output")" -eq 3 ]
+}
+
+@test "live: a cancelled run nothing replaced is red once the pending checks are done" {
+    stub_gh; serve_pr "$HEAD_SHA"; serve_status_from_final
+    replay final "$GREEN_EDIT | $TSAN_CANCELLED | $PILLAR_QUEUED"
+    serve runs.1; serve runs.2
+    replay final "$GREEN_EDIT | $TSAN_CANCELLED"
+    serve runs
+    run_live
+    echo "$output"
+    [ "$status" -eq 1 ]
+    [ "$(cat "$STUB/runs.count")" -eq 4 ]
+    [[ "$output" == *"::error title=All checks green — blocking red::TSan Linux subset (Clang) (cancelled)"* ]]
+}
+
+@test "live: waiting for a cancelled run's replacement ends red at the budget" {
+    stub_gh; fake_clock; serve_pr "$HEAD_SHA"; serve_status_from_final
+    replay final "$GREEN_EDIT | $TSAN_CANCELLED | $PILLAR_QUEUED"
+    serve runs
+    run_live ACG_SLEEP_BIN="$STUB/bin/sleeplog" ACG_MAX_WAIT_SECONDS=300
+    echo "$output"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Red already: TSan Linux subset (Clang) (cancelled)"* ]]
+    [[ "$output" == *"RED         TSan Linux subset (Clang) (cancelled)"* ]]
+}
+
+@test "live: with three runs of one check, the cancelled middle one waits for the newest" {
+    # Run 1 finished, run 2 was cancelled by run 3, whose job has not registered yet.
+    stub_gh; serve_pr "$HEAD_SHA"; serve_status_from_final
+    MIDDLE='.check_runs += [{name: "TSan Linux subset (Clang)", status: "completed", conclusion: "cancelled",
+                             id: 999999999990, check_suite: {id: 999999999990}}]'
+    replay final "$GREEN_EDIT | $PILLAR_QUEUED | $MIDDLE"
+    serve runs.1; serve runs.2; serve runs.3
+    replay final "$GREEN_EDIT | $MIDDLE | .check_runs += [{name: \"TSan Linux subset (Clang)\", status: \"completed\",
+                  conclusion: \"success\", id: 999999999999, check_suite: {id: 999999999999}}]"
+    serve runs
+    run_live
+    echo "$output"
+    [ "$status" -eq 0 ]
+}
+
+@test "live: a cancelled run with nothing newer pending is red after one grace re-poll" {
+    # A job killed by its own timeout-minutes also concludes cancelled; no replacement is coming.
+    stub_gh; fake_clock; serve_pr "$HEAD_SHA"; serve_status_from_final
+    replay final "$GREEN_EDIT | $TSAN_CANCELLED | $PILLAR_QUEUED_OLD"
+    serve runs
+    run_live ACG_SLEEP_BIN="$STUB/bin/sleeplog" ACG_MAX_WAIT_SECONDS=900
+    echo "$output"
+    [ "$status" -eq 1 ]
+    [ "$(cat "$STUB/runs.count")" -eq 2 ]
+    [[ "$output" == *"blocking red::TSan Linux subset (Clang) (cancelled)"* ]]
+}
+
+@test "live: a wait after the grace re-poll earns a new grace once nothing newer is pending" {
+    stub_gh; fake_clock; serve_pr "$HEAD_SHA"; serve_status_from_final
+    replay final "$GREEN_EDIT | $TSAN_CANCELLED"; serve runs.1; serve runs
+    replay final "$GREEN_EDIT | $TSAN_CANCELLED | $PILLAR_QUEUED"; serve runs.2
+    run_live ACG_SLEEP_BIN="$STUB/bin/sleeplog" ACG_MAX_WAIT_SECONDS=900
+    echo "$output"
+    [ "$status" -eq 1 ]
+    [ "$(cat "$STUB/runs.count")" -eq 4 ]
 }
 
 @test "live: a cancelled red next to any other red still fails fast" {
