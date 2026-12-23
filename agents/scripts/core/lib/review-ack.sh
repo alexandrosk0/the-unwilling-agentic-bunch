@@ -109,10 +109,11 @@ RA_CPP_GLOBS=(
 # In a host the gate scripts live in the agent-layer/ submodule, where a host diff
 # shows them only as a change to the `agent-layer` gitlink, so that path (and the
 # .gitmodules that names its URL) is the surface there.
-# CI runs the PR's OWN copy of these files, so a PR editing them can certify
-# itself — e.g. the `All checks green (block-on-any-red)` aggregate runs the
-# PR's all-checks-green.sh, all-checks-green.yml and project.config.json
-# (required contexts); the merge-gates poller lives under agents/scripts/core/.
+# CI runs the PR's OWN copy of most of these files, so a PR editing them can
+# certify itself. The `All checks green (block-on-any-red)` aggregate runs the
+# default branch's copy on every automatic trigger, so an edit to it is first
+# exercised after the merge (only a manual dispatch from a branch runs that
+# branch's copy); the merge-gates poller lives under agents/scripts/core/.
 RA_ENFORCEMENT_GLOBS=(
     'agents/scripts/core/*'      # gate scripts, merge-gates.sh + merge-gates.d/, all-checks-green.sh
     'agents/scripts/project/*'   # test-lint-rules.sh + lint-rules.d/

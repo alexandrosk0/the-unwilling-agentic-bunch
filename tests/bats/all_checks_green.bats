@@ -5,18 +5,18 @@
 # the `All checks green (block-on-any-red)` aggregate check
 # (the host's .github/workflows/all-checks-green.yml; host backlog
 # infra/2026-10-04-native-auto-merge-merges-past-a-red-non-required-check, host
-# postmortems.md 2026-10-04 #2286). The two workflow-wiring cases read that host
-# file and skip in a standalone layer checkout.
+# postmortems.md 2026-10-04 #2286). The workflow-wiring cases read the host's
+# workflows and skip in a standalone layer checkout.
 #
 # Fixture: tests/fixtures/all_checks_green_pr2286.json — PR #2286's real head
 # check list (52 runs + 2 statuses, final states). `replay <ts>` rebuilds the head
 # as GitHub showed it at <ts>: runs not yet started are dropped, runs completed
 # later read in_progress. The three replay timestamps are the postmortem's.
 #
-# Live-mode cases drive the real poll loop against a stub `gh` (canned REST pages
-# per call) with a no-op sleep (ACG_SLEEP_BIN=true).
+# Live-mode cases run one evaluation against a stub `gh` that serves canned REST
+# pages and records every check run written.
 #
-# Requires: bash, bats, jq.
+# Requires: bash, bats, jq (the wiring cases also python3 with PyYAML).
 # ----------------------------------------------------------------------------
 
 setup() {
@@ -449,35 +449,268 @@ pl_gate_ann_jq() {
     [[ "$output" == *"shared disposition reader"* ]]
 }
 
-@test "workflow wiring: job name == ACG_SELF == script default; always reports" {
-    host_wf
-    [ "$(grep -cxF "    name: $SELF" "$WF")" -eq 1 ]
-    [ "$(grep -cxF "          ACG_SELF: $SELF" "$WF")" -eq 1 ]
-    grep -qF "ACG_SELF:-$SELF}" "$ACG"
-    # Always-report: no paths filter, no job-level `if:` (a skipped run reads as success).
-    run grep -nE '^[[:space:]]*(paths|paths-ignore):|^    if:' "$WF"
-    [ "$status" -eq 1 ]
-    grep -qE '^    timeout-minutes: [0-9]+$' "$WF"
+# host_wf_query <python expr> — evaluate an expression over the host's workflows:
+# `wf` maps file name -> parsed YAML, `on(w)` is a workflow's trigger mapping, `acg`
+# is all-checks-green.yml. Prints the result, one line per list item.
+host_wf_query() {
+    python3 - "$(dirname "$WF")" "$1" <<'PY'
+import glob, os, sys
+import yaml
+wf = {os.path.basename(p): yaml.safe_load(open(p, encoding="utf-8")) for p in glob.glob(sys.argv[1] + "/*.yml")}
+def on(w):
+    t = w.get("on", w.get(True))
+    if isinstance(t, str):
+        t = [t]
+    return {k: None for k in t} if isinstance(t, list) else t
+def types(w, event):
+    return (on(w).get(event) or {}).get("types", ["opened", "synchronize", "reopened"])
+acg = wf["all-checks-green.yml"]
+r = eval(sys.argv[2])
+print("\n".join(map(str, r)) if isinstance(r, (list, set)) else r)
+PY
 }
 
-@test "wait budget outlasts the slowest legitimate lane; the job timeout outlasts the budget" {
+@test "workflow wiring: ACG_SELF == script default == the api-reported marker, and no job carries the name" {
     host_wf
-    budget="$(sed -n 's/^MAX_WAIT="\$(int_or "\${ACG_MAX_WAIT_SECONDS:-}" \([0-9]*\))"$/\1/p' "$ACG")"
-    settle="$(sed -n 's/^SETTLE="\$(int_or "\${ACG_SETTLE_SECONDS:-}" \([0-9]*\))"$/\1/p' "$ACG")"
-    poll="$(sed -n 's/^POLL="\$(int_or "\${ACG_POLL_SECONDS:-}" \([0-9]*\))"$/\1/p' "$ACG")"
-    job_min="$(sed -n 's/^    timeout-minutes: \([0-9]*\)$/\1/p' "$WF")"
-    [ -n "$budget" ]
-    [ -n "$settle" ]
-    [ -n "$poll" ]
-    [ -n "$job_min" ]
-    # 170 min: CodeQL analyze's 90-min timeout, or Windows + MSVC 45 -> Bucket-E
-    # 45 serially, each plus runner queueing.
-    [ "$budget" -ge $(( 170 * 60 )) ]
-    # The runner must not kill the job before the script's own timeout report:
-    # budget + the longest sleep that can start just before the deadline (two
-    # settle windows of grace, or a x4-widened poll) + a margin for the last poll.
-    grace=$(( 2 * settle > 4 * poll ? 2 * settle : 4 * poll ))
-    [ $(( job_min * 60 )) -gt $(( budget + grace + 300 )) ]
+    [ "$(grep -cxF "          ACG_SELF: $SELF" "$WF")" -eq 1 ]
+    grep -qF "ACG_SELF:-$SELF}" "$ACG"
+    [ "$(grep -cxF "# ci-required-context: api-reported $SELF" "$WF")" -eq 1 ]
+    # A job of that name would publish its own conclusion as the required context.
+    run host_wf_query '[j for w in wf.values() for j, d in w["jobs"].items() if d.get("name", j) == "'"$SELF"'"]'
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+}
+
+@test "workflow wiring: every workflow that runs on pull requests is watched, by its exact name" {
+    host_wf
+    # An unlisted workflow that finishes last would leave the aggregate pending for good.
+    run host_wf_query '(lambda pr, listed: ["missing: " + n for n in sorted(pr - listed)] + ["stale: " + n for n in sorted(listed - pr)])(
+        {w["name"] for w in wf.values() if any(e.startswith("pull_request") and types(w, e) != ["closed"] for e in on(w))},
+        set(on(acg)["workflow_run"]["workflows"]))'
+    [ "$status" -eq 0 ]
+    [ -z "$output" ] || { echo "$output"; false; }
+    [ "$(host_wf_query 'len(on(acg)["workflow_run"]["workflows"])')" -gt 10 ]
+}
+
+@test "workflow wiring: CR finding gate starts on every PR change that can alter the verdict" {
+    host_wf
+    # Its start puts a finished aggregate back to pending and its end re-reads the
+    # labels and body, so the aggregate needs no pull_request trigger of its own.
+    run host_wf_query '{"opened","synchronize","reopened","labeled","unlabeled","edited","ready_for_review"} - set(types(wf["cr-finding-gate.yml"], "pull_request"))'
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+    [ "$(host_wf_query 'sorted(on(acg)["workflow_run"]["types"])' | tr '\n' ' ')" = "completed requested " ]
+    [ "$(host_wf_query 'wf["cr-finding-gate.yml"]["name"]')" = "CR finding gate" ]
+}
+
+@test "workflow wiring: a comment-triggered CR gate run's name resolves back to its PR" {
+    host_wf
+    local fmt re
+    fmt="$(host_wf_query 'wf["cr-finding-gate.yml"]["run-name"]' | sed -n "s/.*format('\([^']*\)'.*/\1/p")"
+    [ -n "$fmt" ]
+    host_wf_query 'acg["jobs"]["resolve"]["steps"][0]["run"]' > "$BATS_TEST_TMPDIR/resolve.sh"
+    mkdir -p "$BATS_TEST_TMPDIR/bin"
+    printf '#!/usr/bin/env bash\necho "$2" >> "$GH_LOG"\necho abc123\n' > "$BATS_TEST_TMPDIR/bin/gh"
+    chmod +x "$BATS_TEST_TMPDIR/bin/gh"
+    export GH_LOG="$BATS_TEST_TMPDIR/gh.log" GITHUB_OUTPUT="$BATS_TEST_TMPDIR/out" REPO=o/r
+    sed -i 's/abc123/[abc123]/' "$BATS_TEST_TMPDIR/bin/gh"
+    RUN_TITLE="${fmt/\{0\}/2286}" PATH="$BATS_TEST_TMPDIR/bin:$PATH" run bash "$BATS_TEST_TMPDIR/resolve.sh"
+    [ "$status" -eq 0 ]
+    [ "$(cat "$GH_LOG")" = "repos/o/r/pulls/2286" ]
+    [ "$(cat "$GITHUB_OUTPUT")" = "shas=[abc123]" ]
+    # Any other title (a PR title is free text) is refused, never guessed at.
+    RUN_TITLE="fix: CR finding gate: comment on #7" PATH="$BATS_TEST_TMPDIR/bin:$PATH" run bash "$BATS_TEST_TMPDIR/resolve.sh"
+    [ "$status" -eq 1 ]
+    [ "$(wc -l < "$GH_LOG")" -eq 1 ]
+}
+
+@test "workflow wiring: least privilege, no PR code, one evaluation per commit" {
+    host_wf
+    [ "$(host_wf_query 'acg["permissions"]')" = "{}" ]
+    [ "$(host_wf_query 'sorted(j + ":" + k for j, d in acg["jobs"].items() for k, v in d["permissions"].items() if v == "write")')" = "evaluate:checks" ]
+    # Checkout takes no ref / repository, so workflow_run gets the default branch.
+    [ "$(host_wf_query 'str([sorted(s["with"]) for d in acg["jobs"].values() for s in d["steps"] if "checkout" in s.get("uses", "")])')" = \
+      "[['persist-credentials', 'sparse-checkout', 'submodules'], ['persist-credentials', 'sparse-checkout', 'submodules']]" ]
+    [ "$(host_wf_query 'any("${{" in s.get("run", "") for d in acg["jobs"].values() for s in d["steps"])')" = "False" ]
+    [ "$(host_wf_query 'sorted(on(acg))' | tr '\n' ' ')" = "check_run schedule status workflow_dispatch workflow_run " ]
+    [ "$(host_wf_query 'acg["jobs"]["evaluate"]["concurrency"]["cancel-in-progress"]')" = "False" ]
+}
+
+# gha <event_name> <event json> [resolve result] [resolve shas] — what the workflow
+# does with one event: `<head it evaluates> <concurrency group>`, or `skip`. Runs the
+# real `if:`, matrix and group expressions through a small evaluator.
+gha() {
+    python3 - "$WF" "$@" <<'PY'
+import json, re, sys
+import yaml
+wf = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+name, event = sys.argv[2], json.loads(sys.argv[3])
+result, shas = (sys.argv[4:] + ["skipped", ""][len(sys.argv) - 4:])[:2]
+ctx = {"github": {"event_name": name, "event": event, "run_id": "RUN"}, "inputs": event.get("inputs", {}),
+       "needs": {"resolve": {"result": result, "outputs": {"shas": shas}}}}
+def get(path):
+    v = ctx
+    for k in path.split("."):
+        v = v.get(k) if isinstance(v, dict) else None
+    return "" if v is None else v
+def ev(expr):
+    out = []
+    for t in re.findall(r"'[^']*'|[A-Za-z_][\w.\-]*|&&|\|\||!=|==|!|[(),]|\s+|.", expr):
+        if t in ("&&", "||", "!"):
+            out.append({"&&": " and ", "||": " or ", "!": " not "}[t])
+        elif re.match(r"(github|needs|inputs|matrix)\.", t):
+            out.append("get(%r)" % t)
+        else:
+            out.append(" " if t.isspace() else t)
+    return eval("(" + "".join(out) + ")", {"get": get, "cancelled": lambda: False, "fromJSON": json.loads,
+        "contains": lambda a, b: b in a, "format": lambda f, *a: f.format(*a)})
+unwrap = lambda s: re.search(r"\$\{\{(.*)\}\}", s, re.S).group(1)
+job = wf["jobs"]["evaluate"]
+if not ev(job["if"]):
+    print("skip")
+    sys.exit()
+for sha in ev(unwrap(job["strategy"]["matrix"]["sha"])):
+    ctx["matrix"] = {"sha": sha}
+    print(sha, re.sub(r"\$\{\{.*\}\}", lambda m: str(ev(unwrap(m.group(0)))), job["concurrency"]["group"], flags=re.S))
+PY
+}
+
+@test "workflow wiring: which events evaluate which head, under which concurrency group" {
+    host_wf
+    local on_pr='"event": "pull_request", "head_sha": "S"'
+    [ "$(gha workflow_run "{\"action\": \"completed\", \"workflow_run\": {\"name\": \"Shell lint\", $on_pr}}")" = "S all-checks-green-S" ]
+    [ "$(gha workflow_run "{\"action\": \"requested\", \"workflow_run\": {\"name\": \"CR finding gate\", $on_pr}}")" = "S all-checks-green-S" ]
+    [ "$(gha workflow_run "{\"action\": \"requested\", \"workflow_run\": {\"name\": \"Shell lint\", $on_pr}}")" = "skip" ]
+    [ "$(gha workflow_run '{"action": "completed", "workflow_run": {"name": "CR finding gate", "event": "pull_request_review", "head_sha": "S"}}')" = "S all-checks-green-S" ]
+    [ "$(gha workflow_run '{"action": "completed", "workflow_run": {"name": "Shell lint", "event": "push", "head_sha": "D"}}')" = "skip" ]
+    # A comment-triggered run names develop's head; only the resolved PR head counts.
+    local comment='{"action": "completed", "workflow_run": {"name": "CR finding gate", "event": "issue_comment", "head_sha": "D"}}'
+    [ "$(gha workflow_run "$comment" success '["P"]')" = "P all-checks-green-P" ]
+    [ "$(gha workflow_run "$comment" success '[]')" = "skip" ]
+    [ "$(gha workflow_run "$comment" failure '')" = "skip" ]
+    [ "$(gha workflow_run "$comment" skipped '')" = "skip" ]
+    [ "$(gha schedule '{}' success '["P","Q"]' | tr '\n' ';')" = "P all-checks-green-P;Q all-checks-green-Q;" ]
+    [ "$(gha schedule '{}' success '[]')" = "skip" ]
+    [ "$(gha workflow_dispatch '{"inputs": {"sha": "S"}}')" = "S all-checks-green-S" ]
+    [ "$(gha check_run '{"action": "completed", "check_run": {"head_sha": "S", "app": {"slug": "cursor"}}}')" = "S all-checks-green-S" ]
+    [ "$(gha check_run '{"action": "completed", "check_run": {"head_sha": "S", "app": {"slug": "github-actions"}}}')" = "skip" ]
+    [ "$(gha status '{"state": "success", "sha": "S"}')" = "S all-checks-green-S" ]
+    [ "$(gha status '{"state": "pending", "sha": "S"}')" = "skip" ]
+    [ "$(host_wf_query 'acg["jobs"]["evaluate"]["steps"][-1]["env"]["ACG_SHA"]')" = '${{ matrix.sha }}' ]
+    [ "$(host_wf_query 'acg["jobs"]["evaluate"]["steps"][-1]["env"]["ACG_DONE_RUN_ID"]')" = "\${{ github.event.action == 'completed' && github.event.workflow_run.id || '' }}" ]
+    [ "$(host_wf_query 'acg["jobs"]["evaluate"]["steps"][-1]["env"]["ACG_DONE_RUN_CONCLUSION"]')" = '${{ github.event.workflow_run.conclusion }}' ]
+}
+
+@test "nothing waits: neither the script nor the workflow sleeps or loops on other checks" {
+    run grep -nE '^[^#]*\b(sleep|SLEEP_BIN|--watch)\b' "$ACG"
+    [ "$status" -eq 1 ]
+    host_wf
+    run grep -nE '^[^#]*\b(sleep|--watch)\b' "$WF"
+    [ "$status" -eq 1 ]
+    [ "$(host_wf_query 'max(d["timeout-minutes"] for d in acg["jobs"].values())')" -le 10 ]
+}
+
+# ---------- unfinished workflow runs ----------
+
+@test "an unfinished workflow run holds an all-green check list pending (a needs: job has no check yet)" {
+    replay final "$GREEN_EDIT | .workflow_runs = [{id: 1, name: \"Build and test\", path: \".github/workflows/build-and-test.yml\", status: \"in_progress\"}]"
+    run bash "$ACG" --fixture "$SNAP"
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"PENDING     workflow run: Build and test (in_progress)"* ]]
+    replay final "$GREEN_EDIT | .workflow_runs = [{id: 1, name: \"Build and test\", path: \".github/workflows/build-and-test.yml\", status: \"completed\", conclusion: \"success\"}]"
+    run bash "$ACG" --fixture "$SNAP"
+    [ "$status" -eq 0 ]
+    # Finished with a conclusion nobody has read yet is not proof of anything.
+    replay final "$GREEN_EDIT | .workflow_runs = [{id: 1, name: \"Build and test\", path: \".github/workflows/build-and-test.yml\", status: \"completed\", conclusion: null}]"
+    run bash "$ACG" --fixture "$SNAP"
+    [ "$status" -eq 3 ]
+}
+
+@test "a workflow run that ended red with no red job is red, unless a newer run of it replaced it" {
+    local run='{id: 1, name: "CodeQL", path: ".github/workflows/codeql.yml", status: "completed"}' c
+    for c in failure startup_failure cancelled timed_out action_required; do
+        replay final "$GREEN_EDIT | .workflow_runs = [$run + {conclusion: \"$c\"}]"
+        run bash "$ACG" --fixture "$SNAP"
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"RED         workflow run: CodeQL ($c with no red job to show for it"* ]]
+    done
+    replay final "$GREEN_EDIT | .workflow_runs = [$run + {conclusion: \"cancelled\"}, $run + {id: 2, conclusion: \"success\"}]"
+    run bash "$ACG" --fixture "$SNAP"
+    [ "$status" -eq 0 ]
+    # Some jobs green and the run red: nothing on the head says why, so it stays red.
+    replay final "$GREEN_EDIT | .workflow_runs = [$run + {conclusion: \"failure\"}]
+        | .check_runs += [{id: 5, name: \"lane\", status: \"completed\", conclusion: \"success\", check_suite: {id: 6}, details_url: \"https://github.com/o/r/actions/runs/1/job/5\"}]"
+    run bash "$ACG" --fixture "$SNAP"
+    [ "$status" -eq 1 ]
+    # A red job explains its run, and the job rules decide (this one is advisory).
+    replay final "$GREEN_EDIT | .workflow_runs = [$run + {conclusion: \"failure\"}]
+        | .check_runs += [{id: 5, name: \"lane (advisory)\", status: \"completed\", conclusion: \"failure\", check_suite: {id: 6}, details_url: \"https://github.com/o/r/actions/runs/1/job/5\"}]"
+    run bash "$ACG" --fixture "$SNAP"
+    [ "$status" -eq 0 ]
+}
+
+@test "a newer run cancelled before it had a job defers to its older twin's jobs (#2844, #2810)" {
+    # Two label events in one second: the concurrency group cancelled the higher id.
+    local job='{id: 5, name: "Test-delta twin", status: "completed", check_suite: {id: 6}, details_url: "https://github.com/o/r/actions/runs/1/job/5"}'
+    local twins='{name: "Coverage gate (test-delta)", path: ".github/workflows/coverage-gate.yml", status: "completed"}'
+    twins="[$twins + {id: 1, conclusion: \"success\"}, $twins + {id: 2, conclusion: \"C\"}]"
+    replay final "$GREEN_EDIT | .workflow_runs = ${twins/\"C\"/\"cancelled\"} | .check_runs += [$job + {conclusion: \"success\"}]"
+    run bash "$ACG" --fixture "$SNAP"
+    [ "$status" -eq 0 ]
+    replay final "$GREEN_EDIT | .workflow_runs = ${twins/\"C\"/\"cancelled\"} | .check_runs += [$job + {conclusion: \"failure\"}]"
+    run bash "$ACG" --fixture "$SNAP"
+    [ "$status" -eq 1 ]
+    # An older twin that was itself cut short proves nothing, however green its jobs.
+    local cut="${twins/\"success\"/\"cancelled\"}"
+    replay final "$GREEN_EDIT | .workflow_runs = ${cut/\"C\"/\"cancelled\"} | .check_runs += [$job + {conclusion: \"success\"}]"
+    run bash "$ACG" --fixture "$SNAP"
+    [ "$status" -eq 1 ]
+    # Three runs, all cancelled: the middle one's green job must not hide the first one's.
+    local run3='{name: "Coverage gate (test-delta)", path: ".github/workflows/coverage-gate.yml", status: "completed", conclusion: "cancelled"}'
+    replay final "$GREEN_EDIT | .workflow_runs = [$run3 + {id: 1}, $run3 + {id: 2}, $run3 + {id: 3}] | .check_runs += [$job + {conclusion: \"cancelled\"},
+        $job + {id: 7, conclusion: \"success\", check_suite: {id: 8}, details_url: \"https://github.com/o/r/actions/runs/2/job/7\"}]"
+    run bash "$ACG" --fixture "$SNAP"
+    [ "$status" -eq 1 ]
+    # Only a cancellation defers: a newer run that could not start is red.
+    replay final "$GREEN_EDIT | .workflow_runs = ${twins/\"C\"/\"startup_failure\"} | .check_runs += [$job + {conclusion: \"success\"}]"
+    run bash "$ACG" --fixture "$SNAP"
+    [ "$status" -eq 1 ]
+}
+
+@test "a cancelled check is pending while a run that may replace it is unfinished, red once none is" {
+    local cancelled="$GREEN_EDIT | setrun(\"TSan Linux subset (Clang)\"; \"cancelled\")"
+    local running='.workflow_runs = [{id: 9, name: "TSan Linux nightly", path: ".github/workflows/tsan.yml", status: "queued"}]'
+    replay final "$cancelled | $running"
+    run bash "$ACG" --fixture "$SNAP"
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"RED         TSan Linux subset (Clang) (cancelled)"* ]]
+    replay final "$cancelled"
+    run bash "$ACG" --fixture "$SNAP"
+    [ "$status" -eq 1 ]
+    # A real failure next to it is red at once, whatever is still running.
+    replay final "$cancelled | setrun(\"Bucket-E UI tests (Mesa headless GL)\"; \"failure\") | $running"
+    run bash "$ACG" --fixture "$SNAP"
+    [ "$status" -eq 1 ]
+}
+
+@test "the aggregate's own workflow is never judged: not its runs, not its jobs" {
+    # A manual run belongs to the PR head, so its job is on the very list it reads.
+    replay final "$GREEN_EDIT
+        | .workflow_runs = [{id: 77, name: \"All checks green\", path: \".github/workflows/all-checks-green.yml@refs/heads/x\", status: \"in_progress\"}]
+        | .check_runs += [{id: 5, name: \"Some job\", status: \"in_progress\", conclusion: null, check_suite: {id: 6},
+                           details_url: \"https://github.com/o/r/actions/runs/77/job/5\"}]"
+    run bash "$ACG" --fixture "$SNAP"
+    [ "$status" -eq 0 ]
+    # The same job name from any other run still counts.
+    jq '.check_runs[-1].details_url = "https://github.com/o/r/actions/runs/777/job/5"' "$SNAP" > "$SNAP.2"
+    run bash "$ACG" --fixture "$SNAP.2"
+    [ "$status" -eq 3 ]
+}
+
+@test "an empty head is pending, never green" {
+    jq -n '{check_runs: [], statuses: []}' > "$SNAP"
+    run bash "$ACG" --fixture "$SNAP"
+    [ "$status" -eq 3 ]
 }
 
 @test "usage errors exit 2" {
@@ -485,147 +718,416 @@ pl_gate_ann_jq() {
     [ "$status" -eq 2 ]
     run bash "$ACG" --bogus
     [ "$status" -eq 2 ]
-    run env -u ACG_PR ACG_REPO=o/r ACG_SHA=0000000000000000000000000000000000000000 bash "$ACG"
+    run env -u ACG_SHA ACG_REPO=o/r bash "$ACG"
+    [ "$status" -eq 2 ]
+    run env ACG_REPO=o/r ACG_SHA=develop bash "$ACG"
     [ "$status" -eq 2 ]
 }
 
-# ---------- live mode (poll loop) against a stub gh ----------
+# ---------- live mode (one evaluation) against a stub gh ----------
 
-# stub_gh — a `gh` on PATH that serves canned REST responses the way
-# `gh api -i` prints them (status line, headers, blank line, body): per kind
-# (runs | status | pr | assoc | ann — a check run's annotations) the Nth call
-# reads $STUB/<kind>.<N>.json, falling back to
-# $STUB/<kind>.json, sliced by the endpoint's page / per_page. Every 200 carries
-# an ETag (a checksum of the body); a request whose If-None-Match equals it gets
-# a 304 with no body and exit 1, like real gh, and is tallied in $STUB/<kind>.304.
-# Seams: $STUB/<kind>.<N>.fail fails that call (no response); $STUB/<kind>.<N>.ratelimited
-# answers 403 with X-RateLimit-Remaining 0; $STUB/rl, when present, is sent as
-# X-RateLimit-Remaining ($STUB/reset as X-RateLimit-Reset). The sleep stub
-# (ACG_SLEEP_BIN="$STUB/bin/sleeplog") logs each sleep to $STUB/sleeps and then
-# promotes $STUB/rl.after-sleep to $STUB/rl (a rate-limit reset arriving), and
-# advances the fake clock when fake_clock installed one.
+HEAD_SHA="dfa2e0ce6c52711d0825e5aa772818785050887f"
+OTHER_SHA="1111111111111111111111111111111111111111"
+
+# stub_gh — a `gh` on PATH. GETs read $STUB/<kind>.json (prs | runs | checks |
+# status | ann), sliced by page / per_page, and count calls in $STUB/<kind>.count;
+# $STUB/<kind>.<N>.fail fails the Nth call, $STUB/<kind>.fail every call. A POST or
+# PATCH of a check run is applied to $STUB/checks.json like GitHub would (a new id
+# above every other), logged as "<METHOD> <id>" in $STUB/writes, and answered with
+# the stored run; $STUB/app overrides the app id, $STUB/write.fail fails it.
 stub_gh() {
     STUB="$BATS_TEST_TMPDIR/stub"
-    mkdir -p "$STUB/bin"
+    rm -rf "$STUB"; mkdir -p "$STUB/bin"
     cat > "$STUB/bin/gh" <<'GH'
 #!/usr/bin/env bash
-endpoint=""; inm=""
+set -euo pipefail
+endpoint=""; method=GET; input=""
 while [ $# -gt 0 ]; do
     case "$1" in
-        api|-i|--include) ;;
-        -H) case "$2" in If-None-Match:*) inm="${2#If-None-Match: }" ;; esac; shift ;;
+        api) ;;
+        -X) method="$2"; shift ;;
+        --input) input="$2"; shift ;;
         *) endpoint="$1" ;;
     esac
     shift
 done
+if [ "$method" != GET ]; then
+    [ ! -e "$STUB/write.fail" ] || { echo "stub gh: HTTP 403" >&2; exit 1; }
+    app="$(cat "$STUB/app" 2>/dev/null || echo 15368)"
+    if [ "$method" = POST ]; then
+        [ "$endpoint" = repos/o/r/check-runs ]
+        id="$(jq '([.check_runs[].id] | max // 0) + 1' "$STUB/checks.json")"
+        jq --argjson id "$id" --argjson app "$app" --slurpfile n "$input" \
+            '.check_runs += [{conclusion: null, check_suite: {id: 1}} + $n[0] + {id: $id, app: {id: $app}}]' "$STUB/checks.json" > "$STUB/tmp"
+    else
+        id="${endpoint##*/}"
+        jq --argjson id "$id" --slurpfile n "$input" \
+            '.check_runs |= map(if .id == $id then . + $n[0] else . end)' "$STUB/checks.json" > "$STUB/tmp"
+    fi
+    mv "$STUB/tmp" "$STUB/checks.json"
+    echo "$method $id" >> "$STUB/writes"
+    jq --argjson id "$id" '.check_runs[] | select(.id == $id)' "$STUB/checks.json"
+    exit 0
+fi
 case "$endpoint" in
-    */check-runs/*/annotations*) kind=ann; field="" ;;
-    */check-runs*) kind=runs; field=check_runs ;;
-    */status*) kind=status; field=statuses ;;
-    */commits/*/pulls*) kind=assoc; field="" ;;
-    */issues/*/comments*) kind=bugbot; field="" ;;
-    */pulls/*) kind=pr; field="" ;;
+    */check-runs/*/annotations*) kind=ann; field=. ;;
+    */actions/runs\?head_sha=*) kind=runs; field=.workflow_runs ;;
+    */check-runs\?filter=latest*)
+        # The per-head read of --list-stuck: one file per head.
+        sha="${endpoint#*/commits/}"; cat "$STUB/own.${sha%%/*}.json"; exit 0 ;;
+    */check-runs\?filter=all*) kind=checks; field=.check_runs ;;
+    */status\?*) kind=status; field=.statuses ;;
+    */pulls\?state=open*) kind=prs; field=. ;;
+    */issues/2286/comments\?since=*) kind=bugbot; field=. ;;
     *) echo "stub gh: unexpected endpoint $endpoint" >&2; exit 1 ;;
 esac
 n=$(( $(cat "$STUB/$kind.count" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$STUB/$kind.count"
-reset="$(cat "$STUB/reset" 2>/dev/null || echo 0)"
-status_line() {
-    printf 'HTTP/2.0 %s\r\n' "$1"
-    if [ -f "$STUB/rl" ]; then
-        printf 'X-Ratelimit-Remaining: %s\r\nX-Ratelimit-Reset: %s\r\n' "$(cat "$STUB/rl")" "$reset"
-    fi
-}
-[ -e "$STUB/$kind.$n.fail" ] && { echo "stub gh: HTTP 502" >&2; exit 1; }
-if [ -e "$STUB/$kind.$n.ratelimited" ]; then
-    printf 'HTTP/2.0 403 Forbidden\r\nX-Ratelimit-Remaining: 0\r\nX-Ratelimit-Reset: %s\r\n\r\n{"message":"API rate limit exceeded"}\n' "$reset"
-    echo "gh: API rate limit exceeded (HTTP 403)" >&2
-    exit 1
-fi
-f="$STUB/$kind.$n.json"; [ -f "$f" ] || f="$STUB/$kind.json"
+if [ -e "$STUB/$kind.fail" ] || [ -e "$STUB/$kind.$n.fail" ]; then echo "stub gh: HTTP 502" >&2; exit 1; fi
 page="$(sed -n 's/.*[?&]page=\([0-9]*\).*/\1/p' <<<"$endpoint")"
 per="$(sed -n 's/.*[?&]per_page=\([0-9]*\).*/\1/p' <<<"$endpoint")"
-if [ -n "$field" ]; then
-    body="$(jq -c --arg f "$field" --argjson p "${page:-1}" --argjson n "${per:-30}" \
-        '.[$f] |= .[(($p - 1) * $n):($p * $n)]' "$f")"
-else
-    body="$(jq -c . "$f")"
-fi
-etag="\"$(printf '%s' "$body" | cksum | cut -d' ' -f1)\""
-if [ -n "$inm" ] && [ "$inm" = "$etag" ]; then
-    echo "$n" >> "$STUB/$kind.304"
-    status_line "304 Not Modified"; printf 'Etag: %s\r\n\r\n' "$etag"
-    echo "gh: HTTP 304" >&2
-    exit 1
-fi
-status_line "200 OK"; printf 'Etag: %s\r\n\r\n%s\n' "$etag" "$body"
+jq -c --argjson p "${page:-1}" --argjson n "${per:-30}" "$field |= .[((\$p - 1) * \$n):(\$p * \$n)]" "$STUB/$kind.json"
 GH
-    cat > "$STUB/bin/sleeplog" <<'SLEEP'
-#!/usr/bin/env bash
-echo "$1" >> "$STUB/sleeps"
-if [ -f "$STUB/rl.after-sleep" ]; then mv "$STUB/rl.after-sleep" "$STUB/rl"; fi
-if [ -f "$STUB/now" ]; then echo $(( $(cat "$STUB/now") + $1 )) > "$STUB/now"; fi
-SLEEP
-    chmod +x "$STUB/bin/gh" "$STUB/bin/sleeplog"
+    chmod +x "$STUB/bin/gh"
     export STUB
+    echo '{"workflow_runs": []}' > "$STUB/runs.json"
+    pr_json 2286 "$HEAD_SHA" | jq -s . > "$STUB/prs.json"
 }
 
-# serve <kind-file-stem> — REST-shape the current $SNAP into $STUB/<stem>.json
-# (stem: runs | runs.<N> | status | status.<N>).
+# pr_json <number> <head-sha> [label...] — one open PR as the pulls list shows it.
+pr_json() {
+    local n="$1" h="$2"; shift 2
+    jq -n --argjson n "$n" --arg h "$h" \
+        '{number: $n, state: "open", head: {sha: $h}, base: {ref: "develop"}, body: "", labels: [$ARGS.positional[] | {name: .}]}' --args "$@"
+}
+
+# serve — put the current $SNAP on the stub as the head's checks and statuses.
 serve() {
-    case "$1" in
-        runs*) jq '{total_count: (.check_runs | length), check_runs}' "$SNAP" > "$STUB/$1.json" ;;
-        status*) jq '{state: "success", statuses}' "$SNAP" > "$STUB/$1.json" ;;
-    esac
+    jq '{check_runs}' "$SNAP" > "$STUB/checks.json"
+    jq '{statuses}' "$SNAP" > "$STUB/status.json"
 }
 
-serve_status_from_final() { replay final "$GREEN_EDIT"; serve status; }
-
-serve_pr() { # <head-sha> [state]
-    jq -n --arg h "$1" --arg s "${2:-open}" '{head: {sha: $h}, state: $s, labels: [], body: ""}' > "$STUB/pr.json"
+# serve_run <id> <status> [name] — one workflow run on the head.
+serve_run() {
+    jq -n --argjson id "$1" --arg s "$2" --arg n "${3:-Build and test}" \
+        '{workflow_runs: [{id: $id, name: $n, path: ".github/workflows/w.yml", status: $s, run_attempt: 1,
+            conclusion: (if $s == "completed" then "success" else null end)}]}' > "$STUB/runs.json"
 }
-
-# serve_assoc '<jq array>' — the head commit's associated pulls
-# (GET .../commits/<sha>/pulls); $h is bound to $HEAD_SHA.
-serve_assoc() {
-    jq -n --arg h "$HEAD_SHA" "$1" > "$STUB/assoc.json"
-}
-
-# fake_clock — a `date` on the stub PATH whose `date +%s` reads $STUB/now, which
-# the sleeplog stub advances by each sleep, so the wait budget can run out
-# inside a test. Every other `date` call goes to the real binary.
-fake_clock() {
-    local real
-    real="$(command -v date)"
-    date +%s > "$STUB/now"
-    cat > "$STUB/bin/date" <<CLOCK
-#!/usr/bin/env bash
-if [ "\$*" = "+%s" ] && [ -f "\$STUB/now" ]; then cat "\$STUB/now"; else exec "$real" "\$@"; fi
-CLOCK
-    chmod +x "$STUB/bin/date"
-}
-
-HEAD_SHA="dfa2e0ce6c52711d0825e5aa772818785050887f"
 
 run_live() {
-    run env PATH="$STUB/bin:$PATH" ACG_SLEEP_BIN=true ACG_REPO=o/r ACG_PR=2286 ACG_SHA="$HEAD_SHA" \
+    run env -u GITHUB_REPOSITORY PATH="$STUB/bin:$PATH" ACG_REPO=o/r ACG_SHA="$HEAD_SHA" \
         ACG_REQUIRED_CONTEXTS="$(jq -r '.required_contexts | join("\n")' "$FIXTURE")" "$@" \
         bash "$ACG"
 }
 
-@test "live: with no override the required set is the host config project-config.sh resolves" {
-    # A bare three-levels-up climb lands on agent-layer/ once the layer is a
-    # submodule, where the LAYER's own project.config.json would swap the layer's
-    # required contexts in while gating a host PR. The file must come from
-    # project-config.sh's resolution (here its SMATCHET_PROJECT_CONFIG rung).
-    local cfg="$BATS_TEST_TMPDIR/host-config.json"
-    jq -n '{branch_protection: {required_contexts: ["Host-only required lane"]}}' > "$cfg"
-    stub_gh; replay final "$GREEN_EDIT"; serve runs; serve status; serve_pr "$HEAD_SHA"
-    run env -u ACG_REQUIRED_CONTEXTS -u PC_CONFIG_FILE PATH="$STUB/bin:$PATH" ACG_SLEEP_BIN=true \
-        ACG_REPO=o/r ACG_PR=2286 ACG_SHA="$HEAD_SHA" ACG_MAX_WAIT_SECONDS=0 \
-        SMATCHET_PROJECT_CONFIG="$cfg" bash "$ACG"
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"Host-only required lane"* ]]
+run_stuck() {
+    run env -u ACG_SHA -u GITHUB_REPOSITORY PATH="$STUB/bin:$PATH" ACG_REPO=o/r ACG_REQUIRED_CONTEXTS= "$@" bash "$ACG" --list-stuck
 }
+
+# published — the newest aggregate check run on the head as `<status>/<conclusion>`.
+published() {
+    jq -r --arg n "$SELF" '[.check_runs[] | select(.name == $n)] | sort_by(.id) | last
+        | if . == null then "none" else "\(.status)/\(.conclusion)" end' "$STUB/checks.json"
+}
+
+writes() { cat "$STUB/writes" 2>/dev/null || true; }
+
+@test "live: pending -> in_progress check run; all green -> the same run completes as success" {
+    stub_gh; replay "2026-10-04T01:43:54Z" "del(.check_runs[] | select(.name == \"$SELF\"))"; serve
+    run_live ACG_DETAILS_URL=https://example.test/run
+    [ "$status" -eq 0 ]
+    [ "$(published)" = "in_progress/null" ]
+    jq -e --arg s "$HEAD_SHA" '.check_runs[-1] | .head_sha == $s and .details_url == "https://example.test/run"
+        and (.output.title | startswith("Waiting on ")) and (.output.summary | contains("CodeQL analyze (c-cpp) (in_progress)"))' "$STUB/checks.json"
+    local own; own="$(jq '.check_runs[-1]' "$STUB/checks.json")"
+    replay final "$GREEN_EDIT | del(.check_runs[] | select(.name == \"$SELF\"))"
+    jq --argjson o "$own" '.check_runs += [$o]' "$SNAP" > "$SNAP.2" && mv "$SNAP.2" "$SNAP"
+    serve
+    run_live
+    [ "$status" -eq 0 ]
+    [ "$(published)" = "completed/success" ]
+    [ "$(writes | cut -d' ' -f1 | tr '\n' ' ')" = "POST PATCH " ]
+}
+
+@test "live: a blocking red publishes failure while other checks still run, and the job itself succeeds" {
+    stub_gh; replay "2026-10-04T01:56:45Z"; serve; serve_run 1 in_progress
+    run_live
+    [ "$status" -eq 0 ]
+    [ "$(published)" = "completed/failure" ]
+    [ "$(jq -r '.check_runs[-1].output.title' "$STUB/checks.json")" = "Red: Bucket-E UI tests (Mesa headless GL) (failure)" ]
+}
+
+@test "live: a finished green is superseded by a NEW run when a workflow starts again" {
+    stub_gh; replay final "$GREEN_EDIT"; serve
+    run_live
+    [ "$(published)" = "completed/success" ]
+    serve_run 50 queued "CR finding gate"
+    run_live
+    [ "$status" -eq 0 ]
+    [ "$(published)" = "in_progress/null" ]
+    # A finished run is never reopened: the second write is a POST with a higher id.
+    [ "$(writes | cut -d' ' -f1 | tr '\n' ' ')" = "POST POST " ]
+}
+
+@test "live: a red clears itself once the failed check is re-run green" {
+    stub_gh; replay final "$GREEN_EDIT | setrun(\"Bucket-E UI tests (Mesa headless GL)\"; \"failure\")"; serve
+    run_live
+    [ "$(published)" = "completed/failure" ]
+    jq '.check_runs |= map(if .name == "Bucket-E UI tests (Mesa headless GL)" then .conclusion = "success" else . end)' "$STUB/checks.json" > "$STUB/c" && mv "$STUB/c" "$STUB/checks.json"
+    run_live
+    [ "$(published)" = "completed/success" ]
+}
+
+@test "live: an unchanged verdict is not posted again" {
+    stub_gh; replay final "$GREEN_EDIT"; serve
+    run_live; run_live
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"verdict unchanged"* ]]
+    [ "$(writes | wc -l)" -eq 1 ]
+}
+
+@test "live: an aggregate run this script did not write is superseded, never edited" {
+    # GitHub refuses edits to an Actions job's own check run (the old polling job's).
+    stub_gh; replay final "$GREEN_EDIT | .check_runs += [{id: 999999999999, name: \"$SELF\", status: \"in_progress\", conclusion: null, external_id: \"uuid\", check_suite: {id: 1}}]"; serve
+    run_live
+    [ "$status" -eq 0 ]
+    [ "$(writes)" = "POST 1000000000000" ]
+    [ "$(published)" = "completed/success" ]
+}
+
+@test "live: a cancelled run whose replacement has no checks yet stays pending; without one it is red" {
+    stub_gh; replay final "$GREEN_EDIT | setrun(\"TSan Linux subset (Clang)\"; \"cancelled\")"; serve
+    serve_run 60 queued "TSan Linux nightly"
+    run_live
+    [ "$(published)" = "in_progress/null" ]
+    serve_run 60 completed "TSan Linux nightly"
+    run_live
+    [ "$(published)" = "completed/failure" ]
+}
+
+@test "live: the run whose completion triggered the evaluation counts as finished, a newer attempt of it does not" {
+    stub_gh; replay final "$GREEN_EDIT"; serve; serve_run 70 in_progress
+    run_live ACG_DONE_RUN_ID=71 ACG_DONE_RUN_ATTEMPT=1
+    [ "$(published)" = "in_progress/null" ]
+    # The runs list still says in_progress, so the event's conclusion is the only one.
+    run_live ACG_DONE_RUN_ID=70 ACG_DONE_RUN_ATTEMPT=1
+    [ "$(published)" = "in_progress/null" ]
+    run_live ACG_DONE_RUN_ID=70 ACG_DONE_RUN_ATTEMPT=1 ACG_DONE_RUN_CONCLUSION=startup_failure
+    [ "$(published)" = "completed/failure" ]
+    run_live ACG_DONE_RUN_ID=70 ACG_DONE_RUN_ATTEMPT=1 ACG_DONE_RUN_CONCLUSION=success
+    [ "$(published)" = "completed/success" ]
+    jq '.workflow_runs[0].run_attempt = 2' "$STUB/runs.json" > "$STUB/r" && mv "$STUB/r" "$STUB/runs.json"
+    run_live ACG_DONE_RUN_ID=70 ACG_DONE_RUN_ATTEMPT=1 ACG_DONE_RUN_CONCLUSION=success
+    [ "$(published)" = "in_progress/null" ]
+}
+
+@test "live: a superseded, merged or closed head publishes nothing" {
+    stub_gh; replay final "$GREEN_EDIT"; serve
+    pr_json 2286 "$OTHER_SHA" | jq -s . > "$STUB/prs.json"
+    run_live
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"nothing to judge"* ]]
+    echo '[]' > "$STUB/prs.json"
+    run_live
+    [ "$status" -eq 0 ]
+    # A PR into another branch is not this gate's to judge.
+    pr_json 2286 "$HEAD_SHA" | jq -s 'map(.base.ref = "release")' > "$STUB/prs.json"
+    run_live
+    [ "$status" -eq 0 ]
+    [ -z "$(writes)" ]
+}
+
+@test "live: PRs sharing a head get the strictest verdict, in either order" {
+    local red="$GREEN_EDIT | setrun(\"Test-delta gate\"; \"failure\")" a b
+    a="$(pr_json 2286 "$HEAD_SHA" tests-out-of-band)"; b="$(pr_json 2290 "$HEAD_SHA")"
+    for order in "$a $b" "$b $a"; do
+        stub_gh; replay final "$red"; serve
+        jq -s . <<<"$order" > "$STUB/prs.json"
+        run_live
+        [ "$status" -eq 0 ]
+        [ "$(published)" = "completed/failure" ]
+    done
+    # The waived PR alone is green.
+    stub_gh; replay final "$red"; serve; jq -s . <<<"$a" > "$STUB/prs.json"
+    run_live
+    [ "$(published)" = "completed/success" ]
+}
+
+@test "live: a transient read error is retried at once; a persistent one replaces a green with pending (exit 2)" {
+    local kind
+    for kind in prs runs checks status; do
+        stub_gh; replay final "$GREEN_EDIT"; serve
+        : > "$STUB/$kind.1.fail"
+        run_live
+        [ "$status" -eq 0 ]
+        [ "$(published)" = "completed/success" ]
+        : > "$STUB/$kind.fail"
+        run_live
+        [ "$status" -eq 2 ]
+        [[ "$output" == *"failing closed"* ]]
+        [ "$(published)" = "in_progress/null" ]
+    done
+    # The next good evaluation completes that pending run.
+    rm -f "$STUB"/*.fail
+    run_live
+    [ "$(published)" = "completed/success" ]
+}
+
+@test "live: a verdict that cannot be published, or lands under the wrong app, is an error" {
+    stub_gh; replay final "$GREEN_EDIT"; serve; : > "$STUB/write.fail"
+    run_live
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"not published"* ]]
+    # Branch protection accepts the context from one app only.
+    stub_gh; serve; echo 99 > "$STUB/app"
+    jq -n '{branch_protection: {branch: "develop", required_checks_app_id: 15368}}' > "$BATS_TEST_TMPDIR/cfg.json"
+    run_live PC_CONFIG_FILE="$BATS_TEST_TMPDIR/cfg.json"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"wrong app"* ]]
+}
+
+@test "live: every page of every list is read" {
+    stub_gh; replay final "$GREEN_EDIT"; serve
+    # The red, the unfinished run and the PR each sit past the first page.
+    { for i in 1 2 3 4 5 6; do pr_json "$i" "$OTHER_SHA"; done; pr_json 2286 "$HEAD_SHA"; } | jq -s . > "$STUB/prs.json"
+    jq -n '{workflow_runs: [range(1; 8) | {id: ., name: "W\(.)", path: "w.yml", status: (if . == 7 then "queued" else "completed" end)}]}' > "$STUB/runs.json"
+    run_live ACG_PER_PAGE=5
+    [ "$status" -eq 0 ]
+    [ "$(published)" = "in_progress/null" ]
+    jq -e '.check_runs[-1].output.summary | contains("workflow run: W7 (queued)")' "$STUB/checks.json"
+    [ "$(cat "$STUB/checks.count")" -gt 5 ]
+    jq '.check_runs |= (map(select(.name == "Bucket-E UI tests (Mesa headless GL)" | not)) + map(select(.name == "Bucket-E UI tests (Mesa headless GL)") | .conclusion = "failure"))' "$STUB/checks.json" > "$STUB/c" && mv "$STUB/c" "$STUB/checks.json"
+    run_live ACG_PER_PAGE=5
+    [ "$(published)" = "completed/failure" ]
+}
+
+@test "live: a plan-lock waiver is checked against the red run's annotations" {
+    local ann='[{annotation_level: "failure", message: "plan-lock-gate: '"'"'docs/plans/INDEX.md'"'"' overlaps the write set of plan-lock '"'"'sibling-merged'"'"', held by a different branch."}]'
+    stub_gh; replay final "$GREEN_EDIT | setrun(\"Plan-lock gate\"; \"failure\")"; serve
+    jq -n "$ann" > "$STUB/ann.json"
+    pr_json 2286 "$HEAD_SHA" plan-lock-out-of-band plan-lock-disposition:sibling-merged | jq -s . > "$STUB/prs.json"
+    run_live
+    [[ "$output" == *"DOWNGRADED  Plan-lock gate (failure)"* ]]
+    [ "$(published)" = "completed/success" ]
+    pr_json 2286 "$HEAD_SHA" plan-lock-out-of-band plan-lock-disposition:coordinated | jq -s . > "$STUB/prs.json"
+    run_live
+    [[ "$output" == *"names the colliding lock slug(s): sibling-merged."* ]]
+    [ "$(published)" = "completed/failure" ]
+    # A full page may be cut off, so its slugs cannot be trusted as complete.
+    jq -n "$ann | [range(100) as \$i | .[0]]" > "$STUB/ann.json"
+    pr_json 2286 "$HEAD_SHA" plan-lock-out-of-band plan-lock-disposition:sibling-merged | jq -s . > "$STUB/prs.json"
+    run_live
+    [ "$(published)" = "completed/failure" ]
+}
+
+@test "live: check names cannot start a log line or close the summary's code block" {
+    stub_gh; replay final "$GREEN_EDIT | .check_runs += [{id: 7, name: \"x\\n::error::forged \`\`\` y\", status: \"completed\", conclusion: \"failure\", check_suite: {id: 8}}]"; serve
+    run_live
+    [ "$(published)" = "completed/failure" ]
+    [ "$(grep -c '^::error::forged' <<<"$output" || true)" -eq 0 ]
+    [ "$(jq -r '.check_runs[-1].output.summary' "$STUB/checks.json" | grep -c '```')" -eq 2 ]
+}
+
+@test "list-stuck: only open heads whose verdict is missing, pending or out of date, with no workflow run left" {
+    local a b c d e f own
+    a="$(printf 'a%.0s' {1..40})"; b="$(printf 'b%.0s' {1..40})"; c="$(printf 'c%.0s' {1..40})"
+    d="$(printf 'd%.0s' {1..40})"; e="$(printf 'e%.0s' {1..40})"; f="$(printf 'f%.0s' {1..40})"
+    stub_gh
+    { pr_json 1 "$a"; pr_json 2 "$b"; pr_json 3 "$c"; pr_json 5 "$d"; pr_json 6 "$e"; pr_json 7 "$f"
+      pr_json 4 "$HEAD_SHA" | jq '.base.ref = "release"'; } | jq -s . > "$STUB/prs.json"
+    own='{name: $n, status: "completed", completed_at: "2026-10-04T02:00:00Z"}'
+    heads() { jq -n --arg n "$SELF" "{check_runs: $2}" > "$STUB/own.$1.json"; }
+    heads "$a" '[]'
+    heads "$b" "[$own + {id: 1}, {id: 2, name: \$n, status: \"in_progress\"}]"
+    # c: current. The newest aggregate run is the finished one, and nothing ended after it.
+    heads "$c" "[{id: 1, name: \$n, status: \"in_progress\"}, $own + {id: 2}, {id: 3, name: \"x\", status: \"completed\", completed_at: \"2026-10-04T01:59:00Z\"},
+        {id: 4, name: \"Evaluate the PR head (advisory)\", status: \"completed\", completed_at: \"2026-10-04T02:05:00Z\"}]"
+    # d, e: another app's check ended, or started again, after the verdict.
+    heads "$d" "[$own + {id: 2}, {id: 3, name: \"x\", status: \"completed\", completed_at: \"2026-10-04T02:01:00Z\"}]"
+    heads "$e" "[$own + {id: 2}, {id: 3, name: \"x\", status: \"queued\", started_at: \"2026-10-04T02:01:00Z\"}]"
+    # f: a Bugbot run its usage cap left queued before the verdict does not relist it.
+    heads "$f" "[$own + {id: 2}, {id: 3, name: \"Cursor Bugbot\", status: \"queued\", started_at: \"2026-10-04T01:00:00Z\"}]"
+    run_stuck
+    [ "$status" -eq 0 ]
+    [ "$(jq -c sort <<<"$output")" = "[\"$a\",\"$b\",\"$d\",\"$e\"]" ]
+    # A finished run left behind does not hide a head from the sweep.
+    serve_run 5 completed
+    run_stuck
+    [ "$(jq length <<<"$output")" -eq 4 ]
+    # Past the cap, the pick follows shuf's order rather than the SHA order.
+    printf '#!/usr/bin/env bash\nsort -r\n' > "$STUB/bin/shuf"; chmod +x "$STUB/bin/shuf"
+    run_stuck ACG_STUCK_MAX=1
+    [ "$output" = "[\"$e\"]" ]
+    # A run still going will trigger its own evaluation.
+    serve_run 5 queued
+    run_stuck
+    [ "$output" = "[]" ]
+    [ -z "$(writes)" ]
+}
+
+# ---------- usage-capped Bugbot (#2410) ----------
+
+# queued_bugbot <started_at> — the green baseline plus a Cursor Bugbot run that
+# never left `queued`.
+queued_bugbot() {
+    replay final "$GREEN_EDIT | .check_runs += [{id: 999999999999, name: \"Cursor Bugbot\", status: \"queued\",
+        conclusion: null, started_at: \"$1\", completed_at: null, details_url: \"\", check_suite: {id: 999999999999}}]"
+    stub_gh; serve
+}
+
+# bugbot_says <login> <created_at> <body> — the PR's one conversation comment.
+bugbot_says() {
+    jq -n --arg u "$1" --arg t "$2" --arg b "$3" '[{user: {login: $u}, created_at: $t, body: $b}]' > "$STUB/bugbot.json"
+}
+CAPPED="<h3>Bugbot couldn't run - usage limit reached</h3>"
+
+@test "bugbot cap: a queued run its usage-limit comment answers does not hold the verdict (#2410)" {
+    queued_bugbot "2026-11-12T20:13:10Z"
+    bugbot_says "cursor[bot]" "2026-11-12T20:13:12Z" "$CAPPED"
+    run_live
+    [ "$(published)" = "completed/success" ]
+    [[ "$output" == *"CAPPED      Cursor Bugbot (queued)"* ]]
+}
+
+@test "bugbot cap: only cursor[bot]'s usage-limit comment about this run declares it" {
+    queued_bugbot "2026-11-12T20:13:10Z"
+    bugbot_says "cursor[bot]" "2026-11-12T20:13:12Z" "Bugbot is reviewing your changes"
+    run_live
+    [ "$(published)" = "in_progress/null" ]
+    [[ "$output" == *"PENDING     Cursor Bugbot (queued)"* ]]
+    bugbot_says "cursor[bot]" "2026-11-12T13:28:18Z" "$CAPPED"
+    run_live
+    [ "$(published)" = "in_progress/null" ]
+    bugbot_says "someone" "2026-11-12T20:13:12Z" "$CAPPED"
+    run_live
+    [ "$(published)" = "in_progress/null" ]
+}
+
+@test "bugbot cap: a run queued for less than the settle window stays pending, comments unread" {
+    queued_bugbot "$(jq -nr 'now | todateiso8601')"
+    bugbot_says "cursor[bot]" "$(jq -nr 'now | todateiso8601')" "$CAPPED"
+    run_live
+    [ "$(published)" = "in_progress/null" ]
+    [ ! -f "$STUB/bugbot.count" ]
+}
+
+@test "bugbot cap: an unreadable comment list leaves the run pending, not an evaluation error" {
+    queued_bugbot "2026-11-12T20:13:10Z"
+    bugbot_says "cursor[bot]" "2026-11-12T20:13:12Z" "$CAPPED"
+    touch "$STUB/bugbot.fail"
+    run_live
+    [ "$status" -eq 0 ]
+    [ "$(published)" = "in_progress/null" ]
+    [[ "$output" == *"PENDING     Cursor Bugbot (queued)"* ]]
+}
+
+@test "bugbot cap: a required Cursor Bugbot is never waived" {
+    queued_bugbot "2026-11-12T20:13:10Z"
+    bugbot_says "cursor[bot]" "2026-11-12T20:13:12Z" "$CAPPED"
+    run_live ACG_REQUIRED_CONTEXTS="Cursor Bugbot"
+    [ "$(published)" = "in_progress/null" ]
+}
+
+# ---------- live mode: whose project.config.json ----------
 
 # layer_tree <dir> — a minimal agent layer at <dir>: all-checks-green.sh, the gate
 # modules it sources, project-config.sh, and the LAYER's own project.config.json
@@ -657,9 +1159,23 @@ run_from_host() {
     shift
     run env -u ACG_REQUIRED_CONTEXTS -u PC_CONFIG_FILE -u PROJECT_ROOT -u AGENT_LAYER_ROOT \
         -u SMATCHET_PROJECT_CONFIG -u SMATCHET_PROJECT_ROOT_OVERRIDE \
-        PATH="$STUB/bin:$PATH" ACG_SLEEP_BIN=true ACG_REPO=o/r ACG_PR=2286 ACG_SHA="$HEAD_SHA" \
-        ACG_MAX_WAIT_SECONDS=0 "$@" \
+        PATH="$STUB/bin:$PATH" ACG_REPO=o/r ACG_SHA="$HEAD_SHA" "$@" \
         bash -c 'cd "$1" && bash agent-layer/agents/scripts/core/all-checks-green.sh' _ "$host"
+}
+
+@test "live: with no override the required set is the host config project-config.sh resolves" {
+    # A bare three-levels-up climb lands on agent-layer/ once the layer is a
+    # submodule, where the LAYER's own project.config.json would swap the layer's
+    # required contexts in while gating a host PR. The file must come from
+    # project-config.sh's resolution (here its SMATCHET_PROJECT_CONFIG rung).
+    local cfg="$BATS_TEST_TMPDIR/host-config.json"
+    jq -n '{branch_protection: {required_contexts: ["Host-only required lane"]}}' > "$cfg"
+    stub_gh; replay final "$GREEN_EDIT"; serve
+    run env -u ACG_REQUIRED_CONTEXTS -u PC_CONFIG_FILE PATH="$STUB/bin:$PATH" \
+        ACG_REPO=o/r ACG_SHA="$HEAD_SHA" SMATCHET_PROJECT_CONFIG="$cfg" bash "$ACG"
+    [ "$status" -eq 0 ]
+    [ "$(published)" = "in_progress/null" ]
+    [[ "$output" == *"NOT-YET     Host-only required lane"* ]]
 }
 
 @test "live: from a layer mounted as the host's agent-layer/ submodule, the HOST config's required set gates" {
@@ -669,9 +1185,9 @@ run_from_host() {
     layer_tree "$t/layer"
     host_tree "$t/host"
     git -C "$t/host" -c protocol.file.allow=always submodule add -q "$t/layer" agent-layer
-    stub_gh; replay final "$GREEN_EDIT"; serve runs; serve status; serve_pr "$HEAD_SHA"
+    stub_gh; replay final "$GREEN_EDIT"; serve
     run_from_host "$t/host"
-    [ "$status" -eq 1 ]
+    [ "$status" -eq 0 ]
     [[ "$output" == *"NOT-YET     Host-only required lane"* ]]
     [[ "$output" != *"Layer-only lane"* ]]
 }
@@ -683,434 +1199,13 @@ run_from_host() {
     host_tree "$t/host"
     layer_tree "$t/host/agent-layer"
     jq -n '{branch_protection: {required_contexts: ["Explicit file lane"]}}' > "$t/explicit.json"
-    stub_gh; replay final "$GREEN_EDIT"; serve runs; serve status; serve_pr "$HEAD_SHA"
+    stub_gh; replay final "$GREEN_EDIT"; serve
     run_from_host "$t/host" PROJECT_ROOT=.
-    [ "$status" -eq 1 ]
+    [ "$status" -eq 0 ]
     [[ "$output" == *"NOT-YET     Host-only required lane"* ]]
     [[ "$output" != *"Layer-only lane"* ]]
-    rm -f "$STUB"/*.count
     run_from_host "$t/host" PROJECT_ROOT=. PC_CONFIG_FILE="$t/explicit.json"
-    [ "$status" -eq 1 ]
+    [ "$status" -eq 0 ]
     [[ "$output" == *"NOT-YET     Explicit file lane"* ]]
     [[ "$output" != *"Host-only required lane"* ]]
-}
-
-@test "live: the first blocking red fails fast (one poll, ::error names it)" {
-    stub_gh; replay "2026-10-04T01:56:45Z"; serve runs; serve status; serve_pr "$HEAD_SHA"
-    run_live
-    [ "$status" -eq 1 ]
-    [ "$(cat "$STUB/runs.count")" -eq 1 ]
-    [[ "$output" == *"::error title=All checks green — blocking red::Bucket-E UI tests (Mesa headless GL) (failure)"* ]]
-}
-
-@test "live: a cancelled run whose newer twin registers during the grace re-poll does not fail" {
-    # Smatchet#2364: a two-label add started perf-pr-fast twice and its concurrency group
-    # cancelled the older run; the aggregate read the head before the newer run's check
-    # run was listed, and failed at once on a red the newer (green) run superseded.
-    stub_gh; serve_pr "$HEAD_SHA"
-    replay final "$GREEN_EDIT | setrun(\"TSan Linux subset (Clang)\"; \"cancelled\")"
-    serve runs.1; serve status
-    replay final "$GREEN_EDIT | setrun(\"TSan Linux subset (Clang)\"; \"cancelled\")
-                  | .check_runs += [{name: \"TSan Linux subset (Clang)\", status: \"completed\", conclusion: \"success\",
-                                     id: 999999999999, check_suite: {id: 999999999999}}]"
-    serve runs
-    run_live
-    [ "$status" -eq 0 ]
-    [[ "$output" == *"only cancelled check(s) are red: TSan Linux subset (Clang) (cancelled)"* ]]
-    [[ "$output" == *"PASS — every other check is terminal and green"* ]]
-}
-
-@test "live: a cancelled run still newest after the grace re-poll is red" {
-    stub_gh; serve_pr "$HEAD_SHA"
-    replay final "$GREEN_EDIT | setrun(\"TSan Linux subset (Clang)\"; \"cancelled\")"
-    serve runs; serve status
-    run_live ACG_SLEEP_BIN="$STUB/bin/sleeplog" ACG_SETTLE_SECONDS=7
-    [ "$status" -eq 1 ]
-    [ "$(cat "$STUB/runs.count")" -eq 2 ]
-    grep -qx 7 "$STUB/sleeps"
-    [[ "$output" == *"::error title=All checks green — blocking red::TSan Linux subset (Clang) (cancelled)"* ]]
-}
-
-TSAN_CANCELLED='setrun("TSan Linux subset (Clang)"; "cancelled")'
-PILLAR_QUEUED='.check_runs |= map(if .name == "Pillar 2 scanner" then .status = "queued" | .conclusion = null | .check_suite.id = 999999999998 else . end)'
-PILLAR_QUEUED_OLD='.check_runs |= map(if .name == "Pillar 2 scanner" then .status = "queued" | .conclusion = null | .check_suite.id = 1 else . end)'
-
-@test "live: a cancelled run is not judged while a newer suite is pending, and its late twin supersedes it" {
-    # Smatchet#2831: three hours of runner queue sat between the cancelled perf run and the newer
-    # run's job, which registers only after its `needs:` predecessor ran.
-    stub_gh; serve_pr "$HEAD_SHA"; serve_status_from_final
-    replay final "$GREEN_EDIT | $TSAN_CANCELLED | $PILLAR_QUEUED"
-    serve runs.1; serve runs.2; serve runs.3
-    replay final "$GREEN_EDIT | $TSAN_CANCELLED
-                  | .check_runs += [{name: \"TSan Linux subset (Clang)\", status: \"completed\", conclusion: \"success\",
-                                     id: 999999999999, check_suite: {id: 999999999999}}]"
-    serve runs
-    run_live
-    echo "$output"
-    [ "$status" -eq 0 ]
-    [ "$(grep -c 'may still be replaced by a newer run: TSan Linux subset (Clang) (cancelled)' <<<"$output")" -eq 3 ]
-}
-
-@test "live: a cancelled run nothing replaced is red once the pending checks are done" {
-    stub_gh; serve_pr "$HEAD_SHA"; serve_status_from_final
-    replay final "$GREEN_EDIT | $TSAN_CANCELLED | $PILLAR_QUEUED"
-    serve runs.1; serve runs.2
-    replay final "$GREEN_EDIT | $TSAN_CANCELLED"
-    serve runs
-    run_live
-    echo "$output"
-    [ "$status" -eq 1 ]
-    [ "$(cat "$STUB/runs.count")" -eq 4 ]
-    [[ "$output" == *"::error title=All checks green — blocking red::TSan Linux subset (Clang) (cancelled)"* ]]
-}
-
-@test "live: waiting for a cancelled run's replacement ends red at the budget" {
-    stub_gh; fake_clock; serve_pr "$HEAD_SHA"; serve_status_from_final
-    replay final "$GREEN_EDIT | $TSAN_CANCELLED | $PILLAR_QUEUED"
-    serve runs
-    run_live ACG_SLEEP_BIN="$STUB/bin/sleeplog" ACG_MAX_WAIT_SECONDS=300
-    echo "$output"
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"Red already: TSan Linux subset (Clang) (cancelled)"* ]]
-    [[ "$output" == *"RED         TSan Linux subset (Clang) (cancelled)"* ]]
-}
-
-@test "live: with three runs of one check, the cancelled middle one waits for the newest" {
-    # Run 1 finished, run 2 was cancelled by run 3, whose job has not registered yet.
-    stub_gh; serve_pr "$HEAD_SHA"; serve_status_from_final
-    MIDDLE='.check_runs += [{name: "TSan Linux subset (Clang)", status: "completed", conclusion: "cancelled",
-                             id: 999999999990, check_suite: {id: 999999999990}}]'
-    replay final "$GREEN_EDIT | $PILLAR_QUEUED | $MIDDLE"
-    serve runs.1; serve runs.2; serve runs.3
-    replay final "$GREEN_EDIT | $MIDDLE | .check_runs += [{name: \"TSan Linux subset (Clang)\", status: \"completed\",
-                  conclusion: \"success\", id: 999999999999, check_suite: {id: 999999999999}}]"
-    serve runs
-    run_live
-    echo "$output"
-    [ "$status" -eq 0 ]
-}
-
-@test "live: a cancelled run with nothing newer pending is red after one grace re-poll" {
-    # A job killed by its own timeout-minutes also concludes cancelled; no replacement is coming.
-    stub_gh; fake_clock; serve_pr "$HEAD_SHA"; serve_status_from_final
-    replay final "$GREEN_EDIT | $TSAN_CANCELLED | $PILLAR_QUEUED_OLD"
-    serve runs
-    run_live ACG_SLEEP_BIN="$STUB/bin/sleeplog" ACG_MAX_WAIT_SECONDS=900
-    echo "$output"
-    [ "$status" -eq 1 ]
-    [ "$(cat "$STUB/runs.count")" -eq 2 ]
-    [[ "$output" == *"blocking red::TSan Linux subset (Clang) (cancelled)"* ]]
-}
-
-@test "live: a wait after the grace re-poll earns a new grace once nothing newer is pending" {
-    stub_gh; fake_clock; serve_pr "$HEAD_SHA"; serve_status_from_final
-    replay final "$GREEN_EDIT | $TSAN_CANCELLED"; serve runs.1; serve runs
-    replay final "$GREEN_EDIT | $TSAN_CANCELLED | $PILLAR_QUEUED"; serve runs.2
-    run_live ACG_SLEEP_BIN="$STUB/bin/sleeplog" ACG_MAX_WAIT_SECONDS=900
-    echo "$output"
-    [ "$status" -eq 1 ]
-    [ "$(cat "$STUB/runs.count")" -eq 4 ]
-}
-
-@test "live: a cancelled red next to any other red still fails fast" {
-    stub_gh; serve_pr "$HEAD_SHA"
-    replay final "$GREEN_EDIT | setrun(\"TSan Linux subset (Clang)\"; \"cancelled\")
-                  | setrun(\"Bucket-E UI tests (Mesa headless GL)\"; \"failure\")"
-    serve runs; serve status
-    run_live
-    [ "$status" -eq 1 ]
-    [ "$(cat "$STUB/runs.count")" -eq 1 ]
-    [[ "$output" != *"only cancelled check(s) are red"* ]]
-}
-
-@test "live: all green passes only after a settle re-poll sees the same set" {
-    stub_gh; replay final "$GREEN_EDIT"; serve runs; serve status; serve_pr "$HEAD_SHA"
-    run_live
-    [ "$status" -eq 0 ]
-    [ "$(cat "$STUB/runs.count")" -eq 2 ]
-    [[ "$output" == *"PASS — every other check is terminal and green"* ]]
-}
-
-# serve_planlock_waiver <disposition label> <annotation messages jq array> — a
-# red Plan-lock gate on the head, plan-lock-out-of-band + the disposition on
-# the PR, and the red run's annotations at its check-run id.
-serve_planlock_waiver() {
-    replay final "$GREEN_EDIT | setrun(\"Plan-lock gate\"; \"failure\")"
-    serve runs; serve status
-    jq -n --arg h "$HEAD_SHA" --arg d "$1" \
-        '{head: {sha: $h}, state: "open", labels: [{name: "plan-lock-out-of-band"}, {name: $d}], body: ""}' > "$STUB/pr.json"
-    jq -n "$2 | map({annotation_level: \"failure\", message: .})" > "$STUB/ann.json"
-}
-
-@test "live: a plan-lock waiver naming the colliding slug read from the red run's annotations downgrades it" {
-    stub_gh
-    serve_planlock_waiver plan-lock-disposition:sibling-merged \
-        '["plan-lock-gate: '"'"'docs/plans/INDEX.md'"'"' overlaps the write set of plan-lock '"'"'sibling-merged'"'"', held by a different branch."]'
-    run_live
-    [ "$status" -eq 0 ]
-    [[ "$output" == *"DOWNGRADED  Plan-lock gate (failure)"* ]]
-    [ "$(cat "$STUB/ann.count")" -ge 1 ]
-}
-
-@test "live: a plan-lock waiver that names another slug stays red, and an annotation read error is retried" {
-    stub_gh
-    serve_planlock_waiver plan-lock-disposition:coordinated \
-        '["plan-lock-gate: '"'"'docs/plans/INDEX.md'"'"' overlaps the write set of plan-lock '"'"'sibling-merged'"'"', held by a different branch."]'
-    touch "$STUB/ann.1.fail"
-    run_live
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"GitHub API error (1/"* ]]
-    [[ "$output" == *"RED         Plan-lock gate (failure)"* ]]
-    [[ "$output" == *"names the colliding lock slug(s): sibling-merged."* ]]
-}
-
-@test "live: a check appearing during the settle window is waited for" {
-    stub_gh; serve_pr "$HEAD_SHA"
-    replay final "$GREEN_EDIT"; serve runs.1; serve status
-    replay final "$GREEN_EDIT | .check_runs += [{name: \"Late lane\", status: \"queued\", conclusion: null, id: 5, check_suite: {id: 100700000000}}]"
-    serve runs.2
-    replay final "$GREEN_EDIT | .check_runs += [{name: \"Late lane\", status: \"completed\", conclusion: \"success\", id: 5, check_suite: {id: 100700000000}}]"
-    serve runs
-    run_live
-    [ "$status" -eq 0 ]
-    [ "$(cat "$STUB/runs.count")" -eq 4 ]
-    [[ "$output" == *"waiting on: Late lane (queued)"* ]]
-}
-
-@test "live: a moved PR head voids the run (exit 1, superseded)" {
-    stub_gh; replay final "$GREEN_EDIT"; serve runs; serve status
-    serve_pr "1111111111111111111111111111111111111111"
-    run_live
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"superseded"* ]]
-}
-
-# merged_pr — serve the PR as merged (GitHub reports state closed + merged true).
-merged_pr() {
-    jq -n --arg h "$HEAD_SHA" '{head: {sha: $h}, state: "closed", merged: true, labels: [], body: ""}' > "$STUB/pr.json"
-}
-
-@test "live: a merged PR ends the run green as moot when no open PR shares its head" {
-    # Even with a red check on the head: there is no merge left to gate, and a
-    # FAILURE left on a merged head reads as a gate escape.
-    stub_gh; replay "2026-10-04T01:56:45Z"; serve runs; serve status; merged_pr
-    serve_assoc '[{number: 2286, state: "closed", head: {sha: $h}}]'
-    run_live
-    [ "$status" -eq 0 ]
-    [[ "$output" == *"verdict moot: PR is merged"* ]]
-    [[ "$output" != *"::error"* ]]
-}
-
-@test "live: a PR closed without merging ends red, never a moot green" {
-    # Check runs belong to the commit: a green here would also be the aggregate
-    # of any other PR on this head, re-armed by a later label or body edit.
-    stub_gh; replay "2026-10-04T01:56:45Z"; serve runs; serve status; serve_pr "$HEAD_SHA" closed
-    serve_assoc '[]'
-    run_live
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"PR closed::PR #2286 is closed without a merge"* ]]
-    [[ "$output" != *"verdict moot"* ]]
-}
-
-@test "live: a merged PR whose head another open PR shares ends red" {
-    stub_gh; replay final "$GREEN_EDIT"; serve runs; serve status; merged_pr
-    serve_assoc '[{number: 2286, state: "closed", head: {sha: $h}},
-                  {number: 2290, state: "open", head: {sha: $h}},
-                  {number: 2291, state: "open", head: {sha: "2222222222222222222222222222222222222222"}}]'
-    run_live
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"head shared::PR #2286 is merged, but open PR(s) #2290 share head"* ]]
-    [[ "$output" != *"#2291"* ]]
-    [[ "$output" != *"verdict moot"* ]]
-}
-
-@test "live: a merged PR whose associated-PR lookup fails ends red (fail-closed)" {
-    stub_gh; replay final "$GREEN_EDIT"; serve runs; serve status; merged_pr
-    serve_assoc '[]'
-    : > "$STUB/assoc.1.fail"
-    run_live
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"could not be listed"* ]]
-    [[ "$output" != *"verdict moot"* ]]
-}
-
-@test "live: still pending when the budget is spent -> timeout is red" {
-    stub_gh; replay "2026-10-04T01:43:54Z"; serve runs; serve status; serve_pr "$HEAD_SHA"
-    run_live ACG_MAX_WAIT_SECONDS=0
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"timed out"* ]]
-    [[ "$output" == *"PENDING     CodeQL analyze (c-cpp) (in_progress)"* ]]
-}
-
-@test "live: no sleep runs past the wait budget; API errors at the deadline report the pending set" {
-    # The API-error backoff (2 x poll, up to 300 s) used to ignore the deadline:
-    # nine failures could run ~27 min past the budget, beyond the job's
-    # timeout-minutes, so the runner killed the job before the script reported.
-    stub_gh; replay "2026-10-04T01:43:54Z"; serve runs; serve status; serve_pr "$HEAD_SHA"
-    fake_clock
-    for i in 2 3 4 5 6; do : > "$STUB/runs.$i.fail"; done
-    run_live ACG_SLEEP_BIN="$STUB/bin/sleeplog" ACG_MAX_WAIT_SECONDS=100 ACG_POLL_SECONDS=90
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"timed out::the GitHub API failed"* ]]
-    [[ "$output" == *"PENDING     CodeQL analyze (c-cpp) (in_progress)"* ]]
-    [ "$(awk '{ t += $1 } END { print t }' "$STUB/sleeps")" -le 100 ]
-}
-
-@test "live: transient API errors are retried; persistent ones fail closed (exit 2)" {
-    stub_gh; replay final "$GREEN_EDIT"; serve runs; serve status; serve_pr "$HEAD_SHA"
-    : > "$STUB/runs.1.fail"
-    run_live
-    [ "$status" -eq 0 ]
-    [[ "$output" == *"GitHub API error (1/10)"* ]]
-    rm -f "$STUB"/*.count
-    for i in 1 2 3; do : > "$STUB/runs.$i.fail"; done
-    run_live ACG_MAX_API_FAILURES=3
-    [ "$status" -eq 2 ]
-    [[ "$output" == *"GitHub API unavailable"* ]]
-}
-
-# ---------- live mode: REST budget (conditional requests + rate limit) ----------
-
-@test "live: an unchanged list is revalidated with If-None-Match (a free 304) and its cached body reused" {
-    stub_gh; replay final "$GREEN_EDIT"; serve runs; serve status; serve_pr "$HEAD_SHA"
-    run_live
-    [ "$status" -eq 0 ]
-    [[ "$output" == *"PASS — every other check is terminal and green"* ]]
-    # Poll 1 fetches; the settle poll's identical lists come back 304.
-    [ "$(cat "$STUB/runs.count")" -eq 2 ]
-    [ "$(wc -l < "$STUB/runs.304")" -eq 1 ]
-    [ "$(wc -l < "$STUB/status.304")" -eq 1 ]
-}
-
-@test "live: every page of a paginated list is read (a red on a later page still fails fast)" {
-    stub_gh; replay "2026-10-04T01:56:45Z"; serve runs; serve status; serve_pr "$HEAD_SHA"
-    run_live ACG_PER_PAGE=5
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"blocking red::Bucket-E UI tests (Mesa headless GL) (failure)"* ]]
-    [ "$(cat "$STUB/runs.count")" -gt 1 ]
-    # A full green head across pages passes, and the settle poll is all 304s.
-    rm -f "$STUB"/*.count "$STUB"/*.304
-    replay final "$GREEN_EDIT"; serve runs; serve status
-    run_live ACG_PER_PAGE=20
-    [ "$status" -eq 0 ]
-    pages="$(( ($(jq '.check_runs | length' "$SNAP") + 19) / 20 ))"
-    [ "$(cat "$STUB/runs.count")" -eq $(( pages * 2 )) ]
-    [ "$(wc -l < "$STUB/runs.304")" -eq "$pages" ]
-}
-
-@test "live: a low REST budget widens the poll interval x4" {
-    stub_gh; serve_pr "$HEAD_SHA"
-    replay "2026-10-04T01:43:54Z"; serve runs.1; serve status.1
-    replay final "$GREEN_EDIT"; serve runs; serve status
-    echo 150 > "$STUB/rl"
-    run_live ACG_SLEEP_BIN="$STUB/bin/sleeplog" ACG_POLL_SECONDS=90
-    [ "$status" -eq 0 ]
-    [[ "$output" == *"REST budget low (150 calls left) — poll interval widened to 360s"* ]]
-    [ "$(head -n 1 "$STUB/sleeps")" -eq 360 ]
-}
-
-@test "live: a nearly exhausted REST budget pauses polling until the reset, within the wait budget" {
-    stub_gh; serve_pr "$HEAD_SHA"
-    replay "2026-10-04T01:43:54Z"; serve runs.1; serve status.1
-    replay final "$GREEN_EDIT"; serve runs; serve status
-    echo 10 > "$STUB/rl"; echo 900 > "$STUB/rl.after-sleep"
-    echo $(( $(date +%s) + 1000 )) > "$STUB/reset"
-    run_live ACG_SLEEP_BIN="$STUB/bin/sleeplog"
-    [ "$status" -eq 0 ]
-    [[ "$output" == *"has 10 REST calls left; pausing polls"* ]]
-    [ "$(head -n 1 "$STUB/sleeps")" -ge 1000 ]
-    # The pause never outlasts the wait budget.
-    rm -f "$STUB"/*.count "$STUB"/*.304 "$STUB/sleeps"
-    echo 10 > "$STUB/rl"; echo 900 > "$STUB/rl.after-sleep"
-    run_live ACG_SLEEP_BIN="$STUB/bin/sleeplog" ACG_MAX_WAIT_SECONDS=120
-    [ "$status" -eq 0 ]
-    [ "$(head -n 1 "$STUB/sleeps")" -le 120 ]
-}
-
-@test "live: a rate-limited 403 pauses until the reset instead of counting as an API failure" {
-    stub_gh; replay final "$GREEN_EDIT"; serve runs; serve status; serve_pr "$HEAD_SHA"
-    : > "$STUB/runs.1.ratelimited"
-    echo 900 > "$STUB/rl.after-sleep"
-    echo $(( $(date +%s) + 600 )) > "$STUB/reset"
-    run_live ACG_SLEEP_BIN="$STUB/bin/sleeplog" ACG_MAX_API_FAILURES=1
-    [ "$status" -eq 0 ]
-    [[ "$output" == *"rate-limited by GitHub"* ]]
-    [[ "$output" != *"GitHub API error"* ]]
-    [ "$(head -n 1 "$STUB/sleeps")" -ge 600 ]
-}
-
-# ---------- usage-capped Bugbot (#2410) ----------
-
-# queued_bugbot <started_at> — the green baseline plus a Cursor Bugbot run that
-# never left `queued`.
-queued_bugbot() {
-    replay final "$GREEN_EDIT | .check_runs += [{id: 999999999999, name: \"Cursor Bugbot\", status: \"queued\",
-        conclusion: null, started_at: \"$1\", completed_at: null, details_url: \"\", check_suite: {id: 999999999999}}]"
-    stub_gh; serve runs; serve status; serve_pr "$HEAD_SHA"
-}
-
-# bugbot_says <login> <created_at> <body> — the PR's one conversation comment.
-bugbot_says() {
-    jq -n --arg u "$1" --arg t "$2" --arg b "$3" '[{user: {login: $u}, created_at: $t, body: $b}]' > "$STUB/bugbot.json"
-}
-CAPPED="<h3>Bugbot couldn't run - usage limit reached</h3>"
-
-@test "bugbot cap: a queued run its usage-limit comment answers does not hold the verdict (#2410)" {
-    queued_bugbot "2026-11-12T20:13:10Z"
-    bugbot_says "cursor[bot]" "2026-11-12T20:13:12Z" "$CAPPED"
-    run_live
-    [ "$status" -eq 0 ]
-    [[ "$output" == *"CAPPED      Cursor Bugbot (queued)"* ]]
-    # The comments are read once; an established cap is not re-fetched.
-    [ "$(cat "$STUB/bugbot.count")" -eq 1 ]
-}
-
-@test "bugbot cap: a queued run with no usage-limit comment still holds the verdict" {
-    queued_bugbot "2026-11-12T20:13:10Z"
-    bugbot_says "cursor[bot]" "2026-11-12T20:13:12Z" "Bugbot is reviewing your changes"
-    run_live ACG_MAX_WAIT_SECONDS=0
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"PENDING     Cursor Bugbot (queued)"* ]]
-}
-
-@test "bugbot cap: a usage-limit comment from an earlier head does not cover this run" {
-    queued_bugbot "2026-11-12T20:13:10Z"
-    bugbot_says "cursor[bot]" "2026-11-12T13:28:18Z" "$CAPPED"
-    run_live ACG_MAX_WAIT_SECONDS=0
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"PENDING     Cursor Bugbot (queued)"* ]]
-}
-
-@test "bugbot cap: only cursor[bot] can declare it" {
-    queued_bugbot "2026-11-12T20:13:10Z"
-    bugbot_says "someone" "2026-11-12T20:13:12Z" "$CAPPED"
-    run_live ACG_MAX_WAIT_SECONDS=0
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"PENDING     Cursor Bugbot (queued)"* ]]
-}
-
-@test "bugbot cap: a run queued for less than the settle window stays pending, comments unread" {
-    queued_bugbot "$(jq -nr 'now | todateiso8601')"
-    bugbot_says "cursor[bot]" "$(jq -nr 'now | todateiso8601')" "$CAPPED"
-    run_live ACG_MAX_WAIT_SECONDS=0
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"PENDING     Cursor Bugbot (queued)"* ]]
-    [ ! -f "$STUB/bugbot.count" ]
-}
-
-@test "bugbot cap: an unreadable comment list leaves the run pending, not an API failure" {
-    queued_bugbot "2026-11-12T20:13:10Z"
-    bugbot_says "cursor[bot]" "2026-11-12T20:13:12Z" "$CAPPED"
-    touch "$STUB/bugbot.1.fail"
-    run_live ACG_MAX_WAIT_SECONDS=0 ACG_MAX_API_FAILURES=1
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"PENDING     Cursor Bugbot (queued)"* ]]
-}
-
-@test "bugbot cap: a required Cursor Bugbot is never waived" {
-    queued_bugbot "2026-11-12T20:13:10Z"
-    bugbot_says "cursor[bot]" "2026-11-12T20:13:12Z" "$CAPPED"
-    run_live ACG_REQUIRED_CONTEXTS="Cursor Bugbot" ACG_MAX_WAIT_SECONDS=0
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"PENDING     Cursor Bugbot (queued)"* ]]
 }

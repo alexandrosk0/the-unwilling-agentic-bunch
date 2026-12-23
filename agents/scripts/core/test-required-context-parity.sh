@@ -18,6 +18,8 @@
 #        (lib/ci-check-resolve.sh). FAIL CLOSED if unresolvable — an
 #        unresolvable required context IS the deadlock risk (it can never report
 #        on a PR whose paths the orphaned/renamed workflow no longer matches).
+#        A context a workflow publishes through the Checks API resolves through
+#        its `# ci-required-context: api-reported <name>` marker instead.
 #     2. Assert the emitting workflow's `on.pull_request` has NO `paths:` /
 #        `paths-ignore:` filter — UNLESS that workflow carries the documented
 #        self-gate marker `# ci-required-context: self-gated` (the #884 shape:
@@ -113,7 +115,8 @@ EOF
         echo "  FAIL   '$name' — emitted by $wf job '$job' whose workflow does not run on" >&2
         echo "         pull_request. A required context not produced on PRs holds every PR" >&2
         echo "         BLOCKED forever (#880/#881/#882 class). Add 'pull_request:' to the" >&2
-        echo "         emitting workflow's on: triggers (branches: [develop])." >&2
+        echo "         emitting workflow's on: triggers (branches: [develop]); a context marked" >&2
+        echo "         api-reported needs a workflow_run trigger on completed runs instead." >&2
         return 1
     fi
     if [ "$paths" = "true" ] && [ "$self" != "true" ]; then
@@ -127,7 +130,7 @@ EOF
     local note=""
     [ "$self" = "true" ] && note=" [self-gated]"
     [ "$templated" = "true" ] && note="$note [templated-prefix]"
-    echo "  OK     '$name' -> $wf job '$job' (unconditional pull_request)$note"
+    echo "  OK     '$name' -> $wf job '$job' (reports on every pull request)$note"
     return 0
 }
 

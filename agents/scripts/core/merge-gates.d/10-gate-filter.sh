@@ -156,7 +156,7 @@ _MG_GATE_FILTER_TEMPLATE="$_MG_JQ_DISPOSITION_DEF"'
    | group_by(._k) | map(sort_by([._r, (.startedAt // "")]) | .[-1])
    | map(del(._k, ._r))) as $ctxAll
 # The All-checks-green aggregate re-derives THIS verdict for native auto-merge;
-# counting it would only add a stale red (it never re-runs itself), so skip it.
+# counting it would only add a verdict that lags the checks it reads, so skip it.
 | ([$ctxAll[] | select(.__typename != "CheckRun" or .name != "All checks green (block-on-any-red)")]) as $ctx
 # $dupMasked — check NAMES where the dedup above discarded a BLOCKING context
 # from a DIFFERENT check suite than the one it kept. With the suite-aware key the
