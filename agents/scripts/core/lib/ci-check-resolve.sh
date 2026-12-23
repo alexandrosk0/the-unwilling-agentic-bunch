@@ -34,6 +34,14 @@
 #   anywhere in that workflow file. The parity gate treats a self-gate-marked
 #   context as parity-OK even if (hypothetically) a filter were present.
 #
+# API-REPORTED MARKER:
+#   A context published through the Checks API by a job of another name (the
+#   All-checks-green aggregate) is declared by its workflow with
+#       # ci-required-context: api-reported <exact context name>
+#   It resolves to the job that holds `checks: write`; with no such job the name
+#   stays UNRESOLVABLE. It counts as reported on pull requests when the workflow
+#   runs on `workflow_run` completions, which carry no paths filter.
+#
 # API (source this file, then call):
 #   ci_resolve_check "<check name>"
 #       Emits one TAB-separated record to stdout and returns 0 on resolve:
@@ -86,7 +94,7 @@ ci_resolve_check() {
 
     # Pass the check-name + dir through argv (never interpolated into source).
     CI_RESOLVE_NAME="$name" CI_RESOLVE_WFDIR="$wf_dir" "$py" - <<'PY'
-import glob, os, sys
+import glob, os, re, sys
 
 try:
     import yaml
@@ -98,6 +106,21 @@ name = os.environ["CI_RESOLVE_NAME"]
 wf_dir = os.environ["CI_RESOLVE_WFDIR"]
 
 SELF_GATE_MARKER = "# ci-required-context: self-gated"
+API_REPORTED_RE = re.compile(r"(?m)^# ci-required-context: api-reported (\S.*?)[ \t]*$")
+
+
+def on_workflow_run_completed(on):
+    """True iff this workflow runs when another workflow completes."""
+    blk = on.get("workflow_run") if isinstance(on, dict) else None
+    if not isinstance(blk, dict) or not blk.get("workflows"):
+        return False
+    types = blk.get("types", ["completed"])
+    return "completed" in ([types] if isinstance(types, str) else types)
+
+
+def writes_checks(job):
+    perms = job.get("permissions") if isinstance(job, dict) else None
+    return isinstance(perms, dict) and perms.get("checks") == "write"
 
 
 def pr_block(on):
@@ -165,6 +188,16 @@ for path in sorted(glob.glob(os.path.join(wf_dir, "*.yml")) +
             "self_gated": self_gated,
             "pr_triggered": is_pr,
         }))
+    writer = next((j for j, job in jobs.items() if writes_checks(job)), None)
+    if writer is not None:
+        for context in API_REPORTED_RE.findall(raw):
+            records.append((context, False, {
+                "workflow_file": wf_file,
+                "job_id": str(writer),
+                "has_pr_paths_filter": False,
+                "self_gated": self_gated,
+                "pr_triggered": on_workflow_run_completed(on),
+            }))
 
 
 def emit(status, rec, templated):

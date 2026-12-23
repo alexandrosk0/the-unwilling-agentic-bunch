@@ -126,6 +126,27 @@ is **FALSE** (run the full desktop suite) on any uncertainty or any non-android,
 non-docs path. The two workflows compute `android_only` independently with the
 same tolerated set, so they agree on what counts as android-only.
 
+## Pattern E — context published through the Checks API (for a verdict ABOUT other checks)
+
+A required check that depends on the other checks cannot be a job on the PR: it
+would hold a runner while it waits for runners. `All checks green
+(block-on-any-red)` runs on `workflow_run` instead, reads the head once per
+finished workflow, and publishes the context as a check run on the PR head.
+
+- Create the check run with the workflow's `GITHUB_TOKEN`. A context pinned by
+  `branch_protection.required_checks_app_id` accepts no other app.
+- List every PR-triggered workflow under `on.workflow_run.workflows`; there is no
+  wildcard, and an unlisted workflow that finishes last leaves the context pending
+  until the scheduled sweep (`all-checks-green.sh --list-stuck`) re-evaluates it.
+  `tests/bats/all_checks_green.bats` fails when the list and the workflows differ.
+- `workflow_run` carries a write token: never check out or run the PR's code.
+- Declare the name in the workflow file as
+  `# ci-required-context: api-reported <exact context name>`, so the parity gate can
+  resolve it (no job has that name).
+- The workflow runs from the default branch only. A PR that introduces or replaces
+  such a context cannot report it on itself; run the PR branch's copy once by hand
+  (`workflow_dispatch` with the head SHA) when every other check is green.
+
 ## Pattern D — masked step inside a blocking check (step-level `continue-on-error`, not job-level)
 
 Under block-on-any-red the CHECK always gates (any non-advisory-named red

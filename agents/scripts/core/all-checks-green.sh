@@ -9,9 +9,10 @@
 # git-janitor / the merge-watcher — so every other arm path (a harness auto-merge
 # tool, a GitHub-MCP tool, the web UI, bare `gh pr merge --auto`) merged past a
 # red or still-pending NON-required check. This script turns block-on-any-red into
-# ONE check GitHub itself can require: it polls the PR head's check runs + commit
-# statuses until every OTHER check is terminal, fails fast on the first blocking
-# red, and passes only when everything is terminal and green.
+# ONE check GitHub itself can require: it reads the PR head's workflow runs, check
+# runs and commit statuses ONCE, publishes the verdict as a check run on that head
+# and exits. It never waits: the workflow runs it again each time another workflow
+# finishes, so no runner is held while checks are pending.
 #
 # RULES — the CI half of merge-gates.d/10-gate-filter.sh, ported to the REST
 # checks API (the GraphQL GATE_FILTER also scores CodeRabbit / Bugbot / comments /
@@ -23,13 +24,25 @@
 #     twin in an older suite does not count. A cancelled twin in a NEWER suite
 #     does count, and stays red: GitHub's required-check evaluation reads the
 #     newest run too (`405 ... is cancelled`). Its red line names the run to
-#     re-run (merge-gates.md § The 405 ... is cancelled recovery), since a re-run
-#     of this aggregate alone cannot clear it. Runs are fetched with filter=all so
-#     a queued / in-progress re-run attempt is never hidden behind the completed
-#     attempt it replaces;
+#     re-run (merge-gates.md § The 405 ... is cancelled recovery). Runs are
+#     fetched with filter=all so a queued / in-progress re-run attempt is never
+#     hidden behind the completed attempt it replaces;
 #   * red = a completed run concluding failure / timed_out / cancelled /
 #     action_required / startup_failure, or a status in failure / error;
 #     pending = a run not yet completed, or a status in pending / expected;
+#   * unfinished workflow run = pending. A job behind `needs:` has no check run
+#     until its dependency ends, and a run that replaces a cancelled one can exist
+#     before its checks do, so an all-green check list is not proof on its own:
+#     every workflow run on the head must have finished. While one has not, a head
+#     whose only reds are cancelled checks is pending rather than red (the
+#     replacement decides). An advisory job never turns the verdict red, but it
+#     does delay green until the workflow run that hosts it ends;
+#   * a workflow run can end badly with no red job to read (a workflow file that
+#     does not parse, a run cancelled while it waited), so the newest run of a
+#     workflow is itself red when it concluded red and none of its jobs did. One
+#     exception: a cancelled run counts for nothing when another run of the same
+#     workflow succeeded, or has a red job, on the head. Two events in the same second can make a
+#     concurrency group cancel the NEWER run and keep the older, whose jobs decide;
 #   * advisory-name exemption — a check whose NAME contains "advisory" (any case)
 #     never blocks, unless it is itself a required context;
 #   * self-exclusion — every run / status named exactly like this check;
@@ -56,73 +69,64 @@
 #     unapplied and the aggregate red (fail closed). The poller's
 #     stale-override freshness conjunct is NOT ported: the two label-reactive
 #     checks it guards are themselves required contexts, so GitHub still waits on
-#     their post-label re-run directly, and the settle re-poll below sees a re-run
-#     that lands after the label.
+#     their post-label re-run directly, and that re-run's completion triggers a
+#     fresh evaluation.
 #
-# LIVE MODE (default — the workflow): env ACG_REPO (owner/name), ACG_PR, ACG_SHA
-# (the PR head the run is attached to); GH_TOKEN for `gh api`. Polls every
-# ACG_POLL_SECONDS (default 90, floor 30). REST BUDGET — each poll reads 2-3
-# lists from the 1,000/h per-repo GITHUB_TOKEN budget every workflow shares, so:
-#   * every GET is conditional (If-None-Match with the ETag of the last 200 for
-#     that page); an unchanged list answers 304, which GitHub does not count
-#     against the rate limit, and the cached body is reused;
-#   * X-RateLimit-Remaining is read off every response: below ACG_RL_LOW
-#     (default 200) the poll interval widens x4; below ACG_RL_STOP (default 50),
-#     or on a rate-limited 403/429, polling pauses until X-RateLimit-Reset (the
-#     check stays pending meanwhile; the wait budget still bounds it).
-# Failure modes:
-#   * first blocking red -> exit 1 at once (fail fast), except when every red is a
-#     cancelled check run: a concurrency-cancelled run's newer twin can register
-#     seconds later, so that exact set gets one ACG_SETTLE_SECONDS re-poll, and
-#     is red only if it is still the newest afterwards;
-#   * all terminal + green -> re-poll after ACG_SETTLE_SECONDS (default 60) and
-#     pass only if the check set is unchanged (late checks: a dependent job, the
-#     code-scanning result check, a label-triggered re-run);
-#   * PR head moved -> exit 1 (this run's verdict is void; the new head gets
-#     its own run);
-#   * PR merged -> exit 0 with a "verdict moot" notice: a red here would leave
-#     a FAILURE check on nearly every merged head (a merge through
-#     safe-merge.sh does not wait for this check), which reads as a gate escape
-#     to anything auditing merged heads. Not when another OPEN PR has the same
-#     head SHA (or that cannot be confirmed): check runs belong to the commit,
-#     not the PR, so a green published here would read as THAT PR's aggregate
-#     too -> exit 1;
-#   * PR closed without merging -> exit 1, for the same reason: a later label
-#     or body edit on the closed PR must not turn a shared head green;
-#   * still pending at ACG_MAX_WAIT_SECONDS (default 10200 = 170 min) -> exit 1
-#     (a timeout is red, fail-closed; re-running the job or any label change
-#     clears it). The budget must outlast the slowest LEGITIMATE path, not the
-#     typical one: CodeQL analyze alone may run its 90-min timeout-minutes, and
-#     Windows + MSVC (45) feeds Bucket-E (45) serially, each after queueing for
-#     a runner — 170 min covers either with queue slack. The workflow's
-#     timeout-minutes sits above budget + the longest post-deadline sleep, so
-#     the script, not the runner, reports the pending set (bats pins it);
-#   * ACG_MAX_API_FAILURES (default 10) consecutive API failures -> exit 2;
-#     failures still running when the budget is spent end as a timeout (exit 1,
-#     with the last judged pending set). No sleep — poll, backoff, rate-limit
-#     pause — runs past the budget; only the settle re-poll gets its grace.
-# The PR (head, state, labels, body) is re-read every ACG_PR_REFRESH_POLLS
-# (default 5) polls and always before a terminal verdict.
+# LIVE MODE (default — the workflow): one evaluation of one commit, no sleep.
+# Env: ACG_REPO (owner/name), ACG_SHA (the commit), GH_TOKEN with checks: write
+# plus read on actions, statuses and pull requests.
+#   * The PRs judged are the OPEN ones into ACG_BASE (default: the config's
+#     branch_protection.branch) whose head is ACG_SHA right now. None (superseded
+#     head, merged, closed) -> nothing is published, exit 0: a new head has no
+#     aggregate until its own evaluation, and an absent required check blocks.
+#   * Check runs belong to the commit, so when several PRs share the head the
+#     strictest verdict (red > pending > green) is published for all of them.
+#   * The verdict is a check run named ACG_SELF: `completed` success / failure, or
+#     `in_progress` while anything is pending. It must be a check run, not a commit
+#     status: branch protection pins the context to an app
+#     (branch_protection.required_checks_app_id) and the poller skips the aggregate
+#     by check-run name. The response's app id is checked against that pin.
+#   * An unfinished aggregate run is updated in place; a finished one is never
+#     reopened — a newer run supersedes it, so a green that no longer holds is
+#     replaced by a pending or red one. An unchanged verdict is not re-posted.
+#   * ACG_DONE_RUN_ID / _ATTEMPT / _CONCLUSION: the workflow run whose completion
+#     triggered this evaluation. It counts as finished, with that conclusion, even if
+#     the runs list still lags: no later event would correct that pending verdict. A
+#     finished run whose conclusion is unknown counts as unfinished.
+#   * Any read failure (after 3 immediate attempts) -> the aggregate is published
+#     as pending, so an earlier green cannot outlive it, and exit 2. Re-running the
+#     job clears it, as does the next evaluation.
+#   * Evaluations of one commit must not overlap (a slow one could publish an older
+#     verdict last): the workflow's per-commit concurrency group serializes them.
+#
+# STUCK MODE: --list-stuck (env ACG_REPO, GH_TOKEN with read scopes) prints a JSON
+# array of the open PR heads whose aggregate is missing, unfinished or older than
+# another check's result although no workflow run is left to trigger an evaluation: a
+# lost event, a third-party check that finished last, a failed evaluation. At most
+# ACG_STUCK_MAX (default 20), picked at random when there are more.
+# The workflow's schedule evaluates exactly those. One or two reads per open PR.
 #
 # FIXTURE MODE: --fixture <json> evaluates one snapshot and exits — bats replays
-# the #2286 check list through it. The JSON carries `check_runs` / `statuses`
-# (REST shapes), optional `labels`, `body`, `required_contexts`, `self`, and
-# `planlock_annotations` (the red Plan-lock gate run's failure messages; absent
-# or null reads as unreadable).
+# the #2286 check list through it. The JSON carries `check_runs` / `statuses` /
+# `workflow_runs` (REST shapes), optional `labels`, `body`, `required_contexts`,
+# `self`, and `planlock_annotations` (the red Plan-lock gate run's failure
+# messages; absent or null reads as unreadable).
 #
-# Env (both modes): ACG_SELF (this check's name), ACG_REQUIRED_CONTEXTS
-# (NEWLINE-separated — check names can contain commas; overrides the fixture's /
-# project.config.json's set — set but empty disables the required-absent rule).
-# Test seams: ACG_SLEEP_BIN (default `sleep`), ACG_PER_PAGE (default 100).
+# Env (both modes): ACG_SELF (this check's name), ACG_SELF_WORKFLOW (the path of
+# the workflow that runs this script; its own runs and jobs are never judged),
+# ACG_REQUIRED_CONTEXTS (NEWLINE-separated — check names can contain commas;
+# overrides the fixture's / project.config.json's set — set but empty disables the
+# required-absent rule). ACG_DETAILS_URL (live: the check run's link).
+# Test seam: ACG_PER_PAGE (default 100).
 #
-# Exit: 0 success / verdict moot (PR merged, head not shared) · 1 failure (red,
-#       timeout, superseded, closed unmerged) · 2 usage / API error · 3 pending
-#       (fixture mode only).
+# Exit: live — 0 verdict published or nothing to judge · 2 usage / API error.
+#       fixture — 0 success · 1 failure · 2 usage error · 3 pending.
 # Tests: tests/bats/all_checks_green.bats.
 # ----------------------------------------------------------------------------
 set -uo pipefail
 
 SELF_NAME="${ACG_SELF:-All checks green (block-on-any-red)}"
+SELF_WORKFLOW="${ACG_SELF_WORKFLOW:-.github/workflows/all-checks-green.yml}"
 # The HOST's project.config.json (its required contexts), never the layer's own.
 # First hit wins:
 #   1. PC_CONFIG_FILE — an exact file (the host workflow passes
@@ -178,19 +182,30 @@ for _acg_fn in _mg_planlock_gate_slugs _mg_planlock_summary_slugs _mg_planlock_s
 done
 unset _acg_fn
 
-# Shared jq defs (input: the poll document {check_runs, statuses, labels, body,
-# planlock_annotations}):
+# acg_jq — jq with the $self / $selfwf bindings ACG_DEFS needs.
+acg_jq() { jq --arg self "$SELF_NAME" --arg selfwf "$SELF_WORKFLOW" "$@"; }
+
+# Shared jq defs (input: the document {check_runs, statuses, workflow_runs, labels,
+# body, planlock_annotations}; bound through acg_jq):
 #   acg_labels — the label names;
-#   acg_runs($self) — the latest run per check name (see RULES), as
+#   acg_red_runs — the workflow runs that ended red without a red job on the head;
+#   acg_unfinished — the workflow runs still going, this workflow's own excluded;
+#   acg_runs — the latest run per check name (see RULES), as
 #     {kind, name, id, cancelled, state, detail};
-#   acg_planlock_waiver_id($self) — the id of the red "Plan-lock gate" run that
+#   acg_planlock_waiver_id — the id of the red "Plan-lock gate" run that
 #     plan-lock-out-of-band + a plan-lock-disposition would waive (empty when no
 #     waiver is in play). The per-slug rule reads that run's annotations.
 # shellcheck disable=SC2016  # single-quoted jq program — $-refs are jq variables
 ACG_DEFS="$_MG_JQ_DISPOSITION_DEF"'
 def acg_labels: [.labels[]? | if type == "object" then (.name // "") else . end];
-def acg_runs($self):
-  [.check_runs[]? | select((.name // "") != $self)]
+def acg_own: ((.path // "") | sub("@.*$"; "")) == $selfwf;
+def acg_unfinished: [.workflow_runs[]? | select((acg_own | not) and ((.status // "") != "completed" or .conclusion == null))];
+def acg_red: IN("failure", "timed_out", "cancelled", "action_required", "startup_failure");
+def acg_runs:
+  ([.workflow_runs[]? | select(acg_own) | .id | tostring]) as $own
+  | [.check_runs[]? | select((.name // "") != $self)
+     | select(((.details_url // "") | (capture("/actions/runs/(?<r>[0-9]+)") // {r: ""}).r) as $r
+              | ($own | any(. == $r)) | not)]
   | group_by(.name // "")
   | map(sort_by([(.check_suite.id // 0), (.id // 0)]) as $g
         | $g[-1] + {staleTwin: ((($g[-1].conclusion // "") == "cancelled")
@@ -198,23 +213,37 @@ def acg_runs($self):
                                                     and (.conclusion // "") != "cancelled")))})
   | map({kind: "check", name: (.name // ""), id: (.id // 0), cancelled: ((.conclusion // "") == "cancelled"),
          state: (if (.status // "") != "completed" then "pending"
-                 elif ((.conclusion // "") | IN("failure", "timed_out", "cancelled", "action_required", "startup_failure")) then "fail"
+                 elif ((.conclusion // "") | acg_red) then "fail"
                  else "pass" end),
          detail: (if (.status // "") != "completed" then (.status // "queued")
                   elif .staleTwin then "cancelled in a newer workflow run, which GitHub evaluates; re-run that run: \(.details_url // "its details page"), see merge-gates.md § The 405 ... is cancelled recovery"
                   else (.conclusion // "none") end)});
-def acg_planlock_waiver_id($self):
+def acg_red_runs:
+  ([.check_runs[]? | {r: ((.details_url // "") | (capture("/actions/runs/(?<r>[0-9]+)") // {r: ""}).r),
+                      red: (.status == "completed" and ((.conclusion // "") | acg_red))}]) as $jobs
+  | [.workflow_runs[]? | select(acg_own | not) | .rid = (.id | tostring)]
+  | group_by(.path // .name // "")
+  | map(. as $twins | max_by(.id)
+        | select(.status == "completed" and ((.conclusion // "") | acg_red))
+        | .rid as $rid
+        | select($jobs | any(.r == $rid and .red) | not)
+        | select((.conclusion == "cancelled"
+                  and ($twins | any(.rid as $t | .conclusion as $c | $t != $rid
+                                    and ($jobs | any(.r == $t and (.red or $c == "success")))))) | not)
+        | {kind: "run", name: "workflow run: \(.name // "?")", id: .id, cancelled: (.conclusion == "cancelled"), state: "fail",
+           detail: "\(.conclusion) with no red job to show for it; re-run it: \(.html_url // "see the Actions tab")"});
+def acg_planlock_waiver_id:
   acg_labels as $labels
   | if ($labels | any(. == "plan-lock-out-of-band"))
        and disposition($labels; .body; "plan-lock-disposition")
-    then (acg_runs($self) | map(select(.name == "Plan-lock gate" and .state == "fail")) | .[0].id // empty)
+    then (acg_runs | map(select(.name == "Plan-lock gate" and .state == "fail")) | .[0].id // empty)
     else empty end;
 '
 
-# The verdict program. Input: the poll document; $self: this check's name; $req:
+# The verdict program. Input: the document; $req:
 # required-context names; $plnamed: whether the plan-lock per-slug rule passed
 # (planlock_slugs_named). Output: {verdict, failing, pending, absent,
-# downgraded, exempt, total, fingerprint}.
+# downgraded, exempt, total}.
 # shellcheck disable=SC2016  # single-quoted jq program — $-refs are jq variables
 ACG_FILTER="$ACG_DEFS"'
 acg_labels as $labels
@@ -226,7 +255,8 @@ acg_labels as $labels
 | disposition($labels; .body; "cr-disposition") as $crdisp
 | disposition($labels; .body; "plan-lock-disposition") as $planlockdisp
 | ([$req[] | select(. != $self)]) as $reqNames
-| acg_runs($self) as $runs
+| acg_runs as $runs
+| acg_unfinished as $unfinished
 | ([.statuses[]? | select((.context // "") != $self)]
    | group_by(.context // "")
    | map(sort_by([(.updated_at // .created_at // ""), (.id // 0)]) | .[-1])
@@ -235,7 +265,7 @@ acg_labels as $labels
                   elif ((.state // "") | IN("pending", "expected")) then "pending"
                   else "pass" end),
           detail: (.state // "none")})) as $stats
-| ($runs + $stats) as $all
+| ($runs + $stats + acg_red_runs) as $all
 | ([$all[].name]) as $seen
 | ([$reqNames[] | . as $n | select(($seen | any(. == $n)) | not)]) as $absent
 | def exempt: (.name | ascii_downcase | contains("advisory"))
@@ -248,21 +278,20 @@ acg_labels as $labels
                   or ($intent and .kind == "check" and .name == "Intent section")
                   or ($planlock and $planlockdisp and $plnamed and .kind == "check" and .name == "Plan-lock gate")
                   or crwaived;
-  def show: "\(.name) (\(.detail))";
+  def show: "\(.name) (\(.detail))" | gsub("[[:cntrl:]]"; " ");
   ([$all[] | select(.state == "fail" and (exempt | not) and (downgraded | not))]) as $failing
 | ([$all[] | select(.state == "pending" and (exempt | not) and (crwaived | not))]) as $pending
-| {verdict: (if ($failing | length) > 0 then "failure"
-             elif (($pending | length) + ($absent | length)) > 0 then "pending"
+| (($unfinished | length) > 0 and ($failing | all(.cancelled == true))) as $replaceable
+| {verdict: (if ($failing | length) > 0 and ($replaceable | not) then "failure"
+             elif (($failing | length) + ($pending | length) + ($absent | length) + ($unfinished | length)) > 0
+                  or ($all | length) == 0 then "pending"
              else "success" end),
    failing: [$failing[] | show],
-   pending: [$pending[] | show],
+   pending: ([$pending[] | show] + [$unfinished[] | {name: "workflow run: \(.name // "?")", detail: (.status // "queued")} | show]),
    absent: $absent,
    downgraded: [$all[] | select(.state == "fail" and (exempt | not) and downgraded) | show],
    exempt: [$all[] | select(.state != "pass" and exempt) | show],
-   cancel_grace_fp: (if ($failing | length) > 0 and ($failing | all(.cancelled == true))
-                     then ([$failing[] | "\(.name)|\(.id)"] | sort | join("\n")) else "" end),
-   total: ($all | length),
-   fingerprint: ([$all[] | "\(.kind)|\(.name)|\(.id)|\(.detail)"] | sort | join("\n"))}
+   total: ($all | length)}
 '
 
 # required_contexts_json <fixture-or-empty> — JSON array of required-context names.
@@ -300,7 +329,7 @@ required_contexts_json() {
 # names no slug, so its disposition stands, as in the poller.
 planlock_slugs_named() {
     local doc="$1" id msgs ann set reasons
-    id="$(jq -r --arg self "$SELF_NAME" "$ACG_DEFS"' acg_planlock_waiver_id($self)' "$doc")" || return 1
+    id="$(acg_jq -r "$ACG_DEFS"' acg_planlock_waiver_id' "$doc")" || return 1
     if [ -z "$id" ]; then echo true; return 0; fi
     if msgs="$(jq -er '.planlock_annotations | if type == "array" then map(tostring | gsub("[[:cntrl:]\u0080-\u009f]"; " ")) | join("\n") else error("unreadable") end' \
         "$doc" 2>/dev/null)"; then
@@ -312,7 +341,7 @@ planlock_slugs_named() {
     else
         set="unknown (the red Plan-lock gate run's annotations are unreadable)"
     fi
-    reasons="$(jq -r "$ACG_DEFS"' planlock_disposition_subjects(acg_labels; .body)' "$doc")" || return 1
+    reasons="$(acg_jq -r "$ACG_DEFS"' planlock_disposition_subjects(acg_labels; .body)' "$doc")" || return 1
     if _mg_planlock_slug_report "$set" "$reasons"; then echo false; else echo true; fi
 }
 
@@ -320,7 +349,7 @@ planlock_slugs_named() {
 evaluate() {
     local plnamed
     plnamed="$(planlock_slugs_named "$1")" || return 1
-    jq -c --arg self "$SELF_NAME" --argjson req "$2" --argjson plnamed "$plnamed" "$ACG_FILTER" "$1"
+    acg_jq -c --argjson req "$2" --argjson plnamed "$plnamed" "$ACG_FILTER" "$1"
 }
 
 # report <verdict-json> — human-readable breakdown (one line per non-green check).
@@ -335,6 +364,7 @@ report() {
 
 # ---------------------------------------------------------------- fixture mode
 FIXTURE=""
+MODE=evaluate
 case "${1:-}" in
     --fixture)
         [ $# -ge 2 ] || die "--fixture requires a path"
@@ -343,6 +373,7 @@ case "${1:-}" in
     --fixture=*)
         FIXTURE="${1#--fixture=}"
         ;;
+    --list-stuck) MODE=stuck ;;
     -h|--help)
         awk 'NR > 1 && /^set -uo pipefail/ { exit } NR > 1' "$0"
         exit 0
@@ -370,354 +401,209 @@ fi
 # ------------------------------------------------------------------- live mode
 command -v gh >/dev/null 2>&1 || die "gh not on PATH"
 REPO="${ACG_REPO:-${GITHUB_REPOSITORY:-}}"
-PR="${ACG_PR:-}"
 SHA="${ACG_SHA:-}"
-if [ -z "$REPO" ] || [ -z "$PR" ] || [ -z "$SHA" ]; then
-    die "live mode needs ACG_REPO, ACG_PR and ACG_SHA"
-fi
-[[ "$PR" =~ ^[0-9]+$ ]] || die "ACG_PR must be a PR number (got '$PR')"
-[[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || die "ACG_SHA must be a 40-hex commit (got '$SHA')"
+[ -n "$REPO" ] || die "live mode needs ACG_REPO"
+[ "$MODE" = stuck ] || [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || die "ACG_SHA must be a 40-hex commit (got '$SHA')"
 
 int_or() { if [[ "${1:-}" =~ ^[0-9]+$ ]]; then echo "$1"; else echo "$2"; fi; }
-POLL="$(int_or "${ACG_POLL_SECONDS:-}" 90)"
-[ "$POLL" -ge 30 ] || POLL=30
-SETTLE="$(int_or "${ACG_SETTLE_SECONDS:-}" 60)"
-MAX_WAIT="$(int_or "${ACG_MAX_WAIT_SECONDS:-}" 10200)"
-MAX_API_FAIL="$(int_or "${ACG_MAX_API_FAILURES:-}" 10)"
-PR_REFRESH="$(int_or "${ACG_PR_REFRESH_POLLS:-}" 5)"
-[ "$PR_REFRESH" -ge 1 ] || PR_REFRESH=1
-RL_LOW="$(int_or "${ACG_RL_LOW:-}" 200)"
-RL_STOP="$(int_or "${ACG_RL_STOP:-}" 50)"
 PER_PAGE="$(int_or "${ACG_PER_PAGE:-}" 100)"
 [ "$PER_PAGE" -ge 1 ] && [ "$PER_PAGE" -le 100 ] || PER_PAGE=100
-SLEEP_BIN="${ACG_SLEEP_BIN:-sleep}"
+DONE_RUN_ID="$(int_or "${ACG_DONE_RUN_ID:-}" 0)"
+DONE_RUN_ATTEMPT="$(int_or "${ACG_DONE_RUN_ATTEMPT:-}" 1)"
+DONE_RUN_CONCLUSION="${ACG_DONE_RUN_CONCLUSION:-}"
+[[ "$DONE_RUN_CONCLUSION" =~ ^[a-z_]*$ ]] || die "ACG_DONE_RUN_CONCLUSION is not a conclusion"
 
+config_value() { # <jq path> — a scalar from the host config, empty when absent
+    [ -f "$CONFIG_FILE" ] || return 0
+    jq -r "$1 // empty" "$CONFIG_FILE"
+}
 REQ="$(required_contexts_json "")" || die "cannot read required contexts"
+BASE="${ACG_BASE:-$(config_value .branch_protection.branch)}"
+[ -n "$BASE" ] || BASE=develop
+APP_ID="$(config_value .branch_protection.required_checks_app_id)"
 WORK="$(mktemp -d)" || die "mktemp failed"
 trap 'rm -rf "$WORK"' EXIT
-mkdir -p "$WORK/cache" || die "mktemp failed"
-echo '{"head":"","state":"open","labels":[],"body":""}' > "$WORK/pr.json"
-echo '{"id":null,"messages":null}' > "$WORK/planlock_ann.json"
-RL_REMAINING=""   # X-RateLimit-Remaining of the last response ("" = not seen)
-RL_RESET=""       # X-RateLimit-Reset (epoch seconds) of the last response
 
-# header <name> — a response header's value from $WORK/hdr (case-insensitive).
-header() {
-    awk -v k="$1" 'BEGIN { k = tolower(k) }
-        { i = index($0, ":"); if (i > 0 && tolower(substr($0, 1, i - 1)) == k) {
-              v = substr($0, i + 1); sub(/^[ \t]+/, "", v); print v; exit } }' "$WORK/hdr"
-}
-
-# rest_get <key> <endpoint> — GET one REST page into $WORK/cache/<key>.body.
-# Conditional: sends If-None-Match with the ETag of the last 200 for <key>; a
-# 304 (exit non-zero from gh, headers still printed) reuses the cached body and
-# costs no rate limit. Records X-RateLimit-Remaining / -Reset.
-# Returns 0 ok · 1 error · 3 rate-limited (403/429 with no calls remaining).
+# rest_get <endpoint> <out-file> — GET one JSON document, up to 3 immediate attempts.
 rest_get() {
-    local key="$1" endpoint="$2" code remaining reset etag=""
-    local -a cond=()
-    if [ -s "$WORK/cache/$key.etag" ] && [ -f "$WORK/cache/$key.body" ]; then
-        etag="$(cat "$WORK/cache/$key.etag")"
-        cond=(-H "If-None-Match: $etag")
-    fi
-    # Exit status deliberately ignored: gh exits non-zero on the 304 this
-    # relies on — the status line below is the verdict.
-    gh api -i ${cond[@]+"${cond[@]}"} "$endpoint" > "$WORK/raw" 2>"$WORK/raw.err" || :
-    awk -v H="$WORK/hdr" -v B="$WORK/body" '
-        BEGIN { inhdr = 1; printf "" > H; printf "" > B }
-        inhdr { sub(/\r$/, ""); if ($0 == "") { inhdr = 0; next } print > H; next }
-        { print > B }' "$WORK/raw"
-    code="$(awk 'NR == 1 { print $2; exit }' "$WORK/hdr")"
-    remaining="$(header X-RateLimit-Remaining)"
-    reset="$(header X-RateLimit-Reset)"
-    [[ "$remaining" =~ ^[0-9]+$ ]] && RL_REMAINING="$remaining"
-    [[ "$reset" =~ ^[0-9]+$ ]] && RL_RESET="$reset"
-    case "$code" in
-        2??)
-            jq -e . "$WORK/body" >/dev/null 2>&1 || return 1
-            mv "$WORK/body" "$WORK/cache/$key.body"
-            header ETag > "$WORK/cache/$key.etag"
-            return 0 ;;
-        304)
-            [ -n "$etag" ] || return 1
-            return 0 ;;
-        403|429)
-            if [ "$remaining" = "0" ]; then return 3; fi
-            return 1 ;;
-        *) return 1 ;;
-    esac
+    local attempt
+    for attempt in 1 2 3; do
+        if gh api "$1" > "$2" 2>"$WORK/err" && jq -e . "$2" >/dev/null 2>&1; then return 0; fi
+        echo "all-checks-green: GET ${1%%\?*} failed (attempt $attempt/3): $(head -n 1 "$WORK/err")" >&2
+    done
+    return 1
 }
 
-# fetch_list <kind> <endpoint> <array-field> <projection> — every page of a
-# list endpoint, each item through <projection>, into $WORK/<kind>.json. A page
-# shorter than PER_PAGE is the last one.
+# fetch_list <kind> <endpoint> <items-filter> <projection> — every page of a list
+# endpoint, each item through <projection>, as an array in $WORK/<kind>.json. A page
+# shorter than PER_PAGE is the last one. More than 50 pages is an error: a list cut
+# off there must not be judged as complete.
 fetch_list() {
-    local kind="$1" endpoint="$2" field="$3" proj="$4" page=1 n rc sep='?'
+    local kind="$1" endpoint="$2" items="$3" proj="$4" page=1 n sep='?'
     case "$endpoint" in *\?*) sep='&' ;; esac
     : > "$WORK/$kind.items"
     while :; do
-        rc=0
-        rest_get "$kind.$page" "$endpoint${sep}per_page=$PER_PAGE&page=$page" || rc=$?
-        [ "$rc" -eq 0 ] || return "$rc"
-        jq -c --arg f "$field" ".[\$f][]? | $proj" "$WORK/cache/$kind.$page.body" >> "$WORK/$kind.items" || return 1
-        n="$(jq --arg f "$field" '.[$f] | length' "$WORK/cache/$kind.$page.body")" || return 1
+        rest_get "$endpoint${sep}per_page=$PER_PAGE&page=$page" "$WORK/page" || return 1
+        jq -c "$items | .[] | $proj" "$WORK/page" >> "$WORK/$kind.items" || return 1
+        n="$(jq "$items | length" "$WORK/page")" || return 1
         [ "$n" -ge "$PER_PAGE" ] || break
         page=$(( page + 1 ))
-        [ "$page" -le 50 ] || break   # 5,000 entries: far past any real head
+        [ "$page" -le 50 ] || return 1
     done
     jq -s '.' "$WORK/$kind.items" > "$WORK/$kind.json"
 }
 
-# fetch_checks — the head's check runs + commit statuses (every page) into $WORK.
-fetch_checks() {
-    fetch_list runs "repos/$REPO/commits/$SHA/check-runs?filter=all" check_runs \
-        '{id, name, status, conclusion, started_at, completed_at, details_url, check_suite: {id: .check_suite.id}}' || return
-    fetch_list stats "repos/$REPO/commits/$SHA/status" statuses \
-        '{id, context, state, created_at, updated_at}' || return
+# write_check <method> <endpoint> <status> <conclusion|""> <title> <summary-file> <external-id>
+write_check() {
+    local method="$1" endpoint="$2" status="$3" conclusion="$4" app
+    jq -n --arg name "$SELF_NAME" --arg sha "$SHA" --arg method "$method" --arg status "$status" \
+        --arg conclusion "$conclusion" --arg title "$5" --rawfile summary "$6" --arg ext "$7" \
+        --arg url "${ACG_DETAILS_URL:-}" \
+        '{name: $name, status: $status, external_id: $ext,
+          output: {title: $title[0:250], summary: $summary[0:60000]}}
+         + (if $method == "POST" then {head_sha: $sha} else {} end)
+         + (if $conclusion != "" then {conclusion: $conclusion} else {} end)
+         + (if $url != "" then {details_url: $url} else {} end)' > "$WORK/payload.json" || return 1
+    if ! gh api -X "$method" "$endpoint" --input "$WORK/payload.json" > "$WORK/written.json" 2>"$WORK/err"; then
+        echo "all-checks-green: $method check run failed: $(head -n 1 "$WORK/err")" >&2
+        return 1
+    fi
+    app="$(jq -r '.app.id // empty' "$WORK/written.json")" || return 1
+    if [ -n "$APP_ID" ] && [ "$app" != "$APP_ID" ]; then
+        echo "::error title=All checks green — wrong app::the check run belongs to app '${app:-unknown}', but branch protection only accepts app $APP_ID, so it can never satisfy the required context. Publish with the workflow's own GITHUB_TOKEN."
+        return 1
+    fi
+    jq -e --arg s "$status" --arg c "$conclusion" \
+        '.status == $s and (.conclusion // "") == $c' "$WORK/written.json" >/dev/null || {
+        echo "all-checks-green: GitHub did not store the verdict as sent ($status ${conclusion:-no conclusion})" >&2
+        return 1
+    }
 }
 
-# fetch_pr — head SHA, state (open | closed | merged), live labels + body (the
-# disposition markers).
-fetch_pr() {
-    local rc=0
-    rest_get pr "repos/$REPO/pulls/$PR" || rc=$?
-    [ "$rc" -eq 0 ] || return "$rc"
-    jq '{head: .head.sha, state: (if .merged == true then "merged" else .state end), labels: [.labels[]?.name], body: (.body // "")}' \
-        "$WORK/cache/pr.body" > "$WORK/pr.json.new" || return 1
-    mv "$WORK/pr.json.new" "$WORK/pr.json"
+# fail_closed <why> — the head could not be judged. Publish that as pending, so an
+# earlier green does not stand for a state nobody has read, and end in error.
+fail_closed() {
+    echo "::error title=All checks green — not evaluated::$1; failing closed. Re-run this job."
+    printf '%s. The aggregate stays pending until the next evaluation; re-run the job to retry.\n' "$1" > "$WORK/summary"
+    write_check POST "repos/$REPO/check-runs" in_progress "" "Evaluation did not finish" "$WORK/summary" "acg:error" \
+        || echo "::error title=All checks green — not published::the pending verdict could not be published either; an earlier verdict on ${SHA:0:12} may be out of date."
+    exit 2
 }
 
-# nap <seconds> [deadline] — sleep, but never past <deadline> (default: the wait
-# budget's DEADLINE; at least 1 s, so a loop past it still yields). Every sleep
-# goes through here, so the script — not the runner's timeout-minutes — is what
-# reports a spent budget, with the pending set.
-nap() {
-    local want="$1" left
-    left=$(( ${2:-$DEADLINE} - $(date +%s) ))
-    [ "$left" -ge 1 ] || left=1
-    [ "$want" -le "$left" ] || want="$left"
-    "$SLEEP_BIN" "$want"
-}
-
-# timeout_red <why> — the wait budget is spent: report the last judged set (what
-# a re-run would wait on) and end red. A timeout is red (fail-closed).
-timeout_red() {
-    if [ -n "${v:-}" ]; then
-        report "$v"
+# publish <verdict> <title> — put the verdict (its report is in $WORK/summary) on the
+# head. The newest run of this name decides what to do: ours and unfinished -> update
+# it; ours, finished and identical -> nothing; anything else -> a new, newer run.
+publish() {
+    local status=completed conclusion="$1" ext id cur_status cur_ext
+    if [ "$1" = pending ]; then status=in_progress; conclusion=""; fi
+    ext="acg:$1:$(cksum < "$WORK/summary" | cut -d' ' -f1)"
+    IFS=$'\t' read -r id cur_status cur_ext < <(jq -r --arg self "$SELF_NAME" \
+        '[.[] | select(.name == $self)] | sort_by(.id) | last // empty
+         | [.id, .status, (.external_id // "")] | @tsv' "$WORK/checks.json") || :
+    if [ "${cur_ext:-}" = "$ext" ]; then
+        echo "all-checks-green: verdict unchanged — check run $id stands."
+    elif [[ "${cur_ext:-}" == acg:* ]] && [ "$cur_status" != completed ]; then
+        write_check PATCH "repos/$REPO/check-runs/$id" "$status" "$conclusion" "$2" "$WORK/summary" "$ext"
     else
-        echo "all-checks-green: no poll was judged before the budget ran out."
-    fi
-    echo "::error title=All checks green — timed out::$1 and the ${MAX_WAIT}s wait budget is spent — a timeout is red (fail-closed). Re-run the job."
-    exit 1
-}
-
-# poll_wait — sleep before the next poll, sized by the REST budget left: the
-# base interval; x4 below RL_LOW; below RL_STOP, until the rate-limit reset.
-# Never past the wait budget — the deadline check then reports the timeout.
-poll_wait() {
-    local wait="$POLL"
-    if [ -n "$RL_REMAINING" ] && [ "$RL_REMAINING" -lt "$RL_STOP" ]; then
-        wait=$(( ${RL_RESET:-0} - $(date +%s) + 5 ))
-        [ "$wait" -ge "$POLL" ] || wait="$POLL"
-        echo "::warning title=All checks green — REST budget low::GITHUB_TOKEN has $RL_REMAINING REST calls left; pausing polls up to ${wait}s until the rate-limit reset (this check stays pending meanwhile)."
-    elif [ -n "$RL_REMAINING" ] && [ "$RL_REMAINING" -lt "$RL_LOW" ]; then
-        wait=$(( POLL * 4 ))
-        echo "all-checks-green: REST budget low ($RL_REMAINING calls left) — poll interval widened to ${wait}s."
-    fi
-    nap "$wait"
-}
-
-# other_open_prs_on_sha — print the numbers of the OPEN PRs other than $PR whose
-# head is $SHA (the commit's associated pulls). rc 1 when the lookup fails.
-other_open_prs_on_sha() {
-    local rc=0
-    rest_get assoc "repos/$REPO/commits/$SHA/pulls?per_page=100" || rc=$?
-    [ "$rc" -eq 0 ] || return 1
-    jq -r --arg sha "$SHA" --argjson pr "$PR" \
-        '.[] | select(.state == "open" and .number != $pr and .head.sha == $sha) | .number' \
-        "$WORK/cache/assoc.body"
-}
-
-# pr_superseded — end the run when the PR moved on. A merged PR exits 0: there
-# is no merge left to gate, and a red here would sit on the merged head as a
-# false gate escape. Check runs belong to the COMMIT, though, so that green is
-# also what any other PR with the same head reads: a merged PR whose head an
-# open PR shares (or where that cannot be confirmed) exits 1, and so does a PR
-# closed without merging, which has no merged head to protect. A moved head
-# exits 1 (void; the new head gets its own run).
-pr_superseded() {
-    local head state others
-    head="$(jq -r '.head' "$WORK/pr.json")"
-    state="$(jq -r '.state' "$WORK/pr.json")"
-    if [ "$state" = "merged" ]; then
-        if ! others="$(other_open_prs_on_sha)"; then
-            echo "::error title=All checks green — head may be shared::PR #$PR is merged, but the open PRs on ${SHA:0:12} could not be listed; no green is published on a head another PR may share. Re-run the job."
-            exit 1
-        fi
-        if [ -n "$others" ]; then
-            echo "::error title=All checks green — head shared::PR #$PR is merged, but open PR(s) #${others//$'\n'/ #} share head ${SHA:0:12}; this check is theirs too, so no moot green is published."
-            exit 1
-        fi
-        echo "::notice title=All checks green — verdict moot::verdict moot: PR #$PR is merged; there is no merge left to gate."
-        echo "all-checks-green: verdict moot: PR is merged."
-        exit 0
-    fi
-    if [ "$state" != "open" ]; then
-        echo "::error title=All checks green — PR closed::PR #$PR is $state without a merge; no green is published on head ${SHA:0:12}, which another PR may share. Reopening the PR re-runs this check."
-        exit 1
-    fi
-    if [ "$head" != "$SHA" ]; then
-        echo "::error title=All checks green — superseded::PR #$PR head moved ${SHA:0:12} -> ${head:0:12}; this run's verdict is void (the new head gets its own run)."
-        exit 1
+        write_check POST "repos/$REPO/check-runs" "$status" "$conclusion" "$2" "$WORK/summary" "$ext"
     fi
 }
 
-# planlock_waiver_id <doc.json> — the red Plan-lock gate run a plan-lock waiver
-# would cover (empty: no waiver in play).
-planlock_waiver_id() {
-    jq -r --arg self "$SELF_NAME" "$ACG_DEFS"' acg_planlock_waiver_id($self)' "$1"
-}
-
-# assemble_doc — the poll's document into $WORK/doc.json. planlock_annotations
-# carries the fetched annotations only when they belong to the run the waiver
-# covers now; otherwise null (unreadable), which the per-slug rule refuses.
-assemble_doc() {
+# judge_pr <number> — set $v to the verdict object for one PR on this head.
+# planlock_annotations carries the failure-level annotations of the red Plan-lock
+# gate run a waiver would cover, or null when the page came back full (more may
+# exist, so the list may be cut off), which the per-slug rule refuses.
+judge_pr() {
     local id
-    jq -n --slurpfile r "$WORK/runs.json" --slurpfile s "$WORK/stats.json" --slurpfile p "$WORK/pr.json" \
-        '{check_runs: $r[0], statuses: $s[0], labels: $p[0].labels, body: $p[0].body, planlock_annotations: null}' \
-        > "$WORK/doc.json" || return 1
-    id="$(planlock_waiver_id "$WORK/doc.json")" || return 1
-    [ -n "$id" ] || return 0
-    jq --slurpfile a "$WORK/planlock_ann.json" --arg id "$id" \
-        '.planlock_annotations = (if (($a[0].id // "") | tostring) == $id then $a[0].messages else null end)' \
-        "$WORK/doc.json" > "$WORK/doc.json.new" && mv "$WORK/doc.json.new" "$WORK/doc.json"
+    jq -n --argjson pr "$1" --slurpfile p "$WORK/prs.json" --slurpfile c "$WORK/checks.json" \
+        --slurpfile s "$WORK/stats.json" --slurpfile w "$WORK/runs.json" \
+        '($p[0][] | select(.number == $pr)) as $this
+         | {check_runs: $c[0], statuses: $s[0], workflow_runs: $w[0], labels: $this.labels,
+            body: $this.body, planlock_annotations: null}' > "$WORK/doc.json" || return 1
+    id="$(acg_jq -r "$ACG_DEFS"' acg_planlock_waiver_id' "$WORK/doc.json")" || return 1
+    if [ -n "$id" ]; then
+        rest_get "repos/$REPO/check-runs/$id/annotations?per_page=100" "$WORK/ann.json" || return 1
+        jq --slurpfile a "$WORK/ann.json" '.planlock_annotations = (if ($a[0] | length) >= 100 then null
+            else [$a[0][] | select((.annotation_level // "failure") == "failure") | (.message // "")] end)' \
+            "$WORK/doc.json" > "$WORK/doc.new" && mv "$WORK/doc.new" "$WORK/doc.json" || return 1
+    fi
+    v="$(evaluate "$WORK/doc.json" "$REQ")"
 }
 
-# fetch_planlock_annotations — when a plan-lock waiver is in play on the state
-# just fetched, read the red Plan-lock gate run's annotations into
-# $WORK/planlock_ann.json as {id, messages}: the failure-level messages, or
-# null when the page came back full (more may exist, so the list may be cut
-# off). The GET is conditional, so re-reading unchanged annotations every poll
-# costs no rate limit. rc as rest_get (0 ok · 1 error · 3 rate-limited); a
-# failed read is an API failure like any other (retried), never a verdict.
-fetch_planlock_annotations() {
-    local id rc=0
-    assemble_doc || return 1
-    id="$(planlock_waiver_id "$WORK/doc.json")" || return 1
-    [ -n "$id" ] || return 0
-    rest_get "ann.$id" "repos/$REPO/check-runs/$id/annotations?per_page=100" || rc=$?
-    [ "$rc" -eq 0 ] || return "$rc"
-    jq -c --argjson id "$id" '{id: $id, messages: (if (length >= 100) then null
-        else [.[]? | select((.annotation_level // "failure") == "failure") | (.message // "")] end)}' \
-        "$WORK/cache/ann.$id.body" > "$WORK/planlock_ann.json" || return 1
+fetch_prs() {
+    fetch_list prs "repos/$REPO/pulls?state=open&base=$BASE" '.' \
+        '{number, head: .head.sha, base: .base.ref, labels: [.labels[]?.name], body: (.body // "")}'
 }
 
-# judge — assemble the poll's document and set $v (verdict object) + $verdict.
-judge() {
-    assemble_doc || die "cannot assemble poll $poll"
-    v="$(evaluate "$WORK/doc.json" "$REQ")" || die "cannot evaluate poll $poll"
+# list_stuck — see STUCK MODE above. A head that cannot be read is skipped with a
+# note (the next sweep retries it); the rest are still listed. The heads are taken
+# in random order, so those past the cap are not the same ones every time. Advisory
+# checks (this workflow's own jobs among them) cannot make a verdict out of date.
+list_stuck() {
+    local sha max
+    max="$(int_or "${ACG_STUCK_MAX:-}" 20)"
+    fetch_prs || die "the open pull requests could not be listed"
+    : > "$WORK/stuck"
+    while IFS= read -r sha; do
+        [ "$(wc -l < "$WORK/stuck")" -lt "$max" ] || break
+        fetch_list checks "repos/$REPO/commits/$sha/check-runs?filter=latest" '.check_runs' \
+            '{id, name, status, completed_at}' || continue
+        jq -e --arg self "$SELF_NAME" '([.[] | select(.name == $self)] | sort_by(.id) | last) as $own
+            | $own.status == "completed"
+              and ([.[] | select(.name != $self and (.name | ascii_downcase | contains("advisory") | not))
+                    | select(.status != "completed" or (.completed_at // "") > ($own.completed_at // ""))] | length == 0)' \
+            "$WORK/checks.json" >/dev/null && continue
+        fetch_list runs "repos/$REPO/actions/runs?head_sha=$sha" '.workflow_runs' '{path, status, conclusion}' || continue
+        acg_jq -e "$ACG_DEFS"' {workflow_runs: .} | acg_unfinished | length == 0' "$WORK/runs.json" >/dev/null || continue
+        echo "$sha" >> "$WORK/stuck"
+    done < <(jq -r --arg base "$BASE" '[.[] | select(.base == $base) | .head] | unique | .[]' "$WORK/prs.json" | shuf)
+    jq -cRn '[inputs]' "$WORK/stuck"
+}
+if [ "$MODE" = stuck ]; then list_stuck; exit; fi
+
+fetch_prs || fail_closed "the open pull requests could not be listed"
+prs="$(jq -r --arg sha "$SHA" --arg base "$BASE" \
+    '.[] | select(.head == $sha and .base == $base) | .number' "$WORK/prs.json")" \
+    || fail_closed "the open pull requests could not be read"
+if [ -z "$prs" ]; then
+    echo "::notice title=All checks green — nothing to judge::${SHA:0:12} is not the head of an open PR into $BASE (superseded, merged or closed); nothing published."
+    exit 0
+fi
+
+# Workflow runs first: a run that finishes between the two reads is then seen as
+# unfinished, and its own completion event evaluates again.
+fetch_list runs "repos/$REPO/actions/runs?head_sha=$SHA" '.workflow_runs' \
+    "{id, name, path, html_url, run_attempt, status, conclusion}
+     | if .id == $DONE_RUN_ID and (.run_attempt // 1) <= $DONE_RUN_ATTEMPT and .status != \"completed\"
+       then .status = \"completed\" | .conclusion = (\"$DONE_RUN_CONCLUSION\" | if . == \"\" then null else . end) else . end" \
+    || fail_closed "the head's workflow runs could not be read"
+fetch_list checks "repos/$REPO/commits/$SHA/check-runs?filter=all" '.check_runs' \
+    '{id, name, status, conclusion, external_id, details_url, check_suite: {id: .check_suite.id}}' \
+    || fail_closed "the head's check runs could not be read"
+fetch_list stats "repos/$REPO/commits/$SHA/status" '.statuses' \
+    '{id, context, state, created_at, updated_at}' \
+    || fail_closed "the head's commit statuses could not be read"
+
+worst=""
+: > "$WORK/summary"
+for pr in $prs; do
+    judge_pr "$pr" || fail_closed "PR #$pr could not be evaluated"
     verdict="$(jq -r .verdict <<<"$v")"
-}
-
-START="$(date +%s)"
-DEADLINE=$(( START + MAX_WAIT ))
-poll=0
-api_fail=0
-settle_fp=""
-cancel_grace_fp=""
-echo "all-checks-green: PR #$PR head ${SHA:0:12} — every other check must end green (poll ${POLL}s, settle ${SETTLE}s, budget ${MAX_WAIT}s)."
-while :; do
-    poll=$(( poll + 1 ))
-    pr_fresh=0
-    if [ $(( (poll - 1) % PR_REFRESH )) -eq 0 ]; then pr_fresh=1; fi
-    fetch_rc=0
-    fetch_checks || fetch_rc=$?
-    if [ "$fetch_rc" -eq 0 ] && [ "$pr_fresh" -eq 1 ]; then fetch_pr || fetch_rc=$?; fi
-    if [ "$fetch_rc" -eq 0 ]; then fetch_planlock_annotations || fetch_rc=$?; fi
-    if [ "$fetch_rc" -eq 3 ]; then
-        # Rate-limited: not an API failure — wait for the reset, within budget.
-        RL_REMAINING=0
-        if [ "$(date +%s)" -ge "$DEADLINE" ]; then
-            timeout_red "GITHUB_TOKEN REST budget exhausted"
-        fi
-        echo "all-checks-green: poll $poll — rate-limited by GitHub."
-        poll_wait
-        continue
-    fi
-    if [ "$fetch_rc" -ne 0 ]; then
-        api_fail=$(( api_fail + 1 ))
-        if [ "$api_fail" -ge "$MAX_API_FAIL" ]; then
-            echo "::error title=All checks green — GitHub API unavailable::$api_fail consecutive API failures; failing closed. Re-run the job."
-            exit 2
-        fi
-        if [ "$(date +%s)" -ge "$DEADLINE" ]; then
-            timeout_red "the GitHub API failed $api_fail time(s) in a row"
-        fi
-        echo "all-checks-green: poll $poll — GitHub API error ($api_fail/$MAX_API_FAIL): $(head -n 1 "$WORK/raw.err" 2>/dev/null || :) — backing off."
-        nap $(( POLL * 2 > 300 ? 300 : POLL * 2 ))
-        continue
-    fi
-    api_fail=0
-    if [ "$pr_fresh" -eq 1 ]; then pr_superseded; fi
-    judge
-    # A terminal verdict is always judged on a fresh PR read (head, labels, body).
-    if [ "$verdict" != "pending" ] && [ "$pr_fresh" -eq 0 ]; then
-        if ! fetch_pr || ! fetch_planlock_annotations; then
-            if [ "$(date +%s)" -ge "$DEADLINE" ]; then
-                timeout_red "the PR could not be re-read for a terminal verdict"
-            fi
-            echo "all-checks-green: poll $poll — PR (or Plan-lock annotation) read failed, re-polling."
-            nap "$POLL"
-            continue
-        fi
-        pr_superseded
-        judge
-    fi
-    elapsed=$(( $(date +%s) - START ))
-    case "$verdict" in
-        failure)
-            # A run its workflow's concurrency group cancelled always has a newer run behind
-            # it, whose check runs can appear seconds later. When every red is a cancelled
-            # check, give that exact set one settle interval to be superseded; the same set
-            # still newest after it is a real red.
-            cfp="$(jq -r .cancel_grace_fp <<<"$v")"
-            if [ -n "$cfp" ] && [ "$cfp" != "$cancel_grace_fp" ] && [ "$(date +%s)" -lt "$DEADLINE" ]; then
-                cancel_grace_fp="$cfp"
-                echo "all-checks-green: poll $poll (+${elapsed}s) — only cancelled check(s) are red: $(jq -r '.failing | join("; ")' <<<"$v"); re-polling in ${SETTLE}s in case a newer run of the same workflow has not registered yet."
-                nap "$SETTLE"
-                continue
-            fi
-            report "$v"
-            echo "::error title=All checks green — blocking red::$(jq -r '.failing | join("; ")' <<<"$v")"
-            exit 1
-            ;;
-        success)
-            fp="$(jq -r .fingerprint <<<"$v")"
-            if [ -n "$settle_fp" ] && [ "$fp" = "$settle_fp" ]; then
-                report "$v"
-                echo "all-checks-green: PASS — every other check is terminal and green (settled, ${elapsed}s)."
-                exit 0
-            fi
-            settle_fp="$fp"
-            echo "all-checks-green: poll $poll (+${elapsed}s) — all green; re-polling in ${SETTLE}s for late checks."
-            # A green set that has not settled may still take its settle re-poll
-            # past the budget (two settle windows of grace); a set that keeps
-            # changing beyond that is a timeout like any other.
-            if [ "$(date +%s)" -ge $(( DEADLINE + 2 * SETTLE )) ]; then
-                report "$v"
-                echo "::error title=All checks green — timed out::budget ${MAX_WAIT}s spent before the green set settled. Re-run the job."
-                exit 1
-            fi
-            nap "$SETTLE" $(( DEADLINE + 2 * SETTLE ))
-            continue
-            ;;
+    {
+        echo "PR #$pr"
+        echo '```'
+        report "$v" | sed 's/```/` ` `/g'
+        echo '```'
+    } >> "$WORK/summary"
+    case "$verdict:$worst" in
+        failure:*|pending:|pending:success|success:)
+            worst="$verdict"
+            title="$(jq -r '(.failing | join("; ")) as $red | ((.pending + .absent) | length) as $n
+                | if .verdict == "failure" then "Red: \($red)"
+                  elif .verdict == "pending" then "Waiting on \([$n, 1] | max) check(s) or workflow run(s)"
+                  else "All \(.total) other checks are green" end' <<<"$v")" ;;
     esac
-    settle_fp=""
-    echo "all-checks-green: poll $poll (+${elapsed}s) — waiting on: $(jq -r '(.pending + [.absent[] | "\(.) (not reported)"]) | .[0:6] | join("; ")' <<<"$v")$(jq -r 'if ((.pending | length) + (.absent | length)) > 6 then " …" else "" end' <<<"$v")"
-    if [ "$(date +%s)" -ge "$DEADLINE" ]; then
-        report "$v"
-        echo "::error title=All checks green — timed out::still pending after ${MAX_WAIT}s — a timeout is red (fail-closed). Re-run the job once the pending checks finish."
-        exit 1
-    fi
-    poll_wait
 done
+cat "$WORK/summary"
+publish "$worst" "$title" || fail_closed "the $worst verdict could not be published"
+echo "all-checks-green: published '$worst' on ${SHA:0:12} — $title"
