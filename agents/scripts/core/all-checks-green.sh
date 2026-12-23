@@ -94,7 +94,17 @@
 #     by check-run name. The response's app id is checked against that pin.
 #   * An unfinished aggregate run is updated in place; a finished one is never
 #     reopened — a newer run supersedes it, so a green that no longer holds is
-#     replaced by a pending or red one. An unchanged verdict is not re-posted.
+#     replaced by a pending or red one. An unchanged verdict is not re-posted, unless
+#     a later result makes it look out of date to the sweep (STUCK MODE). started_at is
+#     the time the reads began, so that a result landing before the write counts as later.
+#   * Two unfinished runs can exist: the waiver step below may post between this script's
+#     read and its write. A green finishes all of them; until then they only block.
+#   * Green needs the waivers to hold still: right before it is published the PRs are
+#     read again, and if a label, a body or the head changed since the first read the
+#     verdict is pending. On an open PR that change starts a run whose end evaluates
+#     again. A waiver taken back later than that is covered by the gate itself: it is a
+#     required job, so it blocks while queued, and its first step puts the aggregate
+#     back to pending (external_id acg:reset).
 #   * ACG_DONE_RUN_ID / _ATTEMPT / _CONCLUSION: the workflow run whose completion
 #     triggered this evaluation. It counts as finished, with that conclusion, even if
 #     the runs list still lags: no later event would correct that pending verdict. A
@@ -107,10 +117,11 @@
 #
 # STUCK MODE: --list-stuck (env ACG_REPO, GH_TOKEN with read scopes) prints a JSON
 # array of the open PR heads whose aggregate is missing, unfinished or older than
-# another check's result although no workflow run is left to trigger an evaluation: a
-# lost event, a third-party check that finished last, a failed evaluation. At most
-# ACG_STUCK_MAX (default 20), picked at random when there are more.
-# The workflow's schedule evaluates exactly those. One or two reads per open PR.
+# another check's or commit status's result although no workflow run is left to trigger
+# an evaluation: a lost event, a third-party check that finished last, a failed
+# evaluation. A newer green status cannot change a green verdict, so it does not count.
+# At most ACG_STUCK_MAX (default 20), picked at random when there are more.
+# The workflow's schedule evaluates exactly those. Two or three lists per open PR.
 #
 # FIXTURE MODE: --fixture <json> evaluates one snapshot and exits — bats replays
 # the #2286 check list through it. The JSON carries `check_runs` / `statuses` /
@@ -475,8 +486,8 @@ write_check() {
     local method="$1" endpoint="$2" status="$3" conclusion="$4" app
     jq -n --arg name "$SELF_NAME" --arg sha "$SHA" --arg method "$method" --arg status "$status" \
         --arg conclusion "$conclusion" --arg title "$5" --rawfile summary "$6" --arg ext "$7" \
-        --arg url "${ACG_DETAILS_URL:-}" \
-        '{name: $name, status: $status, external_id: $ext,
+        --arg url "${ACG_DETAILS_URL:-}" --arg read_at "$READ_AT" \
+        '{name: $name, status: $status, external_id: $ext, started_at: $read_at,
           output: {title: $title[0:250], summary: $summary[0:60000]}}
          + (if $method == "POST" then {head_sha: $sha} else {} end)
          + (if $conclusion != "" then {conclusion: $conclusion} else {} end)
@@ -507,17 +518,41 @@ fail_closed() {
     exit 2
 }
 
+# outdated($own; $stats) — whether a result in the input array of check runs, or in the
+# commit statuses $stats, is no older than the reads behind the finished verdict $own
+# (its started_at) and could change it.
+# Advisory names cannot (this workflow's own jobs are among them). Shared by the sweep
+# and publish(), so that a head the sweep lists does not stay listed.
+# shellcheck disable=SC2016  # single-quoted jq program
+JQ_OUTDATED='
+def outdated($own; $stats):
+  def advisory: ascii_downcase | contains("advisory");
+  ($own.started_at // $own.completed_at // "") as $t
+  | any(.[]; .name != $self and (.name | advisory | not) and (.completed_at // .started_at // "") >= $t)
+    or any($stats[]; ((.context // "") | advisory | not) and (.updated_at // "") >= $t
+                     and (.state != "success" or $own.conclusion != "success"));
+'
+
 # publish <verdict> <title> — put the verdict (its report is in $WORK/summary) on the
 # head. The newest run of this name decides what to do: ours and unfinished -> update
-# it; ours, finished and identical -> nothing; anything else -> a new, newer run.
+# it; ours, identical and not outdated -> nothing; anything else -> a new, newer run.
 publish() {
-    local status=completed conclusion="$1" ext id cur_status cur_ext
+    local status=completed conclusion="$1" ext id cur_status cur_ext late
     if [ "$1" = pending ]; then status=in_progress; conclusion=""; fi
     ext="acg:$1:$(cksum < "$WORK/summary" | cut -d' ' -f1)"
-    IFS=$'\t' read -r id cur_status cur_ext < <(jq -r --arg self "$SELF_NAME" \
-        '[.[] | select(.name == $self)] | sort_by(.id) | last // empty
-         | [.id, .status, (.external_id // "")] | @tsv' "$WORK/checks.json") || :
-    if [ "${cur_ext:-}" = "$ext" ]; then
+    IFS=$'\t' read -r id cur_status late cur_ext < <(jq -r --arg self "$SELF_NAME" --slurpfile s "$WORK/stats.json" "$JQ_OUTDATED"'
+        ([.[] | select(.name == $self)] | sort_by(.id) | last // empty) as $own
+         | [$own.id, $own.status, ($own.status == "completed" and outdated($own; $s[0])), ($own.external_id // "")]
+         | @tsv' "$WORK/checks.json") || :
+    if [ "$1" = success ]; then
+        # Older unfinished runs of ours first, so that none is left pending for good.
+        local old
+        while read -r old; do
+            write_check PATCH "repos/$REPO/check-runs/$old" "$status" "$conclusion" "$2" "$WORK/summary" "$ext" || return 1
+        done < <(jq -r --arg self "$SELF_NAME" '[.[] | select(.name == $self)] | sort_by(.id) | .[:-1][]
+            | select(.status != "completed" and ((.external_id // "") | startswith("acg:"))) | .id' "$WORK/checks.json")
+    fi
+    if [ "${cur_ext:-}" = "$ext" ] && [ "$late" = false ]; then
         echo "all-checks-green: verdict unchanged — check run $id stands."
     elif [[ "${cur_ext:-}" == acg:* ]] && [ "$cur_status" != completed ]; then
         write_check PATCH "repos/$REPO/check-runs/$id" "$status" "$conclusion" "$2" "$WORK/summary" "$ext"
@@ -572,8 +607,7 @@ fetch_prs() {
 
 # list_stuck — see STUCK MODE above. A head that cannot be read is skipped with a
 # note (the next sweep retries it); the rest are still listed. The heads are taken
-# in random order, so those past the cap are not the same ones every time. Advisory
-# checks (this workflow's own jobs among them) cannot make a verdict out of date.
+# in random order, so those past the cap are not the same ones every time.
 list_stuck() {
     local sha max
     max="$(int_or "${ACG_STUCK_MAX:-}" 20)"
@@ -582,11 +616,11 @@ list_stuck() {
     while IFS= read -r sha; do
         [ "$(wc -l < "$WORK/stuck")" -lt "$max" ] || break
         fetch_list checks "repos/$REPO/commits/$sha/check-runs?filter=latest" '.check_runs' \
-            '{id, name, status, ended: (.completed_at // .started_at)}' || continue
-        jq -e --arg self "$SELF_NAME" '([.[] | select(.name == $self)] | sort_by(.id) | last) as $own
-            | $own.status == "completed"
-              and ([.[] | select(.name != $self and (.name | ascii_downcase | contains("advisory") | not))
-                    | select((.ended // "") > ($own.ended // ""))] | length == 0)' \
+            '{id, name, status, conclusion, started_at, completed_at}' || continue
+        fetch_list stats "repos/$REPO/commits/$sha/status" '.statuses' '{context, state, updated_at}' || continue
+        jq -e --arg self "$SELF_NAME" --slurpfile s "$WORK/stats.json" "$JQ_OUTDATED"'
+            ([.[] | select(.name == $self)] | sort_by(.id) | last) as $own
+            | $own.status == "completed" and (outdated($own; $s[0]) | not)' \
             "$WORK/checks.json" >/dev/null && continue
         fetch_list runs "repos/$REPO/actions/runs?head_sha=$sha" '.workflow_runs' '{path, status, conclusion}' || continue
         acg_jq -e "$ACG_DEFS"' {workflow_runs: .} | acg_unfinished | length == 0' "$WORK/runs.json" >/dev/null || continue
@@ -596,6 +630,7 @@ list_stuck() {
 }
 if [ "$MODE" = stuck ]; then list_stuck; exit; fi
 
+READ_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 fetch_prs || fail_closed "the open pull requests could not be listed"
 prs="$(jq -r --arg sha "$SHA" --arg base "$BASE" \
     '.[] | select(.head == $sha and .base == $base) | .number' "$WORK/prs.json")" \
@@ -613,7 +648,7 @@ fetch_list runs "repos/$REPO/actions/runs?head_sha=$SHA" '.workflow_runs' \
        then .status = \"completed\" | .conclusion = (\"$DONE_RUN_CONCLUSION\" | if . == \"\" then null else . end) else . end" \
     || fail_closed "the head's workflow runs could not be read"
 fetch_list checks "repos/$REPO/commits/$SHA/check-runs?filter=all" '.check_runs' \
-    '{id, name, status, conclusion, started_at, external_id, details_url, check_suite: {id: .check_suite.id}}' \
+    '{id, name, status, conclusion, started_at, completed_at, external_id, details_url, check_suite: {id: .check_suite.id}}' \
     || fail_closed "the head's check runs could not be read"
 fetch_list stats "repos/$REPO/commits/$SHA/status" '.statuses' \
     '{id, context, state, created_at, updated_at}' \
@@ -639,6 +674,17 @@ for pr in $prs; do
                   else "All \(.total) other checks are green" end' <<<"$v")" ;;
     esac
 done
+if [ "$worst" = success ]; then
+    # See LIVE MODE: a waiver may have been taken back since the first read.
+    mv "$WORK/prs.json" "$WORK/prs.before"
+    fetch_prs || fail_closed "the open pull requests could not be read again"
+    if ! jq -en --arg sha "$SHA" --slurpfile a "$WORK/prs.before" --slurpfile b "$WORK/prs.json" \
+        'def mine: map(select(.head == $sha) | .labels |= sort) | sort_by(.number); ($a[0] | mine) == ($b[0] | mine)' >/dev/null; then
+        worst=pending
+        title="A label, the description or the head changed during the evaluation"
+        echo "$title. If the PR is still open, the run that change started evaluates again." >> "$WORK/summary"
+    fi
+fi
 cat "$WORK/summary"
 publish "$worst" "$title" || fail_closed "the $worst verdict could not be published"
 echo "all-checks-green: published '$worst' on ${SHA:0:12} — $title"
