@@ -97,19 +97,24 @@
 #     replaced by a pending or red one. An unchanged verdict is not re-posted, unless
 #     a later result makes it look out of date to the sweep (STUCK MODE). started_at is
 #     the time the reads began, so that a result landing before the write counts as later.
-#   * Two unfinished runs can exist: the waiver step below may post between this script's
+#   * Two unfinished runs can exist: the CR finding gate's reset (below) may post between this script's
 #     read and its write. A green finishes all of them; until then they only block.
 #   * Green needs the waivers to hold still: right before it is published the PRs are
 #     read again, and if a label, a body or the head changed since the first read the
 #     verdict is pending. On an open PR that change starts a run whose end evaluates
-#     again. A waiver taken back later than that is covered by the gate itself: it is a
+#     again. A change later than that is covered by the CR finding gate: it is a
 #     required job, so it blocks while queued, and its first step puts the aggregate
-#     back to pending (external_id acg:reset).
+#     back to pending (external_id acg:reset). The check runs are therefore read once
+#     more as well, and such a reset that the first read did not see withholds the
+#     green. What remains: a reset posted between this last read and the write, for a
+#     change the second read of the PRs did not show (made after it, or no change of
+#     label, body or head: a reopen). That green stands until the next evaluation.
 #   * ACG_DONE_RUN_ID / _ATTEMPT / _CONCLUSION: the workflow run whose completion
 #     triggered this evaluation. It counts as finished, with that conclusion, even if
 #     the runs list still lags: no later event would correct that pending verdict. A
 #     finished run whose conclusion is unknown counts as unfinished.
-#   * Any read failure (after 3 immediate attempts) -> the aggregate is published
+#   * Any read failure (after 3 immediate attempts of at most ACG_CALL_TIMEOUT
+#     seconds, default 30) -> the aggregate is published
 #     as pending, so an earlier green cannot outlive it, and exit 2. Re-running the
 #     job clears it, as does the next evaluation.
 #   * Evaluations of one commit must not overlap (a slow one could publish an older
@@ -436,6 +441,7 @@ int_or() { if [[ "${1:-}" =~ ^[0-9]+$ ]]; then echo "$1"; else echo "$2"; fi; }
 PER_PAGE="$(int_or "${ACG_PER_PAGE:-}" 100)"
 [ "$PER_PAGE" -ge 1 ] && [ "$PER_PAGE" -le 100 ] || PER_PAGE=100
 SETTLE="$(int_or "${ACG_SETTLE_SECONDS:-}" 60)"
+CALL_TIMEOUT="$(int_or "${ACG_CALL_TIMEOUT:-}" 30)"
 DONE_RUN_ID="$(int_or "${ACG_DONE_RUN_ID:-}" 0)"
 DONE_RUN_ATTEMPT="$(int_or "${ACG_DONE_RUN_ATTEMPT:-}" 1)"
 DONE_RUN_CONCLUSION="${ACG_DONE_RUN_CONCLUSION:-}"
@@ -452,11 +458,15 @@ APP_ID="$(config_value .branch_protection.required_checks_app_id)"
 WORK="$(mktemp -d)" || die "mktemp failed"
 trap 'rm -rf "$WORK"' EXIT
 
+# gh_api <args> — `gh api` with a time limit: a call that hangs would otherwise use up
+# the job's time and end it with nothing published.
+gh_api() { timeout "$CALL_TIMEOUT" gh api "$@"; }
+
 # rest_get <endpoint> <out-file> — GET one JSON document, up to 3 immediate attempts.
 rest_get() {
     local attempt
     for attempt in 1 2 3; do
-        if gh api "$1" > "$2" 2>"$WORK/err" && jq -e . "$2" >/dev/null 2>&1; then return 0; fi
+        if gh_api "$1" > "$2" 2>"$WORK/err" && jq -e . "$2" >/dev/null 2>&1; then return 0; fi
         echo "all-checks-green: GET ${1%%\?*} failed (attempt $attempt/3): $(head -n 1 "$WORK/err")" >&2
     done
     return 1
@@ -492,7 +502,7 @@ write_check() {
          + (if $method == "POST" then {head_sha: $sha} else {} end)
          + (if $conclusion != "" then {conclusion: $conclusion} else {} end)
          + (if $url != "" then {details_url: $url} else {} end)' > "$WORK/payload.json" || return 1
-    if ! gh api -X "$method" "$endpoint" --input "$WORK/payload.json" > "$WORK/written.json" 2>"$WORK/err"; then
+    if ! gh_api -X "$method" "$endpoint" --input "$WORK/payload.json" > "$WORK/written.json" 2>"$WORK/err"; then
         echo "all-checks-green: $method check run failed: $(head -n 1 "$WORK/err")" >&2
         return 1
     fi
@@ -675,7 +685,7 @@ for pr in $prs; do
     esac
 done
 if [ "$worst" = success ]; then
-    # See LIVE MODE: a waiver may have been taken back since the first read.
+    # See LIVE MODE: the pull request may have changed since the first read.
     mv "$WORK/prs.json" "$WORK/prs.before"
     fetch_prs || fail_closed "the open pull requests could not be read again"
     if ! jq -en --arg sha "$SHA" --slurpfile a "$WORK/prs.before" --slurpfile b "$WORK/prs.json" \
@@ -683,6 +693,18 @@ if [ "$worst" = success ]; then
         worst=pending
         title="A label, the description or the head changed during the evaluation"
         echo "$title. If the PR is still open, the run that change started evaluates again." >> "$WORK/summary"
+    fi
+fi
+if [ "$worst" = success ]; then
+    # After the PRs, not before: a change this read is too late for must also be too late for that one.
+    fetch_list own "repos/$REPO/commits/$SHA/check-runs?filter=all&check_name=$(jq -rn --arg n "$SELF_NAME" '$n | @uri')" \
+        '.check_runs' '{id, name, status, external_id}' || fail_closed "the aggregate's own check runs could not be read again"
+    if jq -en --arg self "$SELF_NAME" --slurpfile a "$WORK/checks.json" --slurpfile b "$WORK/own.json" \
+        '[$b[0][] | select(.name == $self and .status != "completed" and .external_id == "acg:reset") | .id] - [$a[0][].id]
+         | length > 0' >/dev/null; then
+        worst=pending
+        title="The pull request changed during the evaluation"
+        echo "$title: the CR finding gate put this check back to pending. The end of that run evaluates again." >> "$WORK/summary"
     fi
 fi
 cat "$WORK/summary"
