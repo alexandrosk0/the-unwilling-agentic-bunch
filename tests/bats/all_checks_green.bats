@@ -531,6 +531,8 @@ PY
     # Checkout takes no ref / repository, so workflow_run gets the default branch.
     [ "$(host_wf_query 'str([sorted(s["with"]) for d in acg["jobs"].values() for s in d["steps"] if "checkout" in s.get("uses", "")])')" = \
       "[['persist-credentials', 'sparse-checkout', 'submodules'], ['persist-credentials', 'sparse-checkout', 'submodules']]" ]
+    # A checkout that hangs leaves time for the step that publishes pending.
+    [ "$(host_wf_query 'acg["jobs"]["evaluate"]["steps"][0]["timeout-minutes"] < acg["jobs"]["evaluate"]["timeout-minutes"]')" = "True" ]
     [ "$(host_wf_query 'any("${{" in s.get("run", "") for d in acg["jobs"].values() for s in d["steps"])')" = "False" ]
     [ "$(host_wf_query 'sorted(on(acg))' | tr '\n' ' ')" = "check_run schedule status workflow_dispatch workflow_run " ]
     [ "$(host_wf_query 'acg["jobs"]["evaluate"]["concurrency"]["cancel-in-progress"]')" = "False" ]
@@ -543,10 +545,10 @@ gha() {
     gha_eval "$WF" "$@"
 }
 
-# waiver_step <pull_request event json> — `run` or `skip`: whether CR finding gate puts
+# reset_step <event_name> <event json> — `run` or `skip`: whether CR finding gate puts
 # the aggregate back to pending on that event.
-waiver_step() {
-    gha_eval "$(dirname "$WF")/cr-finding-gate.yml" pull_request "$1"
+reset_step() {
+    gha_eval "$(dirname "$WF")/cr-finding-gate.yml" "$@"
 }
 
 gha_eval() {
@@ -556,7 +558,7 @@ import yaml
 wf = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
 name, event = sys.argv[2], json.loads(sys.argv[3])
 result, shas = (sys.argv[4:] + ["skipped", ""][len(sys.argv) - 4:])[:2]
-ctx = {"github": {"event_name": name, "event": event, "run_id": "RUN"}, "inputs": event.get("inputs", {}),
+ctx = {"github": {"event_name": name, "event": event, "run_id": "RUN", "repository": "o/r"}, "inputs": event.get("inputs", {}),
        "needs": {"resolve": {"result": result, "outputs": {"shas": shas}}}}
 def get(path):
     v = ctx
@@ -615,22 +617,26 @@ PY
     [ "$(host_wf_query 'acg["jobs"]["evaluate"]["steps"][-1]["env"]["ACG_DONE_RUN_CONCLUSION"]')" = '${{ github.event.workflow_run.conclusion }}' ]
 }
 
-@test "workflow wiring: a waiver taken back puts the aggregate to pending before the required CR finding gate can pass" {
+@test "workflow wiring: any change to the PR puts the aggregate to pending before the required CR finding gate can pass" {
     host_wf
-    local l open='"pull_request": {"state": "open"}' gate='wf["cr-finding-gate.yml"]["jobs"]["cr-gate"]'
+    local l t open='"pull_request": {"state": "open", "head": {"repo": {"full_name": "o/r"}}}' gate='wf["cr-finding-gate.yml"]["jobs"]["cr-gate"]'
     for l in tests-out-of-band perf-out-of-band intent-out-of-band plan-lock-out-of-band cr-out-of-band \
              "cr-disposition:rate-limited" "plan-lock-disposition:docs only"; do
-        [ "$(waiver_step "{\"action\": \"unlabeled\", \"label\": {\"name\": \"$l\"}, $open}")" = run ]
+        [ "$(reset_step pull_request "{\"action\": \"unlabeled\", \"label\": {\"name\": \"$l\"}, $open}")" = run ]
     done
-    # Those are all the waiver labels the evaluator reads.
-    [ "$(grep -oE '\. == "[a-z-]+-out-of-band"' "$ACG" | sort -u | wc -l)" -eq 5 ]
-    [ "$(waiver_step "{\"action\": \"edited\", \"changes\": {\"body\": {\"from\": \"x\\nCR-Disposition: capped\"}}, $open}")" = run ]
-    [ "$(waiver_step "{\"action\": \"edited\", \"changes\": {\"body\": {\"from\": \"text\"}}, $open}")" = skip ]
-    [ "$(waiver_step "{\"action\": \"unlabeled\", \"label\": {\"name\": \"bug\"}, $open}")" = skip ]
-    [ "$(waiver_step "{\"action\": \"labeled\", \"label\": {\"name\": \"cr-out-of-band\"}, $open}")" = skip ]
-    [ "$(waiver_step "{\"action\": \"synchronize\", $open}")" = skip ]
+    # Not only waivers: removing the Intent section turns a check that is not required red,
+    # and a reopened PR or a branch moved back to an earlier head starts every check again.
+    [ "$(reset_step pull_request "{\"action\": \"edited\", \"changes\": {\"body\": {\"from\": \"## Intent\"}}, $open}")" = run ]
+    while read -r t; do
+        [ "$(reset_step pull_request "{\"action\": \"$t\", $open}")" = run ]
+    done < <(host_wf_query 'types(wf["cr-finding-gate.yml"], "pull_request")')
+    for l in pull_request_review pull_request_review_comment issue_comment; do
+        [ "$(reset_step "$l" "{\"action\": \"created\", $open}")" = skip ]
+    done
+    # A fork's token cannot write, and the required gate must still be able to pass there.
+    [ "$(reset_step pull_request "{\"action\": \"edited\", ${open/o\/r/fork\/r}}")" = skip ]
     # Nothing would ever finish the check on a merged head.
-    [ "$(waiver_step '{"action": "unlabeled", "label": {"name": "cr-out-of-band"}, "pull_request": {"state": "closed"}}')" = skip ]
+    [ "$(reset_step pull_request '{"action": "unlabeled", "label": {"name": "cr-out-of-band"}, "pull_request": {"state": "closed", "head": {"repo": {"full_name": "o/r"}}}}')" = skip ]
     # The gate blocks while queued only if it is required, and only if no run is dropped.
     jq -e '.branch_protection.required_contexts | index("CR finding gate")' "$(dirname "$WF")/../../project.config.json" >/dev/null
     [ "$(host_wf_query "$gate[\"name\"]")" = "CR finding gate" ]
@@ -642,15 +648,32 @@ PY
     [ "$status" -eq 1 ]
     [ "$(host_wf_query "$gate[\"steps\"][0][\"env\"][\"SELF\"]")" = "$SELF" ]
     mkdir -p "$BATS_TEST_TMPDIR/bin"
-    printf '#!/usr/bin/env bash\n[ ! -e "$GH_FAIL" ] || exit 1\nprintf "%%s\\n" "$@" > "$GH_LOG"\n' > "$BATS_TEST_TMPDIR/bin/gh"
-    chmod +x "$BATS_TEST_TMPDIR/bin/gh"
+    # Fails while $GH_FAIL holds a number above 0, counting it down.
+    cat > "$BATS_TEST_TMPDIR/bin/gh" <<'GH'
+#!/usr/bin/env bash
+echo call >> "$GH_LOG.calls"
+n="$(cat "$GH_FAIL" 2>/dev/null || echo 0)"
+if [ "$n" -gt 0 ]; then echo "$(( n - 1 ))" > "$GH_FAIL"; exit 1; fi
+printf "%s\n" "$@" > "$GH_LOG"
+GH
+    printf '#!/usr/bin/env bash\necho "sleep $1" >> "$GH_LOG.calls"\n' > "$BATS_TEST_TMPDIR/bin/sleep"
+    chmod +x "$BATS_TEST_TMPDIR/bin/gh" "$BATS_TEST_TMPDIR/bin/sleep"
     export GH_LOG="$BATS_TEST_TMPDIR/gh.log" GH_FAIL="$BATS_TEST_TMPDIR/fail"
     REPO=o/r SHA=abc SELF="$SELF" DETAILS_URL=u PATH="$BATS_TEST_TMPDIR/bin:$PATH" run bash "$BATS_TEST_TMPDIR/reset.sh"
     [ "$status" -eq 0 ]
     for l in "repos/o/r/check-runs" "name=$SELF" "head_sha=abc" "status=in_progress" "external_id=acg:reset"; do grep -qxF "$l" "$GH_LOG"; done
-    touch "$GH_FAIL"
+    [ "$(wc -l < "$GH_LOG.calls")" -eq 1 ]
+    # One failed call is tried again; three fail the required job.
+    echo 1 > "$GH_FAIL"
+    REPO=o/r SHA=abc SELF="$SELF" DETAILS_URL=u PATH="$BATS_TEST_TMPDIR/bin:$PATH" run bash "$BATS_TEST_TMPDIR/reset.sh"
+    [ "$status" -eq 0 ]
+    [ "$(cat "$GH_LOG.calls")" = $'call\ncall\nsleep 5\ncall' ]
+    grep -qE 'timeout [0-9]+ gh api' "$BATS_TEST_TMPDIR/reset.sh"
+    rm "$GH_LOG.calls"
+    echo 3 > "$GH_FAIL"
     REPO=o/r SHA=abc SELF="$SELF" DETAILS_URL=u PATH="$BATS_TEST_TMPDIR/bin:$PATH" run bash "$BATS_TEST_TMPDIR/reset.sh"
     [ "$status" -ne 0 ]
+    [ "$(cat "$GH_LOG.calls")" = $'call\nsleep 5\ncall\nsleep 10\ncall' ]
 }
 
 @test "nothing waits: neither the script nor the workflow sleeps or loops on other checks" {
@@ -840,7 +863,7 @@ case "$endpoint" in
     */issues/2286/comments\?since=*) kind=bugbot; field=. ;;
     *) echo "stub gh: unexpected endpoint $endpoint" >&2; exit 1 ;;
 esac
-n=$(( $(cat "$STUB/$kind.count" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$STUB/$kind.count"
+n=$(( $(cat "$STUB/$kind.count" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$STUB/$kind.count"; echo "$kind" >> "$STUB/order"
 if [ -e "$STUB/$kind.fail" ] || [ -e "$STUB/$kind.$n.fail" ]; then echo "stub gh: HTTP 502" >&2; exit 1; fi
 page="$(sed -n 's/.*[?&]page=\([0-9]*\).*/\1/p' <<<"$endpoint")"
 per="$(sed -n 's/.*[?&]per_page=\([0-9]*\).*/\1/p' <<<"$endpoint")"
@@ -973,7 +996,54 @@ writes() { cat "$STUB/writes" 2>/dev/null || true; }
     [ "$(published)" = "in_progress/null" ]
 }
 
-@test "live: the pending run a waiver reset left is taken over in place" {
+@test "live: a green is withheld when the PR was changed and the aggregate reset after the check runs were read" {
+    local reset="{id: 999999999999, name: \"$SELF\", status: \"in_progress\", conclusion: null, external_id: \"acg:reset\", app: {id: 15368}, check_suite: {id: 1}}"
+    stub_gh; replay final "$GREEN_EDIT | setrun(\"Bucket-E UI tests (Mesa headless GL)\"; \"failure\")"; serve
+    run_live
+    [ "$(published)" = "completed/failure" ]
+    # The red is cured; the reset lands between the two reads, so a green would be the newer run.
+    jq 'del(.check_runs[] | select(.conclusion == "failure" and (.name | startswith("Bucket-E UI"))))' "$STUB/checks.json" > "$STUB/c" && mv "$STUB/c" "$STUB/checks.json"
+    jq ".check_runs += [$reset]" "$STUB/checks.json" > "$STUB/checks.2.json"
+    rm -f "$STUB/checks.count" "$STUB/prs.count" "$STUB/writes" "$STUB/order"
+    run_live ACG_REQUIRED_CONTEXTS=
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"The pull request changed during the evaluation"* ]]
+    # The PRs are read before the aggregate: the other order would miss more.
+    [ "$(cat "$STUB/order")" = $'prs\nruns\nchecks\nstatus\nprs\nchecks' ]
+    [ "$(published)" = "in_progress/null" ]
+    # A reset the first read saw is taken over, and any other newer run of ours is no reset.
+    rm -f "$STUB/checks.2.json" "$STUB/prs.count" "$STUB/checks.count"
+    jq ".check_runs += [$reset | .external_id = \"acg:pending:1\"]" "$STUB/checks.json" > "$STUB/checks.2.json"
+    run_live ACG_REQUIRED_CONTEXTS=
+    [ "$(published)" = "completed/success" ]
+    # That read failing is no proof either.
+    rm -f "$STUB/checks.2.json" "$STUB/checks.count" "$STUB/prs.count"
+    touch "$STUB/checks.2.fail" "$STUB/checks.3.fail" "$STUB/checks.4.fail"
+    run_live ACG_REQUIRED_CONTEXTS=
+    [ "$status" -eq 2 ]
+    [ "$(published)" = "in_progress/null" ]
+}
+
+@test "live: a read that hangs is cut off, and the verdict becomes pending" {
+    stub_gh; replay final "$GREEN_EDIT"; serve
+    run_live
+    [ "$(published)" = "completed/success" ]
+    sed -i 's|^if \[ -e "$STUB/$kind.fail" \]|[ ! -e "$STUB/$kind.hang" ] \|\| { sleep 8; touch "$STUB/not-cut-off"; }\n&|' "$STUB/bin/gh"
+    touch "$STUB/status.hang"
+    run_live ACG_CALL_TIMEOUT=1
+    [ "$status" -eq 2 ]
+    [ ! -e "$STUB/not-cut-off" ]
+    # So is a write: the job ends in error, not in the job's own time limit.
+    rm -f "$STUB/status.hang"
+    sed -i 's|^if \[ "$method" != GET \]; then|&\n[ ! -e "$STUB/write.hang" ] \|\| { sleep 8; touch "$STUB/not-cut-off"; }|' "$STUB/bin/gh"
+    touch "$STUB/write.hang"
+    run_live ACG_CALL_TIMEOUT=1
+    [ "$status" -eq 2 ]
+    [ ! -e "$STUB/not-cut-off" ]
+    [ "$(published)" = "in_progress/null" ]
+}
+
+@test "live: the pending run a reset left is taken over in place" {
     stub_gh; replay final "$GREEN_EDIT | .check_runs += [{id: 999999999999, name: \"$SELF\", status: \"in_progress\", conclusion: null, external_id: \"acg:reset\", app: {id: 15368}, check_suite: {id: 1}}]"; serve
     run_live
     [ "$(writes)" = "PATCH 999999999999" ]
@@ -981,7 +1051,7 @@ writes() { cat "$STUB/writes" 2>/dev/null || true; }
 }
 
 @test "live: a green finishes every unfinished run of ours, also when the newest verdict stands" {
-    # The waiver step posted between an evaluation's read and its write.
+    # The reset was posted between an evaluation's read and its write.
     local two="(.check_runs += [{id: 999999999998, name: \"$SELF\", status: \"in_progress\", conclusion: null, external_id: \"acg:reset\", app: {id: 15368}, check_suite: {id: 1}},
                                 {id: 999999999999, name: \"$SELF\", status: \"in_progress\", conclusion: null, external_id: \"acg:pending:1\", app: {id: 15368}, check_suite: {id: 1}}])"
     stub_gh; replay final "$GREEN_EDIT | $two"; serve
