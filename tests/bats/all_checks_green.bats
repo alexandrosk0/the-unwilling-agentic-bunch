@@ -131,9 +131,33 @@ GREEN_EDIT='setrun("Bucket-E UI tests (Mesa headless GL)"; "success") | setstatu
     [[ "$output" == *"RED         Intent section (failure)"* ]]
 }
 
+@test "a newer green from another app does not hide a red of the same name, in either order" {
+    local red green
+    for red in 1 999999999999; do
+        green=$(( 1000000000000 - red ))
+        replay final "$GREEN_EDIT | .check_runs += [
+            {name: \"scan\", status: \"completed\", conclusion: \"failure\", id: $red, check_suite: {id: $red}, app: {id: 1}},
+            {name: \"scan\", status: \"completed\", conclusion: \"success\", id: $green, check_suite: {id: $green}, app: {id: 2}}]"
+        run bash "$ACG" --fixture "$SNAP"
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"RED         scan (failure)"* ]]
+        # Live, the app has to survive the read of the list.
+        stub_gh; serve
+        run_live
+        [ "$status" -eq 0 ]
+        [ "$(published)" = failure ]
+    done
+    # The same app's newer green does replace it.
+    replay final "$GREEN_EDIT | .check_runs += [
+        {name: \"scan\", status: \"completed\", conclusion: \"failure\", id: 1, check_suite: {id: 1}, app: {id: 1}},
+        {name: \"scan\", status: \"completed\", conclusion: \"success\", id: 2, check_suite: {id: 2}, app: {id: 1}}]"
+    run bash "$ACG" --fixture "$SNAP"
+    [ "$status" -eq 0 ]
+}
+
 @test "a queued re-run attempt (same suite, newer run id, no started_at) supersedes the red attempt" {
     replay "2026-10-04T01:59:29Z" ".check_runs += [{name: \"Bucket-E UI tests (Mesa headless GL)\", status: \"queued\",
-        conclusion: null, started_at: null, id: 999999999999, check_suite: {id: 100675454637}}]"
+        conclusion: null, started_at: null, id: 999999999999, app: {slug: \"github-actions\"}, check_suite: {id: 100675454637}}]"
     run bash "$ACG" --fixture "$SNAP"
     [ "$status" -eq 3 ]
     [[ "$output" == *"PENDING     Bucket-E UI tests (Mesa headless GL) (queued)"* ]]
@@ -155,7 +179,7 @@ GREEN_EDIT='setrun("Bucket-E UI tests (Mesa headless GL)"; "success") | setstatu
     # that newest run too (405 ... is cancelled), so the verdict stays red; the line
     # must say how to clear it, since re-running this aggregate alone cannot.
     replay final "$GREEN_EDIT | .check_runs += [{name: \"TSan Linux subset (Clang)\", status: \"completed\",
-        conclusion: \"cancelled\", id: 999999999999, check_suite: {id: 999999999999},
+        conclusion: \"cancelled\", id: 999999999999, app: {slug: \"github-actions\"}, check_suite: {id: 999999999999},
         details_url: \"https://github.com/o/r/actions/runs/42/job/43\"}]"
     run bash "$ACG" --fixture "$SNAP"
     [ "$status" -eq 1 ]
@@ -166,7 +190,7 @@ GREEN_EDIT='setrun("Bucket-E UI tests (Mesa headless GL)"; "success") | setstatu
 @test "a lone cancelled run, or one over an older cancelled twin, keeps the plain cancelled line" {
     replay final "$GREEN_EDIT | setrun(\"TSan Linux subset (Clang)\"; \"cancelled\")
         | .check_runs += [{name: \"TSan Linux subset (Clang)\", status: \"completed\", conclusion: \"cancelled\",
-                           id: 999999999999, check_suite: {id: 999999999999}}]"
+                           id: 999999999999, app: {slug: \"github-actions\"}, check_suite: {id: 999999999999}}]"
     run bash "$ACG" --fixture "$SNAP"
     [ "$status" -eq 1 ]
     [[ "$output" == *"RED         TSan Linux subset (Clang) (cancelled)"* ]]
@@ -245,6 +269,21 @@ PL_ANN_INFRA='.planlock_annotations = ["plan-lock-gate: origin/develop does not 
     replay final "$GREEN_EDIT | setrun(\"Pillar 2 scanner\"; \"failure\") | .labels = [\"plan-lock-out-of-band\", \"plan-lock-disposition:x\"]"
     run bash "$ACG" --fixture "$SNAP"
     [ "$status" -eq 1 ]
+}
+
+@test "a plan-lock waiver covers only the red run whose annotations were read, not another app's" {
+    local id
+    for id in 1 99999999; do
+        replay final "$GREEN_EDIT | setrun(\"Plan-lock gate\"; \"failure\") | $PL_ANN_SIBLING
+            | .labels = [\"plan-lock-out-of-band\", \"plan-lock-disposition:sibling-merged\"]
+            | .check_runs |= map(.app = {id: 15368})"
+        run bash "$ACG" --fixture "$SNAP"
+        [ "$status" -eq 0 ]
+        jq --argjson id "$id" '.check_runs += [{name: "Plan-lock gate", status: "completed", conclusion: "failure",
+            id: 5, app: {id: $id}, check_suite: {id: 5}}]' "$SNAP" > "$SNAP.two"
+        run bash "$ACG" --fixture "$SNAP.two"
+        [ "$status" -eq 1 ]
+    done
 }
 
 @test "plan-lock per-slug rule: a disposition that names no colliding slug leaves the Plan-lock red (poller parity)" {
@@ -630,9 +669,14 @@ PY
     while read -r t; do
         [ "$(reset_step pull_request "{\"action\": \"$t\", $open}")" = run ]
     done < <(host_wf_query 'types(wf["cr-finding-gate.yml"], "pull_request")')
-    for l in pull_request_review pull_request_review_comment issue_comment; do
-        [ "$(reset_step "$l" "{\"action\": \"created\", $open}")" = skip ]
+    # A review starts a gate run too. If it started and passed before the run queued for one of
+    # the changes above, that change would no longer block, so it resets as well.
+    for l in pull_request_review pull_request_review_comment; do
+        [ "$(reset_step "$l" "{\"action\": \"created\", $open}")" = run ]
+        [ "$(reset_step "$l" "{\"action\": \"created\", ${open/o\/r/fork\/r}}")" = skip ]
     done
+    # A comment's run belongs to develop's head, so it cannot stand in for the PR's own.
+    [ "$(reset_step issue_comment '{"action": "created", "issue": {"number": 1, "state": "open", "pull_request": {"url": "u"}}}')" = skip ]
     # A fork's token cannot write, and the required gate must still be able to pass there.
     [ "$(reset_step pull_request "{\"action\": \"edited\", ${open/o\/r/fork\/r}}")" = skip ]
     # Nothing would ever finish the check on a merged head.
@@ -1025,7 +1069,7 @@ writes() { cat "$STUB/writes" 2>/dev/null || true; }
     put_own 999999999999 pending > "$STUB/status.3.json"
     run_live ACG_REQUIRED_CONTEXTS=
     [ "$status" -eq 0 ]
-    [[ "$output" == *"The pull request changed during the evaluation"* ]]
+    [[ "$output" == *"The pull request changed or got a review during the evaluation"* ]]
     # The own status first, so that no change falls between it and the reads it guards; the
     # PRs before the last own status: the other order would miss more.
     [ "$(cat "$STUB/order")" = $'prs\nstatus\nruns\nchecks\nstatus\nprs\nstatus' ]
