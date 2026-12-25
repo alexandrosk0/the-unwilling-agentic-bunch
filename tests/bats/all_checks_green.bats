@@ -612,9 +612,9 @@ PY
     [ "$(gha status '{"state": "success", "sha": "S"}')" = "S all-checks-green-S" ]
     # A service that starts again after a green must put it back to pending.
     [ "$(gha status '{"state": "pending", "sha": "S"}')" = "S all-checks-green-S" ]
-    [ "$(host_wf_query 'acg["jobs"]["evaluate"]["steps"][-1]["env"]["ACG_SHA"]')" = '${{ matrix.sha }}' ]
-    [ "$(host_wf_query 'acg["jobs"]["evaluate"]["steps"][-1]["env"]["ACG_DONE_RUN_ID"]')" = "\${{ github.event.action == 'completed' && github.event.workflow_run.id || '' }}" ]
-    [ "$(host_wf_query 'acg["jobs"]["evaluate"]["steps"][-1]["env"]["ACG_DONE_RUN_CONCLUSION"]')" = '${{ github.event.workflow_run.conclusion }}' ]
+    [ "$(host_wf_query 'acg["jobs"]["evaluate"]["steps"][1]["env"]["ACG_SHA"]')" = '${{ matrix.sha }}' ]
+    [ "$(host_wf_query 'acg["jobs"]["evaluate"]["steps"][1]["env"]["ACG_DONE_RUN_ID"]')" = "\${{ github.event.action == 'completed' && github.event.workflow_run.id || '' }}" ]
+    [ "$(host_wf_query 'acg["jobs"]["evaluate"]["steps"][1]["env"]["ACG_DONE_RUN_CONCLUSION"]')" = '${{ github.event.workflow_run.conclusion }}' ]
 }
 
 @test "workflow wiring: any change to the PR puts the aggregate to pending before the required CR finding gate can pass" {
@@ -846,6 +846,13 @@ case "$endpoint" in
         # The per-head read of --list-stuck: one file per head.
         sha="${endpoint#*/commits/}"; cat "$STUB/own.${sha%%/*}.json"; exit 0 ;;
     */check-runs\?filter=all*) kind=checks; field=.check_runs ;;
+    */statuses\?*)
+        # Every status of the head, the newest first. A test puts what someone else wrote just
+        # before the green into raced.json.
+        echo written >> "$STUB/order"
+        [ ! -e "$STUB/written.fail" ] || { echo "stub gh: HTTP 502" >&2; exit 1; }
+        jq -c --slurpfile r <(cat "$STUB/raced.json" 2>/dev/null || echo '{"statuses": []}') '.statuses + $r[0].statuses | sort_by(-.id)' "$STUB/status.json"
+        exit 0 ;;
     */status\?*)
         # --list-stuck reads one status file per head when there is one.
         sha="${endpoint#*/commits/}"
@@ -1045,6 +1052,40 @@ writes() { cat "$STUB/writes" 2>/dev/null || true; }
     run_live ACG_REQUIRED_CONTEXTS=
     [ "$status" -eq 2 ]
     [ "$(published)" = "pending" ]
+}
+
+@test "live: a green that lands after a reset is taken back at once" {
+    # The CR finding gate's reset lands between the last read and the write: the green is newer and hides it.
+    stub_gh; replay final "$GREEN_EDIT"; serve
+    put_own 1000000000000 pending | keep status.json
+    jq '{statuses: [{id: 1000000000000.5, context: "All checks green (block-on-any-red)", state: "pending"}]}' <<<null > "$STUB/raced.json"
+    run_live ACG_REQUIRED_CONTEXTS=
+    [ "$status" -eq 0 ]
+    [ "$(cat "$STUB/writes")" = $'success\npending' ]
+    [[ "$output" == *"changed while the green was written"* ]]
+    # So does another status that turned red in that moment, or a new one.
+    local c
+    for c in "CR findings (0 actionable)" "third party"; do
+        stub_gh; serve
+        put_own 1000000000000 pending | keep status.json
+        jq --arg c "$c" '{statuses: [{id: 1000000000000.5, context: $c, state: "failure"}]}' <<<null > "$STUB/raced.json"
+        run_live ACG_REQUIRED_CONTEXTS=
+        [ "$(cat "$STUB/writes")" = $'success\npending' ]
+    done
+    # One from before the evaluation is no change, nor is an advisory one or the same state again.
+    stub_gh; serve
+    put_own 1000000000000 pending | keep status.json
+    jq '{statuses: [{id: 5, context: "All checks green (block-on-any-red)", state: "pending"}, {id: 1000000000000.5, context: "x (advisory)", state: "pending"},
+        {id: 1000000000000.6, context: "CR findings (0 actionable)", state: "success"}, {id: 6, context: "CR findings (0 actionable)", state: "failure"}]}' <<<null > "$STUB/raced.json"
+    run_live ACG_REQUIRED_CONTEXTS=
+    [ "$(cat "$STUB/writes")" = success ]
+    [ "$(tail -n 1 "$STUB/order")" = written ]
+    # That read failing is no proof.
+    stub_gh; serve
+    touch "$STUB/written.fail"
+    run_live ACG_REQUIRED_CONTEXTS=
+    [ "$status" -eq 2 ]
+    [ "$(cat "$STUB/writes")" = $'success\npending' ]
 }
 
 @test "live: a commit status that turns red during the evaluation is judged, or withholds the green" {
