@@ -127,6 +127,18 @@ abandoned() {
     no_row
 }
 
+@test "a remote whose URL reads like its name is still asked: kept" {
+    git init --quiet --bare "$CLONE/fork"
+    git -C "$SANDBOX/seed" push --quiet "$CLONE/fork" HEAD:refs/heads/claude/beside
+    git -C "$CLONE" remote add fork fork
+    lock beside-lock claude/beside $((90 * DAY))
+    abandoned beside-lock
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"still exists on fork"* ]]
+    held beside-lock
+    no_row
+}
+
 @test "the user's own SSH command is not overridden" {
     lock old-lock claude/gone $((15 * DAY))
     mkdir "$SANDBOX/bin"

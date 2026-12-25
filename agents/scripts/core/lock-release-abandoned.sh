@@ -140,10 +140,9 @@ while IFS= read -r r; do
     [ -n "$r" ] || continue
     first="$(git remote get-url "$r" 2>/dev/null)" || first=""
     push_urls="$(git remote get-url --push --all "$r" 2>/dev/null)" || push_urls=""
+    where="$r"   # the first line is the name itself, asked whatever its URL
     while IFS= read -r at; do
-        [ -n "$at" ] && [ "$at" != "$first" ] || continue
-        where="$r"
-        [ "$at" = "$r" ] || where="$r (push URL)"
+        if [ "$where" != "$r" ] && { [ -z "$at" ] || [ "$at" = "$first" ]; }; then continue; fi
         rc=0
         bounded git ls-remote --exit-code "$at" "refs/heads/$branch" >/dev/null 2>&1 || rc=$?
         case "$rc" in
@@ -151,6 +150,7 @@ while IFS= read -r r; do
             0) say "kept: the branch '$branch' of '$slug' still exists on $where"; exit 1 ;;
             *) say "kept: $where did not answer for the branch '$branch' of '$slug', so it cannot be checked"; exit 3 ;;
         esac
+        where="$r (push URL)"
     done <<< "$r"$'\n'"$push_urls"
 done <<< "$(printf '%s\n%s\n' "$remote" "$remotes" | awk '!seen[$0]++')"
 
