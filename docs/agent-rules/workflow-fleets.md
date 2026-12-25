@@ -102,7 +102,7 @@ The rules below were written from **background-fleet** deaths, but this project 
 - **Prefer `pipeline()` over `parallel()` unless a stage truly needs all prior results.** `parallel()` is a barrier — the next phase waits on the slowest agent *plus the queued tail*. `pipeline()` streams each item through its stages independently, so an early map flows into the cross-cut stage while a later map is still running. Reach for the `parallel()` barrier only when a stage genuinely needs the whole prior set at once (dedup, early-exit-on-zero, "compare against the other findings").
 - **Durable output is the return value + resume, not a results file.** A killed `Workflow` loses its journal + cached `agent()` results; recover with `resumeFromRunId` (same-session, best-effort). For a long/expensive in-process fan-out whose loss would hurt, have each agent *also* write its deliverable to a repo file (borrow the bash-fleet § Checkpoint contract) so a kill can't zero it.
 
-`fleet-preflight.sh` check 6 WARNs when a script's largest fan-out array tops the local slot count.
+`fleet-preflight.sh` check 6 WARNs when an array given to `parallel()`/`pipeline()` tops the local slot count. A width it cannot read (a list built in a loop, `.slice()` waves, `args`) is a note, not a WARN: check that one yourself.
 
 ## Per-agent scoping — finish under ~80k tokens
 
