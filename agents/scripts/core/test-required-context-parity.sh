@@ -18,7 +18,7 @@
 #        (lib/ci-check-resolve.sh). FAIL CLOSED if unresolvable — an
 #        unresolvable required context IS the deadlock risk (it can never report
 #        on a PR whose paths the orphaned/renamed workflow no longer matches).
-#        A context a workflow publishes through the Checks API resolves through
+#        A context a workflow publishes as a commit status resolves through
 #        its `# ci-required-context: api-reported <name>` marker instead.
 #     2. Assert the emitting workflow's `on.pull_request` has NO `paths:` /
 #        `paths-ignore:` filter — UNLESS that workflow carries the documented

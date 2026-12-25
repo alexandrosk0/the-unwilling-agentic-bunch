@@ -126,15 +126,23 @@ is **FALSE** (run the full desktop suite) on any uncertainty or any non-android,
 non-docs path. The two workflows compute `android_only` independently with the
 same tolerated set, so they agree on what counts as android-only.
 
-## Pattern E — context published through the Checks API (for a verdict ABOUT other checks)
+## Pattern E — context published as a commit status (for a verdict ABOUT other checks)
 
 A required check that depends on the other checks cannot be a job on the PR: it
 would hold a runner while it waits for runners. `All checks green
 (block-on-any-red)` runs on `workflow_run` instead, reads the head once per
-finished workflow, and publishes the context as a check run on the PR head.
+finished workflow, and publishes the context as a commit status on the PR head.
 
-- Create the check run with the workflow's `GITHUB_TOKEN`. A context pinned by
-  `branch_protection.required_checks_app_id` accepts no other app.
+- Never publish it as a check run made through the API with `GITHUB_TOKEN`. GitHub
+  attaches such a run to any Actions check suite of the commit, and reads a required
+  check only from the latest suite of each workflow: the run can be green in every API
+  list while the merge box waits for it ("Expected"). Smatchet#2870 stayed blocked that
+  way. A commit status belongs to no suite (GitHub docs, *Troubleshooting required
+  status checks*).
+- Post the status with the workflow's `GITHUB_TOKEN` (`statuses: write`). A context
+  pinned by `branch_protection.required_checks_app_id` accepts no other app.
+- When a check run and a status share a required name, both must be green. A head that
+  still carries an old job's run of that name needs that job re-run, or a new push.
 - List every PR-triggered workflow under `on.workflow_run.workflows`; there is no
   wildcard, and an unlisted workflow that finishes last leaves the context pending
   until the scheduled sweep (`all-checks-green.sh --list-stuck`) re-evaluates it.
@@ -144,7 +152,7 @@ finished workflow, and publishes the context as a check run on the PR head.
   edited out of the PR body) must block before that. Do it from a **required** job that
   starts on those events (`CR finding gate`): queued, it already blocks, and its first
   step publishes the context as pending. Do not queue a second job under the context's
-  own name: GitHub ranks same-name checks by suite, so its red could outlive the verdict.
+  own name: both would have to be green, so its red could outlive the verdict.
 - `workflow_run` carries a write token: never check out or run the PR's code.
 - Declare the name in the workflow file as
   `# ci-required-context: api-reported <exact context name>`, so the parity gate can

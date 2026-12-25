@@ -2047,24 +2047,21 @@ manual_status_fixture() {
     # re-run green would wedge every poll, and a pending one makes the poller wait
     # on a job that is itself waiting on the poller's own inputs. The poller
     # computes the verdict directly, so it skips the aggregate by name.
-    local f
-    f="$(fixture_override "$FIXTURES_DIR/merge_gates_pass.json" \
-        "data.repository.pullRequest.commits.nodes.0.commit.statusCheckRollup.contexts.nodes" \
-        '[{"__typename":"CheckRun","name":"build","status":"COMPLETED","conclusion":"SUCCESS","isRequired":true},{"__typename":"CheckRun","name":"All checks green (block-on-any-red)","status":"COMPLETED","conclusion":"FAILURE","isRequired":false}]')"
-    set_fixture "$f"
-    run poll_merge_gates org repo 1
-    [ "$status" -eq 0 ]
-    [[ "$output" == *"GATES_PASSED"* ]]
-    rm -f "$f"
-
-    f="$(fixture_override "$FIXTURES_DIR/merge_gates_pass.json" \
-        "data.repository.pullRequest.commits.nodes.0.commit.statusCheckRollup.contexts.nodes" \
-        '[{"__typename":"CheckRun","name":"build","status":"COMPLETED","conclusion":"SUCCESS","isRequired":true},{"__typename":"CheckRun","name":"All checks green (block-on-any-red)","status":"IN_PROGRESS","conclusion":null,"isRequired":false}]')"
-    set_fixture "$f"
-    run poll_merge_gates org repo 1
-    [ "$status" -eq 0 ]
-    [[ "$output" == *"GATES_PASSED"* ]]
-    rm -f "$f"
+    # It is a commit status; heads from before that carry a check run of the same name.
+    local f node n='"All checks green (block-on-any-red)"'
+    for node in '"__typename":"CheckRun","name":'"$n"',"status":"COMPLETED","conclusion":"FAILURE"' \
+                '"__typename":"CheckRun","name":'"$n"',"status":"IN_PROGRESS","conclusion":null' \
+                '"__typename":"StatusContext","context":'"$n"',"state":"FAILURE"' \
+                '"__typename":"StatusContext","context":'"$n"',"state":"PENDING"'; do
+        f="$(fixture_override "$FIXTURES_DIR/merge_gates_pass.json" \
+            "data.repository.pullRequest.commits.nodes.0.commit.statusCheckRollup.contexts.nodes" \
+            '[{"__typename":"CheckRun","name":"build","status":"COMPLETED","conclusion":"SUCCESS","isRequired":true},{'"$node"',"isRequired":true}]')"
+        set_fixture "$f"
+        run poll_merge_gates org repo 1
+        [ "$status" -eq 0 ]
+        [[ "$output" == *"GATES_PASSED"* ]]
+        rm -f "$f"
+    done
 }
 
 plan_lock_red_fixture() {
