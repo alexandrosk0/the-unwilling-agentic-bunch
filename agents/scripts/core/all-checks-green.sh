@@ -17,14 +17,15 @@
 # RULES — the CI half of merge-gates.d/10-gate-filter.sh, ported to the REST
 # checks API (the GraphQL GATE_FILTER also scores CodeRabbit / Bugbot / comments /
 # review state, which are not checks, so it cannot be reused verbatim):
-#   * latest run per name — newest check suite (suite id, monotonic in creation
+#   * latest run per name and app — newest check suite (suite id, monotonic in creation
 #     order: the REST stand-in for the filter's checkSuite.createdAt), then the
 #     newest run in it (run id, also creation order — unlike started_at it is set
 #     on a still-queued re-run); a re-run supersedes, a cancelled concurrency
 #     twin in an older suite does not count. A cancelled twin in a NEWER suite
 #     does count, and stays red: GitHub's required-check evaluation reads the
 #     newest run too (`405 ... is cancelled`). Its red line names the run to
-#     re-run (merge-gates.md § The 405 ... is cancelled recovery). Runs are
+#     re-run (merge-gates.md § The 405 ... is cancelled recovery). Another app's run
+#     of the same name replaces nothing: each app's newest run counts. Runs are
 #     fetched with filter=all so a queued / in-progress re-run attempt is never
 #     hidden behind the completed attempt it replaces;
 #   * red = a completed run concluding failure / timed_out / cancelled /
@@ -215,7 +216,7 @@ acg_jq() { jq --arg self "$SELF_NAME" --arg selfwf "$SELF_WORKFLOW" "$@"; }
 #   acg_labels — the label names;
 #   acg_red_runs — the workflow runs that ended red without a red job on the head;
 #   acg_unfinished — the workflow runs still going, this workflow's own excluded;
-#   acg_runs — the latest run per check name (see RULES), as
+#   acg_runs — the latest run per check name and app (see RULES), as
 #     {kind, name, id, cancelled, state, detail};
 #   acg_planlock_waiver_id — the id of the red "Plan-lock gate" run that
 #     plan-lock-out-of-band + a plan-lock-disposition would waive (empty when no
@@ -233,7 +234,7 @@ def acg_runs:
   | [.check_runs[]? | select((.name // "") != $self)
      | select(((.details_url // "") | (capture("/actions/runs/(?<r>[0-9]+)") // {r: ""}).r) as $r
               | ($own | any(. == $r)) | not)]
-  | group_by(.name // "")
+  | group_by([(.name // ""), (.app.id // .app.slug // "")])
   | map(sort_by([(.check_suite.id // 0), (.id // 0)]) as $g
         | $g[-1] + {staleTwin: ((($g[-1].conclusion // "") == "cancelled")
                                 and ($g[0:-1] | any((.check_suite.id // 0) != ($g[-1].check_suite.id // 0)
@@ -661,7 +662,7 @@ fetch_list runs "repos/$REPO/actions/runs?head_sha=$SHA" '.workflow_runs' \
        then .status = \"completed\" | .conclusion = (\"$DONE_RUN_CONCLUSION\" | if . == \"\" then null else . end) else . end" \
     || fail_closed "the head's workflow runs could not be read"
 fetch_list checks "repos/$REPO/commits/$SHA/check-runs?filter=all" '.check_runs' \
-    '{id, name, status, conclusion, started_at, completed_at, details_url, check_suite: {id: .check_suite.id}}' \
+    '{id, name, status, conclusion, started_at, completed_at, details_url, app: {id: .app.id}, check_suite: {id: .check_suite.id}}' \
     || fail_closed "the head's check runs could not be read"
 # The statuses to judge last: a job that posts one ends after it.
 fetch_list stats "repos/$REPO/commits/$SHA/status" '.statuses' "$STATUS_FIELDS" \
