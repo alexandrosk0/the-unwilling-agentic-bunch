@@ -35,12 +35,14 @@
 #   context as parity-OK even if (hypothetically) a filter were present.
 #
 # API-REPORTED MARKER:
-#   A context published through the Checks API by a job of another name (the
+#   A context published as a commit status by a job of another name (the
 #   All-checks-green aggregate) is declared by its workflow with
 #       # ci-required-context: api-reported <exact context name>
-#   It resolves to the job that holds `checks: write`; with no such job the name
+#   It resolves to the job that holds `statuses: write`; with no such job the name
 #   stays UNRESOLVABLE. It counts as reported on pull requests when the workflow
-#   runs on `workflow_run` completions, which carry no paths filter.
+#   runs on `workflow_run` completions, which carry no paths filter. `checks: write`
+#   does not do: GitHub may not count a check run made through the API
+#   (docs/agent-rules/ci-required-check-pattern.md § Pattern E).
 #
 # API (source this file, then call):
 #   ci_resolve_check "<check name>"
@@ -118,9 +120,9 @@ def on_workflow_run_completed(on):
     return "completed" in ([types] if isinstance(types, str) else types)
 
 
-def writes_checks(job):
+def writes_statuses(job):
     perms = job.get("permissions") if isinstance(job, dict) else None
-    return isinstance(perms, dict) and perms.get("checks") == "write"
+    return isinstance(perms, dict) and perms.get("statuses") == "write"
 
 
 def pr_block(on):
@@ -188,7 +190,7 @@ for path in sorted(glob.glob(os.path.join(wf_dir, "*.yml")) +
             "self_gated": self_gated,
             "pr_triggered": is_pr,
         }))
-    writer = next((j for j, job in jobs.items() if writes_checks(job)), None)
+    writer = next((j for j, job in jobs.items() if writes_statuses(job)), None)
     if writer is not None:
         for context in API_REPORTED_RE.findall(raw):
             records.append((context, False, {

@@ -157,7 +157,8 @@ _MG_GATE_FILTER_TEMPLATE="$_MG_JQ_DISPOSITION_DEF"'
    | map(del(._k, ._r))) as $ctxAll
 # The All-checks-green aggregate re-derives THIS verdict for native auto-merge;
 # counting it would only add a verdict that lags the checks it reads, so skip it.
-| ([$ctxAll[] | select(.__typename != "CheckRun" or .name != "All checks green (block-on-any-red)")]) as $ctx
+# It is a commit status; heads from before that carry a check run of the same name.
+| ([$ctxAll[] | select((if .__typename == "CheckRun" then .name else .context end) != "All checks green (block-on-any-red)")]) as $ctx
 # $dupMasked — check NAMES where the dedup above discarded a BLOCKING context
 # from a DIFFERENT check suite than the one it kept. With the suite-aware key the
 # kept context matches what GitHub evaluates, so this is not a gate failure; it is

@@ -106,26 +106,30 @@ run_gate_check() {
     [[ "$output" == "UNRESOLVABLE"* ]]
 }
 
-# api_wf <on-block> <checks permission> — a workflow that publishes "Api Context"
-# through the Checks API; no job carries that name.
+# api_wf <on-block> <statuses permission> — a workflow that publishes "Api Context"
+# as a commit status; no job carries that name.
 api_wf() {
-    printf 'name: Api\n# ci-required-context: api-reported Api Context (x)\non:\n%s\njobs:\n  publish:\n    name: Publisher\n    runs-on: ubuntu-latest\n    permissions:\n      checks: %s\n    steps:\n      - run: true\n' \
+    printf 'name: Api\n# ci-required-context: api-reported Api Context (x)\non:\n%s\njobs:\n  publish:\n    name: Publisher\n    runs-on: ubuntu-latest\n    permissions:\n      %s\n    steps:\n      - run: true\n' \
         "$1" "$2" > "$WF_DIR/api.yml"
     echo '{"branch_protection": {"required_contexts": ["Api Context (x)"]}}' > "$WF_DIR/config.json"
 }
 
-@test "api-reported: a marked context passes only from a workflow_run-completed workflow that can write checks" {
-    api_wf $'  workflow_run:\n    workflows: [Clean]\n    types: [requested, completed]' write
+@test "api-reported: a marked context passes only from a workflow_run-completed workflow that can write statuses" {
+    api_wf $'  workflow_run:\n    workflows: [Clean]\n    types: [requested, completed]' 'statuses: write'
     CI_PARITY_CONFIG="$WF_DIR/config.json" CI_WORKFLOWS_DIR="$WF_DIR" run bash "$GATE" --check
     [ "$status" -eq 0 ]
     [[ "$output" == *"api.yml job 'publish'"* ]]
     # Never evaluated when the other workflows finish -> it can sit pending for good.
-    api_wf $'  workflow_run:\n    workflows: [Clean]\n    types: [requested]' write
+    api_wf $'  workflow_run:\n    workflows: [Clean]\n    types: [requested]' 'statuses: write'
     CI_PARITY_CONFIG="$WF_DIR/config.json" CI_WORKFLOWS_DIR="$WF_DIR" run bash "$GATE" --check
     [ "$status" -eq 1 ]
-    # No job may write checks -> nothing can publish the context.
-    api_wf $'  workflow_run:\n    workflows: [Clean]' read
-    CI_PARITY_CONFIG="$WF_DIR/config.json" CI_WORKFLOWS_DIR="$WF_DIR" run bash "$GATE" --check
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"UNRESOLVABLE"* ]]
+    # No job may write statuses -> nothing can publish the context. A check run made
+    # through the API is no substitute: GitHub may not count it.
+    local perm
+    for perm in 'statuses: read' 'checks: write'; do
+        api_wf $'  workflow_run:\n    workflows: [Clean]' "$perm"
+        CI_PARITY_CONFIG="$WF_DIR/config.json" CI_WORKFLOWS_DIR="$WF_DIR" run bash "$GATE" --check
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"UNRESOLVABLE"* ]]
+    done
 }
