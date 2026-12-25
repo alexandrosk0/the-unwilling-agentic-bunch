@@ -151,7 +151,9 @@ finished workflow, and publishes the context as a commit status on the PR head.
   a waiver back (an `*-out-of-band` / `*-disposition` label removed, a disposition
   edited out of the PR body) must block before that. Do it from a **required** job that
   starts on those events (`CR finding gate`): queued, it already blocks, and its first
-  step publishes the context as pending. Do not queue a second job under the context's
+  step publishes the context as pending. Every run of that job on the PR's head has to do
+  it, also one a review started: GitHub reads the job by name, so a run that passes
+  without the reset frees the PR while the one for the change is still queued. Do not queue a second job under the context's
   own name: both would have to be green, so its red could outlive the verdict.
 - `workflow_run` carries a write token: never check out or run the PR's code.
 - Declare the name in the workflow file as

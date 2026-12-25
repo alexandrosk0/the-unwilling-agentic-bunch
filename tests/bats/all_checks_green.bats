@@ -271,6 +271,21 @@ PL_ANN_INFRA='.planlock_annotations = ["plan-lock-gate: origin/develop does not 
     [ "$status" -eq 1 ]
 }
 
+@test "a plan-lock waiver covers only the red run whose annotations were read, not another app's" {
+    local id
+    for id in 1 99999999; do
+        replay final "$GREEN_EDIT | setrun(\"Plan-lock gate\"; \"failure\") | $PL_ANN_SIBLING
+            | .labels = [\"plan-lock-out-of-band\", \"plan-lock-disposition:sibling-merged\"]
+            | .check_runs |= map(.app = {id: 15368})"
+        run bash "$ACG" --fixture "$SNAP"
+        [ "$status" -eq 0 ]
+        jq --argjson id "$id" '.check_runs += [{name: "Plan-lock gate", status: "completed", conclusion: "failure",
+            id: 5, app: {id: $id}, check_suite: {id: 5}}]' "$SNAP" > "$SNAP.two"
+        run bash "$ACG" --fixture "$SNAP.two"
+        [ "$status" -eq 1 ]
+    done
+}
+
 @test "plan-lock per-slug rule: a disposition that names no colliding slug leaves the Plan-lock red (poller parity)" {
     replay final "$GREEN_EDIT | setrun(\"Plan-lock gate\"; \"failure\") | .labels = [\"plan-lock-out-of-band\", \"plan-lock-disposition:coordinated\"] | $PL_ANN_SIBLING"
     run bash "$ACG" --fixture "$SNAP"
@@ -1054,7 +1069,7 @@ writes() { cat "$STUB/writes" 2>/dev/null || true; }
     put_own 999999999999 pending > "$STUB/status.3.json"
     run_live ACG_REQUIRED_CONTEXTS=
     [ "$status" -eq 0 ]
-    [[ "$output" == *"The pull request changed during the evaluation"* ]]
+    [[ "$output" == *"The pull request changed or got a review during the evaluation"* ]]
     # The own status first, so that no change falls between it and the reads it guards; the
     # PRs before the last own status: the other order would miss more.
     [ "$(cat "$STUB/order")" = $'prs\nstatus\nruns\nchecks\nstatus\nprs\nstatus' ]

@@ -108,7 +108,7 @@
 #     changed, if anyone else has written the aggregate since, or if another status changed
 #     state. The usual other writer is the CR finding gate: a required job, so it blocks
 #     while queued, and its first step puts the aggregate back to pending when a PR
-#     changes; its end evaluates again. A reset between this last read and the write is
+#     changes or gets a review; its end evaluates again. A reset between this last read and the write is
 #     hidden by the newer green, so the statuses are read once more after it, and the
 #     green is taken back if one was hidden or if another status changed. The gate run that
 #     posted the reset normally still blocks at that time. What remains: a red that lands
@@ -219,7 +219,8 @@ acg_jq() { jq --arg self "$SELF_NAME" --arg selfwf "$SELF_WORKFLOW" "$@"; }
 #   acg_runs — the latest run per check name and app (see RULES), as
 #     {kind, name, id, cancelled, state, detail};
 #   acg_planlock_waiver_id — the id of the red "Plan-lock gate" run that
-#     plan-lock-out-of-band + a plan-lock-disposition would waive (empty when no
+#     plan-lock-out-of-band + a plan-lock-disposition would waive, and the only one they
+#     do: another app's red of that name had its annotations read by nobody (empty when no
 #     waiver is in play). The per-slug rule reads that run's annotations;
 #   acg_bugbot_queued — the "Cursor Bugbot" run when it is still queued (empty
 #     otherwise), with its start time.
@@ -287,6 +288,7 @@ acg_labels as $labels
 | disposition($labels; .body; "plan-lock-disposition") as $planlockdisp
 | ([$req[] | select(. != $self)]) as $reqNames
 | ((.bugbot_capped_run // "") | tostring) as $bbcapped
+| ([acg_planlock_waiver_id] | .[0]) as $plid
 | acg_runs as $runs
 | acg_unfinished as $unfinished
 | ([.statuses[]? | select((.context // "") != $self)]
@@ -308,7 +310,7 @@ acg_labels as $labels
   def downgraded: ($tests and .kind == "check" and .name == "Test-delta gate")
                   or ($perf and .kind == "check" and (.name | startswith("Perf PR-fast")))
                   or ($intent and .kind == "check" and .name == "Intent section")
-                  or ($planlock and $planlockdisp and $plnamed and .kind == "check" and .name == "Plan-lock gate")
+                  or ($planlock and $planlockdisp and $plnamed and .kind == "check" and .name == "Plan-lock gate" and .id == $plid)
                   or crwaived;
   def capped: $bbcapped != "" and .kind == "check" and .name == "Cursor Bugbot" and .detail == "queued"
               and ((.id | tostring) == $bbcapped) and ((.name as $n | $reqNames | any(. == $n)) | not);
@@ -706,7 +708,7 @@ if [ "$worst" = success ]; then
     if ! jq -en --arg self "$SELF_NAME" --slurpfile a "$WORK/own.json" --slurpfile b "$WORK/last.json" \
         "$JQ_OWN"' ($a[0] | own_status | .id?) == ($b[0] | own_status | .id?)' >/dev/null; then
         worst=pending
-        title="The pull request changed during the evaluation"
+        title="The pull request changed or got a review during the evaluation"
         echo "$title: the CR finding gate put this check back to pending. The end of that run evaluates again." >> "$WORK/summary"
     elif ! jq -en --arg self "$SELF_NAME" --slurpfile a "$WORK/stats.json" --slurpfile b "$WORK/last.json" \
         'def others: map(select(.context != $self and (.context | ascii_downcase | contains("advisory") | not)) | {context, state}) | sort;
