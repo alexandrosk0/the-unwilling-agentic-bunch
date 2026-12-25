@@ -2554,6 +2554,38 @@ STUB
     [ $((SECONDS - began)) -lt 40 ]
 }
 
+@test "stale Plan-lock green: a look-up killed half-way leaves no temp files" {
+    set_fixture "$FIXTURES_DIR/merge_gates_pass.json"
+    planlock_green 7200
+    planlock_rows 600 newer-lock claude/other src/a.cpp
+    export MERGE_GATES_STUB_PR_DIFF="src/a.cpp" MERGE_GATES_PLANLOCK_NOTE_SECS=2
+    export TMPDIR="$BATS_TEST_TMPDIR/note-tmp"
+    mkdir "$TMPDIR"
+    # Decoding the file names runs after the look-up created its files.
+    printf '#!/usr/bin/env bash\nls -A "$TMPDIR" > "%s"\nsleep 60\n' "$BATS_TEST_TMPDIR/seen" > "$STUB_BIN_DIR/base64"
+    chmod +x "$STUB_BIN_DIR/base64"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"could not check"* ]]
+    [ -s "$BATS_TEST_TMPDIR/seen" ]
+    [ -z "$(ls -A "$TMPDIR")" ]
+}
+
+@test "stale Plan-lock green: many files and many unrelated newer locks still name the one that matters" {
+    set_fixture "$FIXTURES_DIR/merge_gates_pass.json"
+    planlock_green 7200
+    export LTC_ROWS_OVERRIDE="$BATS_TEST_TMPDIR/lock-rows"
+    awk -v at="$(date -u +%s)" 'BEGIN {
+        for (i = 0; i < 300; i++) printf "claude/other\t%s\tunrelated\tlib/f%d.cpp\n", at, i
+        printf "claude/other\t%s\tdir-lock\t./src\\sub/\n", at }' > "$LTC_ROWS_OVERRIDE"
+    MERGE_GATES_STUB_PR_DIFF="$(awk 'BEGIN { for (i = 0; i < 200; i++) print "app/f" i ".cpp"; print "src/sub/a.cpp" }')"
+    export MERGE_GATES_STUB_PR_DIFF
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"older than plan-lock(s) dir-lock "* ]]
+    [[ "$output" != *"unrelated"* ]]
+}
+
 @test "stale Plan-lock green: a blocked poll does not look" {
     set_fixture "$FIXTURES_DIR/merge_gates_ci_fail.json"
     planlock_green 7200

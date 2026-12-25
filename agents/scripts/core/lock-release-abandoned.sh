@@ -61,8 +61,9 @@ HELPER="$SCRIPT_DIR/_lock-json.py"
 remote="${LOCK_REMOTE:-origin}"
 ref="refs/locks/${slug}"
 
-# No remote call may wait for a prompt, or for ever.
-export GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -oBatchMode=yes}"
+# No remote call may wait for a credential prompt, or for ever. The SSH command
+# stays the user's own: GIT_SSH_COMMAND would override core.sshCommand and GIT_SSH.
+export GIT_TERMINAL_PROMPT=0
 bounded() { if command -v timeout >/dev/null 2>&1; then timeout 60 "$@"; else "$@"; fi; }
 
 # rc 2 is git's own "no matching ref", the only answer that means absent.
@@ -132,16 +133,25 @@ if git show-ref --verify --quiet "refs/heads/$branch" || grep -Fxq "branch refs/
     say "kept: the branch '$branch' of '$slug' still exists in this checkout"
     exit 1
 fi
-# Every configured remote: a contributor's branch can live on a fork.
+# Every configured remote: a contributor's branch can live on a fork. A remote's
+# name reads its first fetch URL only, so every other URL it pushes to is asked
+# too, and named without the URL, which can hold a credential.
 while IFS= read -r r; do
     [ -n "$r" ] || continue
-    rc=0
-    bounded git ls-remote --exit-code "$r" "refs/heads/$branch" >/dev/null 2>&1 || rc=$?
-    case "$rc" in
-        2) ;;
-        0) say "kept: the branch '$branch' of '$slug' still exists on $r"; exit 1 ;;
-        *) say "kept: $r did not answer for the branch '$branch' of '$slug', so it cannot be checked"; exit 3 ;;
-    esac
+    first="$(git remote get-url "$r" 2>/dev/null)" || first=""
+    push_urls="$(git remote get-url --push --all "$r" 2>/dev/null)" || push_urls=""
+    while IFS= read -r at; do
+        [ -n "$at" ] && [ "$at" != "$first" ] || continue
+        where="$r"
+        [ "$at" = "$r" ] || where="$r (push URL)"
+        rc=0
+        bounded git ls-remote --exit-code "$at" "refs/heads/$branch" >/dev/null 2>&1 || rc=$?
+        case "$rc" in
+            2) ;;
+            0) say "kept: the branch '$branch' of '$slug' still exists on $where"; exit 1 ;;
+            *) say "kept: $where did not answer for the branch '$branch' of '$slug', so it cannot be checked"; exit 3 ;;
+        esac
+    done <<< "$r"$'\n'"$push_urls"
 done <<< "$(printf '%s\n%s\n' "$remote" "$remotes" | awk '!seen[$0]++')"
 
 age_days=$((age / 86400))

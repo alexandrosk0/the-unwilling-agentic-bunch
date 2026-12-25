@@ -466,7 +466,7 @@ _mg_planlock_recheck_detail() {
         # Decode into NUL-separated names and decide on them byte for byte.
         names="$(mktemp 2>/dev/null)" || { printf 'unknown (no temp file)\nunknown\n'; exit 0; }
         # shellcheck disable=SC2064  # expand now; this subshell's own EXIT
-        trap "rm -f '$names' '$names.rows'" EXIT
+        trap "rm -f '$names' '$names.rows' '$names.hits'" EXIT
         if [ -n "$since" ]; then
             # Rows are branch, epoch, slug, path. "?" stands for no epoch: `read`
             # folds an empty tab-separated field and would shift the rest.
@@ -475,7 +475,6 @@ _mg_planlock_recheck_detail() {
                 || { printf 'unknown (lock table unreadable)\nunknown\n'; exit 0; }
             # The usual case, answered without a walk over every changed file.
             [ -s "$names.rows" ] || { printf 'clean\ncomplete\n'; exit 0; }
-            export LTC_ROWS_OVERRIDE="$names.rows"
         fi
         undecodable=0
         while IFS= read -r entry; do
@@ -485,6 +484,20 @@ _mg_planlock_recheck_detail() {
             done
         done <<< "$changed" > "$names"
         [ "$undecodable" -eq 0 ] || { printf 'unknown (PR file list undecodable)\nunknown\n'; exit 0; }
+        if [ -n "$since" ]; then
+            # The decision forks for every file and row, too slow under the note's
+            # limit on a busy table. Keep only the rows that hold one of the PR's
+            # files or a directory above one; the decision still judges those.
+            # Paths are normalised as _ltc_norm_path does.
+            tr '\0' '\n' < "$names" | LC_ALL=C awk -F '\t' '
+                function norm(p) { gsub(/\r/, "", p); gsub(/\\/, "/", p); sub(/^\.\//, "", p); return p }
+                NR == FNR { p = norm($0); hit[p] = 1; n = split(p, part, "/"); d = ""
+                            for (i = 1; i <= n; i++) { d = d part[i] "/"; hit[d] = 1 } next }
+                norm($4) in hit' - "$names.rows" > "$names.hits" \
+                || { printf 'unknown (lock table unreadable)\nunknown\n'; exit 0; }
+            [ -s "$names.hits" ] || { printf 'clean\ncomplete\n'; exit 0; }
+            export LTC_ROWS_OVERRIDE="$names.hits"
+        fi
         decided="$(plan_lock_gate_decide "$head_ref" "" nul < "$names" 2>/dev/null)" && decide_rc=0 || decide_rc=$?
         if [ "$decide_rc" -ne 0 ]; then
             echo collides
@@ -587,16 +600,20 @@ _mg_planlock_verdict_report() {
 # `timeout`: the watcher kills a poll after 120 s, so a hanging lock fetch, or a
 # PR with very many files, would otherwise turn this note into a failed poll.
 _mg_planlock_stale_green_note() {
-    local secs="${MERGE_GATES_PLANLOCK_NOTE_SECS:-30}" text="" rc=0
+    local secs="${MERGE_GATES_PLANLOCK_NOTE_SECS:-30}" text="" rc=0 dir=""
     case "$secs" in ''|*[!0-9]*|0*) secs=30 ;; esac
     if ! command -v timeout >/dev/null 2>&1; then
         text="could not check its green against newer plan-locks (no 'timeout' command to bound the look-up)"
+    elif ! dir="$(mktemp -d 2>/dev/null)" || [ -z "$dir" ]; then
+        text="could not check its green against newer plan-locks (no temp directory)"
     else
+        # The temp files live in $dir: a killed look-up runs no clean-up of its own.
         # shellcheck disable=SC2016  # expanded by the inner bash
-        text="$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -oBatchMode=yes}" \
+        text="$(GIT_TERMINAL_PROMPT=0 TMPDIR="$dir" \
             timeout -k 2 "$secs" bash -c '. "$1"; PC_PROJECT_ROOT="$2"; shift 2; _mg_planlock_stale_green_text "$@"' \
             _ "$SCRIPT_DIR/merge-gates.sh" "${PC_PROJECT_ROOT:-${PROJECT_ROOT:-}}" "$@" 2>/dev/null </dev/null)" || rc=$?
         [ "$rc" -eq 0 ] || text="could not check its green against newer plan-locks (no answer within ${secs} s, or the look-up failed)"
+        rm -rf -- "$dir"
     fi
     [ -z "$text" ] || echo "WARN: Plan-lock gate: ${text}. Not blocking." >&2
     return 0

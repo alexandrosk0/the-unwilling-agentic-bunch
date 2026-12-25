@@ -113,6 +113,35 @@ abandoned() {
     no_row
 }
 
+@test "the branch exists only at a remote's separate push URL: kept" {
+    git init --quiet --bare "$SANDBOX/pushed.git"
+    git init --quiet --bare "$SANDBOX/fork.git"
+    git -C "$SANDBOX/seed" push --quiet "$SANDBOX/pushed.git" HEAD:refs/heads/claude/pushed
+    git -C "$CLONE" remote add fork "$SANDBOX/fork.git"
+    git -C "$CLONE" remote set-url --push fork "$SANDBOX/pushed.git"
+    lock push-lock claude/pushed $((90 * DAY))
+    abandoned push-lock
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"still exists on fork (push URL)"* ]]
+    held push-lock
+    no_row
+}
+
+@test "the user's own SSH command is not overridden" {
+    lock old-lock claude/gone $((15 * DAY))
+    mkdir "$SANDBOX/bin"
+    cat > "$SANDBOX/bin/git" <<STUB
+#!/usr/bin/env bash
+[ -z "\${GIT_SSH_COMMAND+x}" ] || { echo "GIT_SSH_COMMAND was set" >&2; exit 128; }
+exec "$(command -v git)" "\$@"
+STUB
+    chmod +x "$SANDBOX/bin/git"
+    unset GIT_SSH_COMMAND
+    PATH="$SANDBOX/bin:$PATH" abandoned old-lock
+    [ "$status" -eq 0 ]
+    gone old-lock
+}
+
 @test "another configured remote does not answer: kept" {
     git -C "$CLONE" remote add fork "$SANDBOX/nowhere.git"
     lock fork-lock claude/gone $((90 * DAY))
