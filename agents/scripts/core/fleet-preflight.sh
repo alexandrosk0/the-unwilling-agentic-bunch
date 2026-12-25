@@ -290,10 +290,12 @@ fi
 # The in-process Workflow tool runs min(16, cores-2) agent() calls at once; a
 # parallel()/pipeline() whose fan-out WIDTH (items in one call) tops that queues
 # the tail, which reads as a stall in /workflows though nothing failed. Fires
-# only for scripts that call parallel()/pipeline(); counts the largest top-level
-# array-literal element count (the likely fan-out source — naive but adequate for
-# an advisory linter, like the other checks here) and WARNs when it exceeds the
-# local slot count. PREFLIGHT_SLOTS overrides the count for deterministic tests.
+# only for scripts that call parallel()/pipeline(), and measures what those calls
+# are given: an array literal, or a named array followed through .map() and the
+# like to its literal. Other lists in the script (a schema's `required`, a list of
+# allowed values) are not fan-out. A width the text does not settle (.slice() waves,
+# .filter(), computed lists) is a note, not a guess. PREFLIGHT_SLOTS overrides the
+# count for deterministic tests.
 if grep -qE '(parallel|pipeline)[[:space:]]*\(' "$script"; then
     if [ -n "${PREFLIGHT_SLOTS:-}" ]; then
         slots="$PREFLIGHT_SLOTS"
@@ -302,41 +304,124 @@ if grep -qE '(parallel|pipeline)[[:space:]]*\(' "$script"; then
         slots=$(( cores - 2 )); [ "$slots" -lt 1 ] && slots=1
         [ "$slots" -gt 16 ] && slots=16
     fi
-    # Largest top-level array-literal element count. An array-literal '[' is one
-    # preceded (ignoring whitespace) by = ( , : [ { > or start-of-file — an index
-    # access (foo[i]) is preceded by an identifier/')'/']' and is skipped. Element
-    # count = commas at the array's own bracket depth + 1 (a trailing comma does
-    # not add an element). Quotes/comments ignored naively, per this file's policy.
-    width="$(awk '
+    # Prints "<widest settled fan-out> <number of calls whose width is not settled>".
+    # Element count = commas at the array's own bracket depth + 1 (a trailing comma
+    # does not add an element); `...NAME` counts as that array. Whole-line comments are
+    # skipped; quotes and trailing comments are read naively, per this file's policy.
+    widths="$(awk '
+        function skip_ws(p) { while (p <= n && substr(buf, p, 1) ~ /[ \t\r\n]/) p++; return p }
+        # Elements of the array literal whose "[" is at p, -1 when a spread is not settled. Sets lit_end.
+        function count_literal(p,    d, c, w, saw, q, sub_w, bad) {
+            d = 1; w = 0; saw = 0; bad = 0
+            for (q = p + 1; q <= n; q++) {
+                c = substr(buf, q, 1)
+                if (c ~ /[ \t\r\n]/) continue
+                if (d == 1 && !saw && substr(buf, q, 3) == "...") {
+                    sub_w = width_of(q + 3)
+                    if (sub_w < 0) bad = 1; else w += sub_w - 1
+                    saw = 1; q += 2; continue
+                }
+                if (c ~ /[([{]/) { d++; saw = 1 }
+                else if (c ~ /[]})]/) { d--; if (d == 0) break; saw = 1 }
+                else if (c == "," && d == 1) { if (saw) w++; saw = 0 }
+                else saw = 1
+            }
+            lit_end = q + 1
+            return bad ? -1 : w + saw
+        }
+        # Position of the initialiser of NAME, or 0 when the script does not settle its value: no
+        # declaration, a second assignment or declaration, an element or .push()-like change, or a parameter of that name.
+        function find_init(name,    p, k, at, before, after, init, rem, q, len) {
+            p = 1; init = 0; len = length(name)
+            while ((k = index(substr(buf, p), name)) > 0) {
+                at = p + k - 1; p = at + len
+                if (at > 1 && substr(buf, at - 1, 1) ~ /[A-Za-z0-9_$]/ || substr(buf, p, 1) ~ /[A-Za-z0-9_$]/) continue
+                if (at > 1 && substr(buf, at - 1, 1) == "." && substr(buf, at - 3, 3) != "...") continue # a property
+                q = skip_ws(p); after = substr(buf, q, 200)
+                if (after ~ /^=>/ || after ~ /^\.(push|unshift|splice|pop|shift|length[ \t\r\n]*=[^=])/) return 0
+                if (after ~ /^\[[^]]*\][ \t\r\n]*=[^=>]/) return 0
+                if (after !~ /^(=[^=>]|(of|in)[ \t\r\n])/) continue
+                before = at > 1 ? substr(buf, at > 24 ? at - 24 : 1, at > 24 ? 24 : at - 1) : ""
+                if (init || before !~ /(^|[^A-Za-z0-9_$])(const|let|var)[ \t\r\n]+$/ || after !~ /^=/) return 0
+                init = q + 1
+            }
+            if (init && is_parameter(name)) return 0
+            return init
+        }
+        # Whether a function in the script has a parameter called NAME.
+        function is_parameter(name,    rem, list, before, k, c) {
+            rem = buf
+            while (match(rem, /\([^()]*\)[ \t\r\n]*(=>|\{)/)) {
+                list = substr(rem, RSTART + 1, RLENGTH - 1)
+                before = RSTART > 1 ? substr(rem, RSTART > 12 ? RSTART - 12 : 1, RSTART > 12 ? 12 : RSTART - 1) : ""
+                rem = substr(rem, RSTART + RLENGTH)
+                if (before ~ /(^|[^A-Za-z0-9_$])(if|for|while|switch|catch|await)[ \t\r\n]*$/) continue
+                while ((k = index(list, name)) > 0) {
+                    c = k > 1 ? substr(list, k - 1, 1) : ""
+                    if (c !~ /[A-Za-z0-9_$.]/ && substr(list, k + length(name), 1) !~ /[A-Za-z0-9_$]/) return 1
+                    list = substr(list, k + length(name))
+                }
+            }
+            return 0
+        }
+        # Width of the array expression at p, or -1 when the text does not settle it.
+        function width_of(p,    w, name, q, tail) {
+            p = skip_ws(p)
+            if (substr(buf, p, 1) == "[") { w = count_literal(p); q = lit_end }
+            else if (match(substr(buf, p, 200), /^[A-Za-z_$][A-Za-z0-9_$]*/)) {
+                name = substr(buf, p, RLENGTH); q = p + RLENGTH
+                if (!(name in widths)) {
+                    widths[name] = -1 # the answer while it is being read: a list defined through itself
+                    w = find_init(name)
+                    widths[name] = w ? width_of(w) : -1
+                }
+                w = widths[name]
+            } else return -1
+            if (w < 0) return -1
+            # A one-to-one method keeps the width; any other call or index does not.
+            tail = substr(buf, skip_ws(q), 40)
+            if (tail ~ /^\.(map|sort|reverse|entries)[ \t\r\n]*\(/) return rest_of_chain(skip_ws(q), w)
+            return (tail ~ /^[.[(+?]/) ? -1 : w
+        }
+        # After a one-to-one call at p: the width stands unless a later method can change it.
+        function rest_of_chain(p, w,    d, c) {
+            while (substr(buf, p, 1) != "(") p++
+            d = 0
+            for (; p <= n; p++) {
+                c = substr(buf, p, 1)
+                if (c ~ /[([{]/) d++
+                else if (c ~ /[]})]/) { d--; if (d == 0) break }
+            }
+            p = skip_ws(p + 1)
+            if (substr(buf, p, 40) ~ /^\.(map|sort|reverse|entries)[ \t\r\n]*\(/) return rest_of_chain(p, w)
+            return (substr(buf, p, 1) ~ /[.[]/) ? -1 : w
+        }
+        {
+            # Drop leading /* ... */ comments, then a line that is only a comment.
+            while (match($0, /^[ \t]*\/\*[^*]*\*+([^\/*][^*]*\*+)*\//)) $0 = substr($0, RSTART + RLENGTH)
+            if ($0 ~ /^[ \t]*(\/\/|\/?\*)/) next
+        }
         { buf = buf $0 "\n" }
         END {
-            n = length(buf); maxw = 0; i = 1
-            while (i <= n) {
-                if (substr(buf, i, 1) != "[") { i++; continue }
-                p = i - 1
-                while (p >= 1 && substr(buf, p, 1) ~ /[ \t\r\n]/) p--
-                pc = (p >= 1) ? substr(buf, p, 1) : "^"
-                if (pc != "^" && pc !~ /[=(,:[{>]/) { i++; continue }
-                depth = 1; commas = 0; sawelem = 0; lastComma = 0; j = i + 1
-                while (j <= n) {
-                    c = substr(buf, j, 1)
-                    if (c ~ /[([{]/)       { depth++; sawelem = 1; lastComma = 0 }
-                    else if (c ~ /[]})]/)  { depth--; if (depth == 0) break; sawelem = 1; lastComma = 0 }
-                    else if (c == ",")     { if (depth == 1) { commas++; lastComma = 1 } sawelem = 1 }
-                    else if (c !~ /[ \t\r\n]/) { sawelem = 1; lastComma = 0 }
-                    j++
-                }
-                w = 0
-                if (sawelem) { w = commas + 1; if (lastComma) w = commas }
-                if (w > maxw) maxw = w
-                i = j + 1
+            n = length(buf); maxw = 0; unsettled = 0; p = 1
+            while (match(rem = substr(buf, p), /(parallel|pipeline)[ \t\r\n]*\(/)) {
+                at = p + RSTART - 1; p = at + RLENGTH
+                if (at > 1 && substr(buf, at - 1, 1) ~ /[A-Za-z0-9_$]/) continue
+                if (substr(buf, skip_ws(p), 1) == ")") continue # prose: "parallel()"
+                w = width_of(p)
+                if (w <= 0) unsettled++ # nobody fans out an empty list: it is filled in a way not seen here
+                else if (w > maxw) maxw = w
             }
-            print maxw
+            print maxw, unsettled
         }
     ' "$script")"
+    read -r width unsettled <<<"$widths"
+    if [ "${unsettled:-0}" -gt 0 ]; then
+        note "width of ${unsettled} parallel()/pipeline() call(s) cannot be read from the script — keep each at ≤ ${slots} item(s) (§ Two fan-out mechanisms)"
+    fi
     if [ "${width:-0}" -gt "$slots" ]; then
         warn "fan-out width ${width} > local slot count ${slots} (min(16,cores-2)) — tail queues & reads as a stall; merge clusters or wave the fan-out (§ Two fan-out mechanisms)"
-    else
+    elif [ "${width:-0}" -gt 0 ] || [ "${unsettled:-0}" -eq 0 ]; then
         note "fan-out width ${width:-0} ≤ ${slots} slot(s) (min(16,cores-2))"
     fi
 fi

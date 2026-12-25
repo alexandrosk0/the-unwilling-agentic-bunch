@@ -300,6 +300,233 @@ JS
     [[ "$output" == *"fan-out width 3 > local slot count 1"* ]]
 }
 
+# Runs check 6 with 3 slots over the script on stdin.
+width_of_script() {
+    f="$(fixture)"
+    PREFLIGHT_SLOTS=3 run bash "$SCRIPT" "$f" --strict
+    echo "$output"
+}
+
+@test "a long list that is not fanned out does not raise the width (schema required)" {
+    width_of_script <<'JS'
+const SCHEMA = {type: 'object', required: ['a', 'b', 'c', 'd', 'e'], properties: {s: {enum: ['1', '2', '3', '4']}}}
+const ITEMS = ['x', 'y']
+// parallel() takes functions; pipeline (items, stage) takes a list
+await pipeline(ITEMS, i => agent(i, {model: 'sonnet', schema: SCHEMA}))
+log('build/x/results')
+JS
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"fan-out width 2 ≤ 3 slot(s)"* ]]
+    [ "$(grep -c 'cannot be read' <<<"$output")" -eq 0 ]
+}
+
+@test "a long list reached through .map() in parallel() still warns" {
+    width_of_script <<'JS'
+const ITEMS = ['v', 'w', 'x', 'y',]
+await parallel(ITEMS.map(i => () => agent(i, {model: 'sonnet'})))
+log('build/x/results')
+JS
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"fan-out width 4 > local slot count 3"* ]]
+}
+
+@test "a spread array and a renamed list count with their own length" {
+    width_of_script <<'JS'
+const A = ['1', '2', '3']
+const JOBS = [...A, 'last']
+const WORK = JOBS.map(j => ({j}))
+await pipeline(WORK, w => agent(w.j, {model: 'sonnet'}))
+log('build/x/results')
+JS
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"fan-out width 4 > local slot count 3"* ]]
+}
+
+@test "the widest of several calls decides" {
+    width_of_script <<'JS'
+await parallel([() => agent('one', {model: 'sonnet'})])
+await pipeline(['a', 'b', 'c', 'd', 'e'], i => agent(i, {model: 'sonnet'}))
+log('build/x/results')
+JS
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"fan-out width 5 > local slot count 3"* ]]
+}
+
+@test "a width the script does not settle is a note, not a warning" {
+    width_of_script <<'JS'
+const ITEMS = ['v', 'w', 'x', 'y', 'z']
+for (let i = 0; i < ITEMS.length; i += 2) {
+  await parallel(ITEMS.slice(i, i + 2).map(x => () => agent(x, {model: 'sonnet'})))
+}
+await pipeline(args.files, x => agent(x, {model: 'sonnet'}))
+await pipeline(ITEMS.map(x => x).filter(Boolean), x => agent(x, {model: 'sonnet'}))
+log('build/x/results')
+JS
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"width of 3 parallel()/pipeline() call(s) cannot be read"* ]]
+    [ "$(grep -c 'fan-out width 0' <<<"$output")" -eq 0 ]
+}
+
+@test "a list filled by push is not read as empty" {
+    width_of_script <<'JS'
+const F = ['a', 'b', 'c', 'd', 'e', 'f']
+const jobs = []
+for (const f of F) jobs.push(() => agent(f, {model: 'sonnet'}))
+await parallel(jobs)
+log('build/x/results')
+JS
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"width of 1 parallel()/pipeline() call(s) cannot be read"* ]]
+    [ "$(grep -c 'fan-out width' <<<"$output")" -eq 0 ]
+}
+
+@test "a reassigned list is not read by its first value" {
+    width_of_script <<'JS'
+let I = ['a']
+I = ['a', 'b', 'c', 'd', 'e', 'f']
+await pipeline(I, i => agent(i, {model: 'sonnet'}))
+log('build/x/results')
+JS
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"width of 1 parallel()/pipeline() call(s) cannot be read"* ]]
+    [ "$(grep -c 'fan-out width' <<<"$output")" -eq 0 ]
+}
+
+@test "an index-assigned list is not read by its literal" {
+    width_of_script <<'JS'
+const I = ['a']
+I[5] = 'f'
+await pipeline(I, i => agent(i, {model: 'sonnet'}))
+log('build/x/results')
+JS
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"width of 1 parallel()/pipeline() call(s) cannot be read"* ]]
+    [ "$(grep -c 'fan-out width' <<<"$output")" -eq 0 ]
+}
+
+@test "a list declared twice is not read by its first declaration" {
+    width_of_script <<'JS'
+function g() { const I = ['a']; return I }
+const I = ['a', 'b', 'c', 'd', 'e', 'f']
+await pipeline(I, i => agent(i, {model: 'sonnet'}))
+log('build/x/results')
+JS
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"width of 1 parallel()/pipeline() call(s) cannot be read"* ]]
+    [ "$(grep -c 'fan-out width' <<<"$output")" -eq 0 ]
+}
+
+@test "a parameter hides a list of the same name" {
+    width_of_script <<'JS'
+const I = ['a']
+async function run(I) { await pipeline(I, i => agent(i, {model: 'sonnet'})) }
+await run(['a', 'b', 'c', 'd', 'e', 'f'])
+log('build/x/results')
+JS
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"width of 1 parallel()/pipeline() call(s) cannot be read"* ]]
+    [ "$(grep -c 'fan-out width' <<<"$output")" -eq 0 ]
+}
+
+@test "a list filled by a helper is not read as empty" {
+    width_of_script <<'JS'
+const I = []
+fill(I)
+await pipeline(I, i => agent(i, {model: 'sonnet'}))
+log('build/x/results')
+JS
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"width of 1 parallel()/pipeline() call(s) cannot be read"* ]]
+    [ "$(grep -c 'fan-out width' <<<"$output")" -eq 0 ]
+}
+
+@test "a loop variable hides a list of the same name" {
+    width_of_script <<'JS'
+const I = ['a']
+for (const I of args.waves) { await pipeline(I, i => agent(i, {model: 'sonnet'})) }
+log('build/x/results')
+JS
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"width of 1 parallel()/pipeline() call(s) cannot be read"* ]]
+    [ "$(grep -c 'fan-out width' <<<"$output")" -eq 0 ]
+}
+
+@test "a spread of an unknown list leaves the width open" {
+    width_of_script <<'JS'
+await pipeline([...args.files, 'x'], i => agent(i, {model: 'sonnet'}))
+log('build/x/results')
+JS
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"width of 1 parallel()/pipeline() call(s) cannot be read"* ]]
+    [ "$(grep -c 'fan-out width' <<<"$output")" -eq 0 ]
+}
+
+@test "a list spread into itself ends" {
+    width_of_script <<'JS'
+const A = [...A, ...A]
+await pipeline(A, i => agent(i, {model: 'sonnet'}))
+log('build/x/results')
+JS
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"width of 1 parallel()/pipeline() call(s) cannot be read"* ]]
+    [ "$(grep -c 'fan-out width' <<<"$output")" -eq 0 ]
+}
+
+@test "a list read elsewhere, by index or in a loop, keeps its width" {
+    width_of_script <<'JS'
+const $I = ['a', 'b', 'c', 'd', 'e', 'f']
+if ($I.length === 0) { log($I[0]) }
+for (const x of $I) { log(x) }
+await pipeline($I, i => agent(i, {model: 'sonnet'}))
+log('build/x/results')
+JS
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"fan-out width 6 > local slot count 3"* ]]
+}
+
+@test "a comment before the call or an element does not hide it" {
+    width_of_script <<'JS'
+/* go */ await parallel([
+  /* 1 */ () => agent('a', {model: 'sonnet'}),
+  /* 2 */ () => agent('b', {model: 'sonnet'}),
+  /* 3 */ () => agent('c', {model: 'sonnet'}),
+  /* 4 */ () => agent('d', {model: 'sonnet'}),
+  /* 5 */ () => agent('e', {model: 'sonnet'}),
+  () => agent('f', {model: 'sonnet'}),
+])
+log('build/x/results')
+JS
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"fan-out width 6 > local slot count 3"* ]]
+}
+
+@test "a function whose name ends in parallel is not a fan-out call" {
+    width_of_script <<'JS'
+const r = runparallel(['a', 'b', 'c', 'd', 'e', 'f'])
+await parallel([() => agent('a', {model: 'sonnet'})]) // parallel() ends the stage
+log('build/x/results')
+JS
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"fan-out width 1 ≤ 3 slot(s)"* ]]
+    [ "$(grep -c 'cannot be read' <<<"$output")" -eq 0 ]
+}
+
+@test "an awk failure in the width check fails the run" {
+    mkdir -p "$FP_DATA/bin"
+    # Fails only for the width program; the other checks get the real awk.
+    cat > "$FP_DATA/bin/awk" <<EOF
+#!/usr/bin/env bash
+case "\$1" in *width_of*) exit 2 ;; esac
+exec "$(command -v awk)" "\$@"
+EOF
+    chmod +x "$FP_DATA/bin/awk"
+    PATH="$FP_DATA/bin:$PATH" width_of_script <<'JS'
+await pipeline(['a'], i => agent(i, {model: 'sonnet'}))
+log('build/x/results')
+JS
+    [ "$status" -ne 0 ]
+}
+
 # ============================================================================
 # Check 7 — read-discipline (broad scope needs a windowed-read directive)
 # ============================================================================
