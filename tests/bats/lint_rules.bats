@@ -12,6 +12,9 @@
 # exercised here; it has no deterministic fixture without a clang compile db.)
 # ----------------------------------------------------------------------------
 
+# teardown deletes tmp; without this it could be a directory the environment names.
+tmp=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     export REPO_ROOT

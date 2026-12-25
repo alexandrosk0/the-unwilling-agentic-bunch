@@ -26,24 +26,27 @@
 # Requires: bash, git, bats.
 # ----------------------------------------------------------------------------
 
+# Empty until setup makes it: teardown also runs when setup skips or fails before that.
+SANDBOX=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     export REPO_ROOT
     LIB="$REPO_ROOT/agents/scripts/core/lib/script-freshness.sh"
     export LIB
     [ -r "$LIB" ]
-    TMP="$(mktemp -d)"
-    export TMP
+    SANDBOX="$(mktemp -d)"
+    export SANDBOX
 }
 
 teardown() {
     # `if`, not `[ … ] && rm`: as the LAST command in teardown a false test makes
     # teardown itself exit non-zero, and bats reports that instead of the real
-    # failure. When setup dies at the `[ -r "$LIB" ]` assertion above, TMP is
-    # never set — exactly when the true cause matters most. Same last-command
+    # failure. When setup dies at the `[ -r "$LIB" ]` assertion above, SANDBOX is
+    # still empty — exactly when the true cause matters most. Same last-command
     # exit-status trap the library documents at its `unverifiable` branch.
-    if [ -n "${TMP:-}" ]; then
-        rm -rf "$TMP"
+    if [ -n "${SANDBOX:-}" ]; then
+        rm -rf "$SANDBOX"
     fi
     return 0
 }
@@ -80,7 +83,7 @@ teardown() {
 }
 
 @test "verdict: outside any git checkout -> unverifiable, not a crash" {
-    run bash -c 'cd "$TMP"; . "$LIB"; script_freshness_verdict "" "" some/path.sh; echo "$SCRIPT_FRESHNESS_VERDICT"'
+    run bash -c 'cd "$SANDBOX"; . "$LIB"; script_freshness_verdict "" "" some/path.sh; echo "$SCRIPT_FRESHNESS_VERDICT"'
     [ "$status" -eq 0 ]
     [[ "$output" == "unverifiable" ]]
 }
@@ -91,11 +94,11 @@ teardown() {
     # arbitrarily old ref and report a confident, meaningless verdict.
     (
         set -e
-        cd "$TMP"; git init -q -b main .
+        cd "$SANDBOX"; git init -q -b main .
         git config user.email t@l; git config user.name t
         echo x > file.sh; git add -A; git commit -qm base
     )
-    run bash -c 'cd "$TMP"; . "$LIB"; script_freshness_verdict "" "" file.sh; echo "$SCRIPT_FRESHNESS_VERDICT"'
+    run bash -c 'cd "$SANDBOX"; . "$LIB"; script_freshness_verdict "" "" file.sh; echo "$SCRIPT_FRESHNESS_VERDICT"'
     [ "$status" -eq 0 ]
     [[ "$output" == "unverifiable" ]]
 }
@@ -110,10 +113,10 @@ teardown() {
 _mk_repo_with_origin() {
     (
         set -e
-        mkdir -p "$TMP/origin"
-        git init -q --bare -b develop "$TMP/origin"
-        git clone -q "$TMP/origin" "$TMP/work"
-        cd "$TMP/work"
+        mkdir -p "$SANDBOX/origin"
+        git init -q --bare -b develop "$SANDBOX/origin"
+        git clone -q "$SANDBOX/origin" "$SANDBOX/work"
+        cd "$SANDBOX/work"
         git config user.email t@l; git config user.name t
         mkdir -p rules.d sub
         echo entry            > entry.sh
@@ -133,7 +136,7 @@ _mk_repo_with_origin() {
     # pattern through, the fingerprint blanked, and the verdict degraded to
     # `unverifiable` — which is SILENT. "Safe to push" with the guard dead.
     _mk_repo_with_origin
-    run bash -c 'cd "$TMP/work/sub"; . "$LIB"
+    run bash -c 'cd "$SANDBOX/work/sub"; . "$LIB"
         script_freshness_verdict "" "" entry.sh "rules.d/*.sh"
         echo "$SCRIPT_FRESHNESS_VERDICT"'
     [ "$status" -eq 0 ]
@@ -143,7 +146,7 @@ _mk_repo_with_origin() {
 @test "glob: the same pattern from the repo root agrees with the subdirectory run" {
     # CWD-independence is the actual property; equality across both is the test.
     _mk_repo_with_origin
-    run bash -c 'cd "$TMP/work"; . "$LIB"
+    run bash -c 'cd "$SANDBOX/work"; . "$LIB"
         script_freshness_verdict "" "" entry.sh "rules.d/*.sh"
         echo "$SCRIPT_FRESHNESS_VERDICT"'
     [ "$status" -eq 0 ]
@@ -154,8 +157,8 @@ _mk_repo_with_origin() {
     # Proves the glob's members are really fingerprinted after expansion, rather
     # than the run passing for some unrelated reason.
     _mk_repo_with_origin
-    echo drifted > "$TMP/work/rules.d/20-b.sh"
-    run bash -c 'cd "$TMP/work/sub"; . "$LIB"
+    echo drifted > "$SANDBOX/work/rules.d/20-b.sh"
+    run bash -c 'cd "$SANDBOX/work/sub"; . "$LIB"
         script_freshness_verdict "" "" entry.sh "rules.d/*.sh"
         echo "$SCRIPT_FRESHNESS_VERDICT"'
     [ "$status" -eq 0 ]
@@ -168,15 +171,15 @@ _mk_repo_with_origin() {
 _add_devonly_rule() {
     (
         set -e
-        git clone -q "$TMP/origin" "$TMP/other"
-        cd "$TMP/other"
+        git clone -q "$SANDBOX/origin" "$SANDBOX/other"
+        cd "$SANDBOX/other"
         git config user.email t@l; git config user.name t
         mkdir -p rules.d
         echo brandnew > rules.d/30-new.sh
         git add -A; git commit -qm "develop gains a rule"
         git push -q origin HEAD:develop
     )
-    git -C "$TMP/work" fetch -q origin develop
+    git -C "$SANDBOX/work" fetch -q origin develop
 }
 
 @test "glob: a file develop has and the checkout LACKS reads stale, not fresh" {
@@ -190,11 +193,11 @@ _add_devonly_rule() {
     _mk_repo_with_origin
     _add_devonly_rule
     # Precondition, so the test cannot pass by the file being absent from develop too.
-    run git -C "$TMP/work" cat-file -e origin/develop:rules.d/30-new.sh
+    run git -C "$SANDBOX/work" cat-file -e origin/develop:rules.d/30-new.sh
     [ "$status" -eq 0 ]
-    [ ! -e "$TMP/work/rules.d/30-new.sh" ]
+    [ ! -e "$SANDBOX/work/rules.d/30-new.sh" ]
 
-    run bash -c 'cd "$TMP/work"; . "$LIB"
+    run bash -c 'cd "$SANDBOX/work"; . "$LIB"
         script_freshness_verdict "" "" entry.sh "rules.d/*.sh"
         echo "$SCRIPT_FRESHNESS_VERDICT"'
     [ "$status" -eq 0 ]
@@ -208,8 +211,8 @@ _add_devonly_rule() {
     # stale. Same fixture, drift resolved.
     _mk_repo_with_origin
     _add_devonly_rule
-    git -C "$TMP/work" merge -q origin/develop
-    run bash -c 'cd "$TMP/work"; . "$LIB"
+    git -C "$SANDBOX/work" merge -q origin/develop
+    run bash -c 'cd "$SANDBOX/work"; . "$LIB"
         script_freshness_verdict "" "" entry.sh "rules.d/*.sh"
         echo "$SCRIPT_FRESHNESS_VERDICT"'
     [ "$status" -eq 0 ]
@@ -221,7 +224,7 @@ _add_devonly_rule() {
     # expansion AND develop-side enumeration.
     _mk_repo_with_origin
     _add_devonly_rule
-    run bash -c 'cd "$TMP/work/sub"; . "$LIB"
+    run bash -c 'cd "$SANDBOX/work/sub"; . "$LIB"
         script_freshness_verdict "" "" entry.sh "rules.d/*.sh"
         echo "$SCRIPT_FRESHNESS_VERDICT"'
     [ "$status" -eq 0 ]
@@ -236,24 +239,24 @@ _add_devonly_rule() {
     # returned to `fresh`. Single-level patterns hid it (CodeRabbit, PR #1996).
     (
         set -e
-        mkdir -p "$TMP/origin"
-        git init -q --bare -b develop "$TMP/origin"
-        git clone -q "$TMP/origin" "$TMP/work"
-        cd "$TMP/work"
+        mkdir -p "$SANDBOX/origin"
+        git init -q --bare -b develop "$SANDBOX/origin"
+        git clone -q "$SANDBOX/origin" "$SANDBOX/work"
+        cd "$SANDBOX/work"
         git config user.email t@l; git config user.name t
         mkdir -p rules/one
         echo entry > entry.sh
         echo a > rules/one/local.sh
         git add -A; git commit -qm base; git push -q origin HEAD:develop
-        git clone -q "$TMP/origin" "$TMP/other"
-        cd "$TMP/other"
+        git clone -q "$SANDBOX/origin" "$SANDBOX/other"
+        cd "$SANDBOX/other"
         git config user.email t@l; git config user.name t
         mkdir -p rules/two
         echo devonly > rules/two/develop-only.sh
         git add -A; git commit -qm nested; git push -q origin HEAD:develop
     )
-    git -C "$TMP/work" fetch -q origin develop
-    run bash -c 'cd "$TMP/work"; . "$LIB"
+    git -C "$SANDBOX/work" fetch -q origin develop
+    run bash -c 'cd "$SANDBOX/work"; . "$LIB"
         script_freshness_verdict "" "" entry.sh "rules/*/*.sh"
         echo "$SCRIPT_FRESHNESS_VERDICT"'
     [ "$status" -eq 0 ]
@@ -284,10 +287,10 @@ _add_devonly_rule() {
 @test "glob: matcher and real pathname expansion agree on a hidden directory" {
     # The property that actually matters is AGREEMENT between the two sides, so
     # assert it against the shell rather than against my model of the shell.
-    mkdir -p "$TMP/agree/rules/.hidden" "$TMP/agree/rules/visible"
-    : > "$TMP/agree/rules/.hidden/rule.sh"
-    : > "$TMP/agree/rules/visible/rule.sh"
-    run bash -c 'cd "$TMP/agree"; . "$LIB"
+    mkdir -p "$SANDBOX/agree/rules/.hidden" "$SANDBOX/agree/rules/visible"
+    : > "$SANDBOX/agree/rules/.hidden/rule.sh"
+    : > "$SANDBOX/agree/rules/visible/rule.sh"
+    run bash -c 'cd "$SANDBOX/agree"; . "$LIB"
         for f in rules/*/*.sh; do
             script_freshness_glob_match "rules/*/*.sh" "$f" || echo "DISAGREE_LOCAL:$f"
         done
@@ -319,7 +322,7 @@ _add_devonly_rule() {
     # The hole one level up: dropping an unmatched pattern would shrink the
     # declared set and let the remaining files compare clean — a false 'fresh'.
     _mk_repo_with_origin
-    run bash -c 'cd "$TMP/work"; . "$LIB"
+    run bash -c 'cd "$SANDBOX/work"; . "$LIB"
         script_freshness_verdict "" "" entry.sh "no-such-dir/*.sh"
         echo "$SCRIPT_FRESHNESS_VERDICT"'
     [ "$status" -eq 0 ]
@@ -328,7 +331,7 @@ _add_devonly_rule() {
 
 @test "glob: expansion survives set -euo pipefail (no unmatched-glob crash)" {
     _mk_repo_with_origin
-    run bash -c 'set -euo pipefail; cd "$TMP/work"; . "$LIB"
+    run bash -c 'set -euo pipefail; cd "$SANDBOX/work"; . "$LIB"
         script_freshness_verdict "" "" "no-such-dir/*.sh"
         echo "verdict=$SCRIPT_FRESHNESS_VERDICT"
         echo SURVIVED'
@@ -360,7 +363,7 @@ _add_devonly_rule() {
 }
 
 @test "set -e: warn_if_script_stale outside a git checkout does not kill the caller" {
-    run bash -c 'set -euo pipefail; cd "$TMP"; . "$LIB"
+    run bash -c 'set -euo pipefail; cd "$SANDBOX"; . "$LIB"
         warn_if_script_stale "some gate" any/path.sh
         echo "SURVIVED"'
     [ "$status" -eq 0 ]
@@ -499,13 +502,13 @@ _add_devonly_rule() {
 @test "glob: adding a local-only file does NOT silence a real drift in a sibling" {
     _mk_repo_with_origin
     # entry.sh genuinely drifts from develop...
-    echo entry-DRIFTED > "$TMP/work/entry.sh"
+    echo entry-DRIFTED > "$SANDBOX/work/entry.sh"
     # ...and the branch also adds a brand-new rule that develop has never seen.
-    echo local-only > "$TMP/work/rules.d/99-local.sh"
+    echo local-only > "$SANDBOX/work/rules.d/99-local.sh"
     run bash -c '. "$LIB"
         script_freshness_fetch() { return 0; }
-        cd "$TMP/work"
-        SCRIPT_FRESHNESS_ROOT_HINT="$TMP/work" \
+        cd "$SANDBOX/work"
+        SCRIPT_FRESHNESS_ROOT_HINT="$SANDBOX/work" \
           script_freshness_verdict "" "" "entry.sh" "rules.d/*.sh"
         echo "$SCRIPT_FRESHNESS_VERDICT"'
     [ "$status" -eq 0 ]
@@ -515,11 +518,11 @@ _add_devonly_rule() {
 
 @test "glob: a local-only file alone (nothing drifted) still reads fresh" {
     _mk_repo_with_origin
-    echo local-only > "$TMP/work/rules.d/99-local.sh"
+    echo local-only > "$SANDBOX/work/rules.d/99-local.sh"
     run bash -c '. "$LIB"
         script_freshness_fetch() { return 0; }
-        cd "$TMP/work"
-        SCRIPT_FRESHNESS_ROOT_HINT="$TMP/work" \
+        cd "$SANDBOX/work"
+        SCRIPT_FRESHNESS_ROOT_HINT="$SANDBOX/work" \
           script_freshness_verdict "" "" "entry.sh" "rules.d/*.sh"
         echo "$SCRIPT_FRESHNESS_VERDICT"'
     [ "$status" -eq 0 ]
@@ -533,16 +536,16 @@ _add_devonly_rule() {
     # Push a rule to develop the work checkout will not have, without merging.
     (
         set -e
-        git clone -q "$TMP/origin" "$TMP/other"
-        cd "$TMP/other"; git config user.email t@l; git config user.name t
+        git clone -q "$SANDBOX/origin" "$SANDBOX/other"
+        cd "$SANDBOX/other"; git config user.email t@l; git config user.name t
         mkdir -p rules.d; echo c > rules.d/30-new.sh
         git add -A; git commit -qm add-rule; git push -q origin HEAD:develop
     )
-    git -C "$TMP/work" fetch -q origin develop
+    git -C "$SANDBOX/work" fetch -q origin develop
     run bash -c '. "$LIB"
         script_freshness_fetch() { return 0; }
-        cd "$TMP/work"
-        SCRIPT_FRESHNESS_ROOT_HINT="$TMP/work" \
+        cd "$SANDBOX/work"
+        SCRIPT_FRESHNESS_ROOT_HINT="$SANDBOX/work" \
           script_freshness_verdict "" "" "entry.sh" "rules.d/*.sh"
         echo "$SCRIPT_FRESHNESS_VERDICT"'
     [ "$status" -eq 0 ]
@@ -556,33 +559,33 @@ _add_devonly_rule() {
 # the HOST's origin/develop pins, however far the layer's own develop has moved.
 # ============================================================================
 
-# _mk_host_with_layer — $TMP/host mounts the _mk_repo_with_origin repo at layer/,
+# _mk_host_with_layer — $SANDBOX/host mounts the _mk_repo_with_origin repo at layer/,
 # pinned on its origin/develop; the layer's develop then moves on.
 _mk_host_with_layer() {
     _mk_repo_with_origin
     (
         set -e
-        git init -q --bare -b develop "$TMP/host-origin"
-        git clone -q "$TMP/host-origin" "$TMP/host"
-        cd "$TMP/host"
+        git init -q --bare -b develop "$SANDBOX/host-origin"
+        git clone -q "$SANDBOX/host-origin" "$SANDBOX/host"
+        cd "$SANDBOX/host"
         git config user.email t@l; git config user.name t
-        git -c protocol.file.allow=always submodule --quiet add -b develop "$TMP/origin" layer
+        git -c protocol.file.allow=always submodule --quiet add -b develop "$SANDBOX/origin" layer
         git commit -qm pin; git push -q origin HEAD:develop; git fetch -q origin develop
-        cd "$TMP/work"
+        cd "$SANDBOX/work"
         echo newer > entry.sh; git commit -qam newer; git push -q origin HEAD:develop
-        git -C "$TMP/host/layer" fetch -q origin develop
+        git -C "$SANDBOX/host/layer" fetch -q origin develop
     )
 }
 _pin_match() {
-    run bash -c '. "$LIB"; cd "$TMP"
+    run bash -c '. "$LIB"; cd "$SANDBOX"
         SCRIPT_FRESHNESS_ROOT_HINT="$1" script_freshness_matches_host_pin entry.sh rules.d/10-a.sh && echo match || echo no-match' _ "$1"
 }
 
 @test "host pin: a mount behind the layer's develop but at the host's pin matches" {
     _mk_host_with_layer
-    run bash -c '. "$LIB"; SCRIPT_FRESHNESS_ROOT_HINT="$TMP/host/layer" script_freshness_verdict "" "" entry.sh; echo "$SCRIPT_FRESHNESS_VERDICT"'
+    run bash -c '. "$LIB"; SCRIPT_FRESHNESS_ROOT_HINT="$SANDBOX/host/layer" script_freshness_verdict "" "" entry.sh; echo "$SCRIPT_FRESHNESS_VERDICT"'
     [ "$output" = "stale" ]
-    _pin_match "$TMP/host/layer"
+    _pin_match "$SANDBOX/host/layer"
     [ "$output" = "match" ]
 }
 
@@ -591,32 +594,32 @@ _pin_match() {
     # Another session bumps the pin; this mount stays where it was.
     (
         set -e
-        git clone -q "$TMP/host-origin" "$TMP/host2"
-        cd "$TMP/host2"; git config user.email t@l; git config user.name t
-        git update-index --cacheinfo "160000,$(git -C "$TMP/work" rev-parse HEAD),layer"
+        git clone -q "$SANDBOX/host-origin" "$SANDBOX/host2"
+        cd "$SANDBOX/host2"; git config user.email t@l; git config user.name t
+        git update-index --cacheinfo "160000,$(git -C "$SANDBOX/work" rev-parse HEAD),layer"
         git commit -qm bump; git push -q origin HEAD:develop
     )
     # The helper itself fetches the host's develop, so the bump is seen.
-    _pin_match "$TMP/host/layer"
+    _pin_match "$SANDBOX/host/layer"
     [ "$output" = "no-match" ]
 }
 
 @test "host pin: a locally edited gate file does not match" {
     _mk_host_with_layer
-    echo edited > "$TMP/host/layer/rules.d/10-a.sh"
-    _pin_match "$TMP/host/layer"
+    echo edited > "$SANDBOX/host/layer/rules.d/10-a.sh"
+    _pin_match "$SANDBOX/host/layer"
     [ "$output" = "no-match" ]
 }
 
 @test "host pin: a standalone checkout has no pin to match" {
     _mk_repo_with_origin
-    _pin_match "$TMP/work"
+    _pin_match "$SANDBOX/work"
     [ "$output" = "no-match" ]
 }
 
 @test "host pin: a failed host fetch does not match" {
     _mk_host_with_layer
-    rm -rf "$TMP/host-origin"
-    _pin_match "$TMP/host/layer"
+    rm -rf "$SANDBOX/host-origin"
+    _pin_match "$SANDBOX/host/layer"
     [ "$output" = "no-match" ]
 }

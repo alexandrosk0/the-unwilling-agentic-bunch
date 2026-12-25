@@ -10,15 +10,18 @@
 # pin the nudge age-gate + mode dispatch. @test names are ASCII-only (Windows
 # bats silently skips a non-ASCII test name).
 
+# Empty until setup makes it: teardown also runs when setup skips or fails before that.
+SANDBOX=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     SCRIPT="$REPO_ROOT/agents/scripts/core/historical-review-ledger-reconcile.sh"
-    TMP="$(mktemp -d)"
-    LEDGER="$TMP/ledger.md"
+    SANDBOX="$(mktemp -d)"
+    LEDGER="$SANDBOX/ledger.md"
 }
 
 teardown() {
-    rm -rf "$TMP"
+    rm -rf "$SANDBOX"
 }
 
 # write_ledger <newest-section-date> — a minimal ledger with one ## section dated
@@ -63,7 +66,7 @@ EOF
 }
 
 @test "nudge silent on a missing ledger" {
-    HRL_LEDGER="$TMP/does-not-exist.md" run bash "$SCRIPT" --nudge
+    HRL_LEDGER="$SANDBOX/does-not-exist.md" run bash "$SCRIPT" --nudge
     [ "$status" -eq 0 ]
     [ -z "$output" ]
 }

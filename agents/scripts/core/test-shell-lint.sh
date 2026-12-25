@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# test-shell-lint.sh — nine-rule self-review lint for shell scripts.
+# test-shell-lint.sh — ten-rule self-review lint for shell scripts.
 #
 # Closes docs/self-improvement/categories/process.md 2026-05-28 P1 entry
 # "Implementer-side self-review didn't catch real shell-script bugs".
@@ -46,8 +46,15 @@
 #      through `agents/scripts/core/lib/resolve-py.sh` (`resolve_py()`), the
 #      one blessed home for the probe, so downstream call sites use "$PY"
 #      instead of re-probing per script (py-probe-single-candidate-residual).
+#  10. recursive delete of the environment's TMP, TEMP, TMPDIR, BATS_TMPDIR or HOME. These are
+#      set by the system, so a cleanup such as teardown's delete of "$TMP" removes
+#      the machine's temp directory whenever the script stops before its own
+#      `TMP=$(mktemp -d)`: bats runs teardown after a skip in setup. Use a name the
+#      environment does not set (SANDBOX="" first, then mktemp). No exemption.
+#      Runs over every *.sh, *.bash and *.bats of the tree plus the git hooks, and
+#      without shellcheck too.
 #
-# Targets: scripts/dev/*.sh + agents/scripts/{core,project}/*.sh (post-#609
+# Targets of rules 1-9: scripts/dev/*.sh + agents/scripts/{core,project}/*.sh (post-#609
 # layout; maxdepth 1, so scripts/dev/local/ is excluded) + scripts/mobile/**
 # (recursive — build helpers nest under openssl/) + docs/harness/<h>/hooks/*.sh
 # (the PreToolUse/SessionStart guard scripts). Lints itself.
@@ -55,8 +62,9 @@
 # Bypass: SMATCHET_SKIP_SHELL_LINT=1 (logged when used).
 #
 # Exit codes:
-#   0 — all-pass (Passed: N  Failed: 0), or shellcheck not on PATH (warn-only
-#       fallback matches the cppcheck/clang-tidy missing-toolchain pattern)
+#   0 — all-pass (Passed: N  Failed: 0), or shellcheck not on PATH and rule 10
+#       clean (warn-only fallback matches the cppcheck/clang-tidy missing-toolchain
+#       pattern)
 #   1 — at least one violation (Passed: N  Failed: M)
 
 set -euo pipefail
@@ -88,8 +96,11 @@ fi
 # and agents/scripts/project/lint-rules.d (sourced libraries / rule modules —
 # live one level down). Per-harness guards: docs/harness/<harness>/hooks/*.sh.
 TARGETS=()
+ALL_SHELL=()  # rule 10's wider set
 if [ "${1:-}" = "--target" ] && [ -n "${2:-}" ]; then
-    TARGETS=("$2")
+    ALL_SHELL=("$2")
+    # Rules 1-9 read plain shell; a bats suite is not that.
+    case "$2" in *.bats) ;; *) TARGETS=("$2") ;; esac
 else
     while IFS= read -r f; do TARGETS+=("$f"); done < <(
         {
@@ -109,9 +120,73 @@ if [ "${1:-}" = "--list-targets" ]; then
     printf '%s\n' "${TARGETS[@]}"
     exit 0
 fi
+if [ "${#ALL_SHELL[@]}" -eq 0 ]; then
+    # Unquoted paths, or a file with an accented name is dropped as missing.
+    # An assignment, so a git failure stops the gate instead of emptying the set.
+    all_shell="$(git -c core.quotePath=false ls-files --cached --others --exclude-standard -- '*.sh' '*.bash' '*.bats' 'scripts/git-hooks/*')"
+    while IFS= read -r f; do
+        if [ -f "$f" ]; then ALL_SHELL+=("$f"); fi
+    done <<<"$all_shell"
+    if [ "${#ALL_SHELL[@]}" -eq 0 ]; then
+        echo "test-shell-lint: FAIL - no shell files found in $PWD" >&2
+        echo "Passed: 0  Failed: 1"
+        exit 1
+    fi
+fi
+
+VIOLATIONS=()
+emit() { VIOLATIONS+=("$1:$2: $3: $4"); }
+
+# Rule 10 — recursive delete of TMP / TEMP / TMPDIR / BATS_TMPDIR / HOME. Prints "<line>:<file>" per
+# hit. The variable must be the whole argument, or be followed only by slashes, dots and
+# globs: a named path below it is somebody's own directory. Reads ${X}, ${X:-y},
+# ${Y:-$X}, ~, any quoting, a trap body and a command continued over several lines.
+scan_env_dir_delete() {
+    awk '
+        BEGIN {
+            name = "(BATS_TMPDIR|TMPDIR|TEMP|TMP|HOME)"
+            quote = "[\"\047\\\\]*"
+            var = "[$](" name "|[{]" name "([^A-Za-z0-9_}][^}]*)?[}]+|[{][A-Za-z0-9_]+:?[-=]([$]" name "|[$][{]" name "([^A-Za-z0-9_}][^}]*)?[}]+)[}]*)"
+            target = "[ \t]" quote "(~|" var ")[\"\047\\\\/.*?]*([ \t)`>]|$)"
+        }
+        function check(text, line,    part, n, i, rest) {
+            n = split(text, part, /[;|&]/)
+            for (i = 1; i <= n; i++) {
+                if (!match(part[i], /(^|[^A-Za-z0-9_.-])rm[ \t]/)) continue
+                rest = substr(part[i], RSTART + RLENGTH - 1)
+                if (rest !~ /[ \t](-[A-Za-z]*[rR]|--recursive)/) continue
+                if (rest ~ target) { print line ":" FILENAME; return }
+            }
+        }
+        FNR == 1 { held = "" }
+        { sub(/\r$/, "") }
+        held == "" && /^[ \t]*#/ { next }
+        held == "" { first = FNR }
+        /\\$/ { held = held substr($0, 1, length($0) - 1) " "; next }
+        { check(held $0, first); held = "" }
+    ' "$@"
+}
+
+WIPE_FILES=$'\n'
+WIPED=0
+wipe_hits="$(scan_env_dir_delete "${ALL_SHELL[@]}")"
+while IFS=: read -r lno file; do
+    [ -n "$file" ] || continue
+    if [[ "$WIPE_FILES" != *$'\n'"$file"$'\n'* ]]; then
+        WIPE_FILES+="$file"$'\n'
+        WIPED=$((WIPED + 1))
+    fi
+    emit "$file" "$lno" "SHELL_LINT_ENV_DIR_DELETE" \
+        "recursive delete of TMP, TEMP, TMPDIR, BATS_TMPDIR or HOME: the environment sets these, so this removes the real directory when the script's own assignment did not run - use another name (SANDBOX=\"\" at the top, then mktemp)"
+done <<<"$wipe_hits"
 
 if ! command -v shellcheck >/dev/null 2>&1; then
     echo "test-shell-lint: WARN: shellcheck not on PATH; install via scoop (scoop install shellcheck), brew (brew install shellcheck), or apt (apt-get install shellcheck) — see https://github.com/koalaman/shellcheck#installing" >&2
+    if [ "${#VIOLATIONS[@]}" -gt 0 ]; then
+        printf '%s\n' "${VIOLATIONS[@]}" >&2
+        echo "Passed: 0  Failed: $WIPED"
+        exit 1
+    fi
     echo "Passed: 0  Failed: 0"
     exit 0
 fi
@@ -122,9 +197,6 @@ fi
 # and preflighting it generated 25 violations across the existing tree with
 # near-zero practical value. Captured in plan § Deviations.
 ALLOWLIST=(curl gh cmake python python3 jq 7z cppcheck clang-format clang-tidy shellcheck actionlint bats p4 cl.exe clang-cl link.exe cygpath tasklist)
-
-VIOLATIONS=()
-emit() { VIOLATIONS+=("$1:$2: $3: $4"); }
 
 # Strip comments + blank lines so heuristic checks don't fire on prose.
 non_comment() { sed -E 's/(^|[^\\])#.*$/\1/' "$1"; }
@@ -504,7 +576,9 @@ check_py_probe() {
 
 PASSED=0
 FAILED=0
-for script in "${TARGETS[@]}"; do
+RULED=$'\n'
+for script in ${TARGETS[@]+"${TARGETS[@]}"}; do
+    RULED+="$script"$'\n'
     before="${#VIOLATIONS[@]}"
     # NUL guard runs FIRST and short-circuits: a NUL-bearing file is binary/corrupt, so the
     # text-oriented rules below would only emit "ignored null byte" command-substitution
@@ -523,14 +597,24 @@ for script in "${TARGETS[@]}"; do
     check_early_break_pipe "$script"
     check_py_probe "$script"
     after="${#VIOLATIONS[@]}"
-    if [ "$after" -gt "$before" ]; then
+    if [ "$after" -gt "$before" ] || [[ "$WIPE_FILES" == *$'\n'"$script"$'\n'* ]]; then
         FAILED=$((FAILED + 1))
     else
         PASSED=$((PASSED + 1))
     fi
 done
 
-for v in "${VIOLATIONS[@]}"; do
+# The files only rule 10 reads.
+for script in "${ALL_SHELL[@]}"; do
+    if [[ "$RULED" == *$'\n'"$script"$'\n'* ]]; then continue; fi
+    if [[ "$WIPE_FILES" == *$'\n'"$script"$'\n'* ]]; then
+        FAILED=$((FAILED + 1))
+    else
+        PASSED=$((PASSED + 1))
+    fi
+done
+
+for v in ${VIOLATIONS[@]+"${VIOLATIONS[@]}"}; do
     echo "$v" >&2
 done
 

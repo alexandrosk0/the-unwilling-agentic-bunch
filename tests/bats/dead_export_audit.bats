@@ -25,6 +25,9 @@
 # Requires: bash, bats, a working python interpreter (python3/python/py), git.
 # ----------------------------------------------------------------------------
 
+# Empty until setup makes it: teardown also runs when setup skips or fails before that.
+SANDBOX=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     export REPO_ROOT
@@ -36,12 +39,12 @@ setup() {
     done
     export PY
     [ -n "$PY" ] || skip "no working python interpreter"
-    TMP="$(mktemp -d)"
-    export TMP
+    SANDBOX="$(mktemp -d)"
+    export SANDBOX
 }
 
 teardown() {
-    [ -n "${TMP:-}" ] && rm -rf "$TMP"
+    [ -n "${SANDBOX:-}" ] && rm -rf "$SANDBOX"
     return 0
 }
 
@@ -81,27 +84,27 @@ _list() {
 # ---------- the partition rule ----------
 
 @test "an export declared in a Core header with NO caller is flagged" {
-    _mk_repo "$TMP/r"
+    _mk_repo "$SANDBOX/r"
     printf '#pragma once\n#include <string>\nstd::string Lonely(const std::string& s);\n' \
-        > "$TMP/r/Source/Core/include/F.h"
+        > "$SANDBOX/r/Source/Core/include/F.h"
     printf '#include "F.h"\nstd::string Lonely(const std::string& s) { return s; }\n' \
-        > "$TMP/r/Source/Core/src/F.cpp"
-    _commit "$TMP/r"
-    run _list "$TMP/r"
+        > "$SANDBOX/r/Source/Core/src/F.cpp"
+    _commit "$SANDBOX/r"
+    run _list "$SANDBOX/r"
     [ "$status" -eq 0 ]
     [[ "$output" == *"Lonely"* ]]
 }
 
 @test "an export called from another TU is NOT flagged" {
-    _mk_repo "$TMP/r"
+    _mk_repo "$SANDBOX/r"
     printf '#pragma once\n#include <string>\nstd::string Used(const std::string& s);\n' \
-        > "$TMP/r/Source/Core/include/F.h"
+        > "$SANDBOX/r/Source/Core/include/F.h"
     printf '#include "F.h"\nstd::string Used(const std::string& s) { return s; }\n' \
-        > "$TMP/r/Source/Core/src/F.cpp"
+        > "$SANDBOX/r/Source/Core/src/F.cpp"
     printf '#include "F.h"\nstd::string Go(const std::string& s) { return Used(s); }\n' \
-        > "$TMP/r/Source/Core/src/Caller.cpp"
-    _commit "$TMP/r"
-    run _list "$TMP/r"
+        > "$SANDBOX/r/Source/Core/src/Caller.cpp"
+    _commit "$SANDBOX/r"
+    run _list "$SANDBOX/r"
     [ "$status" -eq 0 ]
     [[ "$output" != *"Used"* ]]
 }
@@ -110,35 +113,35 @@ _list() {
     # The false-positive class the first cut of the detector shipped with: a header
     # that already carries the body owes ZERO out-of-line definitions, so its single
     # occurrence in a .cpp is a CALLER, not the definition.
-    _mk_repo "$TMP/r"
+    _mk_repo "$SANDBOX/r"
     printf '#pragma once\n#include <string>\ninline std::string Inl(std::string s) { return s; }\n' \
-        > "$TMP/r/Source/Core/include/F.h"
+        > "$SANDBOX/r/Source/Core/include/F.h"
     printf '#include "F.h"\nstd::string Go(std::string s) { return Inl(s); }\n' \
-        > "$TMP/r/Source/Core/src/Caller.cpp"
-    _commit "$TMP/r"
-    run _list "$TMP/r"
+        > "$SANDBOX/r/Source/Core/src/Caller.cpp"
+    _commit "$SANDBOX/r"
+    run _list "$SANDBOX/r"
     [ "$status" -eq 0 ]
     [[ "$output" != *"Inl"* ]]
 }
 
 @test "an inline header-only helper with NO caller IS flagged" {
-    _mk_repo "$TMP/r"
+    _mk_repo "$SANDBOX/r"
     printf '#pragma once\n#include <string>\ninline std::string InlDead(std::string s) { return s; }\n' \
-        > "$TMP/r/Source/Core/include/F.h"
-    _commit "$TMP/r"
-    run _list "$TMP/r"
+        > "$SANDBOX/r/Source/Core/include/F.h"
+    _commit "$SANDBOX/r"
+    run _list "$SANDBOX/r"
     [ "$status" -eq 0 ]
     [[ "$output" == *"InlDead"* ]]
 }
 
 @test "a class MEMBER function is never reported (virtual-dispatch blind spot)" {
-    _mk_repo "$TMP/r"
+    _mk_repo "$SANDBOX/r"
     printf '#pragma once\nclass W {\npublic:\n    void MemberOnly();\n};\n' \
-        > "$TMP/r/Source/Core/include/F.h"
+        > "$SANDBOX/r/Source/Core/include/F.h"
     printf '#include "F.h"\nvoid W::MemberOnly() {}\n' \
-        > "$TMP/r/Source/Core/src/F.cpp"
-    _commit "$TMP/r"
-    run _list "$TMP/r"
+        > "$SANDBOX/r/Source/Core/src/F.cpp"
+    _commit "$SANDBOX/r"
+    run _list "$SANDBOX/r"
     [ "$status" -eq 0 ]
     [[ "$output" != *"MemberOnly"* ]]
 }
@@ -146,57 +149,57 @@ _list() {
 # ---------- comments dead / literals live ----------
 
 @test "a mention in a COMMENT does not keep a dead export alive" {
-    _mk_repo "$TMP/r"
+    _mk_repo "$SANDBOX/r"
     printf '#pragma once\n#include <string>\nstd::string Ghosted(const std::string& s);\n' \
-        > "$TMP/r/Source/Core/include/F.h"
+        > "$SANDBOX/r/Source/Core/include/F.h"
     printf '#include "F.h"\nstd::string Ghosted(const std::string& s) { return s; }\n' \
-        > "$TMP/r/Source/Core/src/F.cpp"
+        > "$SANDBOX/r/Source/Core/src/F.cpp"
     printf '#include "F.h"\n// TODO: wire Ghosted() up one day\nint Other() { return 0; }\n' \
-        > "$TMP/r/Source/Core/src/Other.cpp"
-    _commit "$TMP/r"
-    run _list "$TMP/r"
+        > "$SANDBOX/r/Source/Core/src/Other.cpp"
+    _commit "$SANDBOX/r"
+    run _list "$SANDBOX/r"
     [ "$status" -eq 0 ]
     [[ "$output" == *"Ghosted"* ]]
 }
 
 @test "a mention in a STRING LITERAL keeps it alive (Lua/MCP dispatch guard)" {
-    _mk_repo "$TMP/r"
+    _mk_repo "$SANDBOX/r"
     printf '#pragma once\n#include <string>\nstd::string Dispatched(const std::string& s);\n' \
-        > "$TMP/r/Source/Core/include/F.h"
+        > "$SANDBOX/r/Source/Core/include/F.h"
     printf '#include "F.h"\nstd::string Dispatched(const std::string& s) { return s; }\n' \
-        > "$TMP/r/Source/Core/src/F.cpp"
+        > "$SANDBOX/r/Source/Core/src/F.cpp"
     printf '#include "F.h"\nstatic const char* kName = "Dispatched";\n' \
-        > "$TMP/r/Source/Core/src/Table.cpp"
-    _commit "$TMP/r"
-    run _list "$TMP/r"
+        > "$SANDBOX/r/Source/Core/src/Table.cpp"
+    _commit "$SANDBOX/r"
+    run _list "$SANDBOX/r"
     [ "$status" -eq 0 ]
     [[ "$output" != *"Dispatched"* ]]
 }
 
 @test "a caller behind #if SMATCHET_WITH_* keeps the callee alive" {
-    _mk_repo "$TMP/r"
+    _mk_repo "$SANDBOX/r"
     printf '#pragma once\n#include <string>\nstd::string FlagGated(const std::string& s);\n' \
-        > "$TMP/r/Source/Core/include/F.h"
+        > "$SANDBOX/r/Source/Core/include/F.h"
     printf '#include "F.h"\nstd::string FlagGated(const std::string& s) { return s; }\n' \
-        > "$TMP/r/Source/Core/src/F.cpp"
+        > "$SANDBOX/r/Source/Core/src/F.cpp"
     printf '#include "F.h"\n#if SMATCHET_WITH_LUA\nstd::string Go(std::string s) { return FlagGated(s); }\n#endif\n' \
-        > "$TMP/r/Source/Core/src/Gated.cpp"
-    _commit "$TMP/r"
-    run _list "$TMP/r"
+        > "$SANDBOX/r/Source/Core/src/Gated.cpp"
+    _commit "$SANDBOX/r"
+    run _list "$SANDBOX/r"
     [ "$status" -eq 0 ]
     [[ "$output" != *"FlagGated"* ]]
 }
 
 @test "a caller in tests/ keeps an export alive" {
-    _mk_repo "$TMP/r"
+    _mk_repo "$SANDBOX/r"
     printf '#pragma once\n#include <string>\nstd::string TestedOnly(const std::string& s);\n' \
-        > "$TMP/r/Source/Core/include/F.h"
+        > "$SANDBOX/r/Source/Core/include/F.h"
     printf '#include "F.h"\nstd::string TestedOnly(const std::string& s) { return s; }\n' \
-        > "$TMP/r/Source/Core/src/F.cpp"
+        > "$SANDBOX/r/Source/Core/src/F.cpp"
     printf '#include "F.h"\nint main() { return TestedOnly("x").empty(); }\n' \
-        > "$TMP/r/tests/F.test.cpp"
-    _commit "$TMP/r"
-    run _list "$TMP/r"
+        > "$SANDBOX/r/tests/F.test.cpp"
+    _commit "$SANDBOX/r"
+    run _list "$SANDBOX/r"
     [ "$status" -eq 0 ]
     [[ "$output" != *"TestedOnly"* ]]
 }
@@ -204,41 +207,41 @@ _list() {
 # ---------- baseline grandfathering ----------
 
 @test "--check WARNs on a new finding and stops once it is baselined" {
-    _mk_repo "$TMP/r"
+    _mk_repo "$SANDBOX/r"
     printf '#pragma once\n#include <string>\nstd::string Grandfathered(const std::string& s);\n' \
-        > "$TMP/r/Source/Core/include/F.h"
+        > "$SANDBOX/r/Source/Core/include/F.h"
     printf '#include "F.h"\nstd::string Grandfathered(const std::string& s) { return s; }\n' \
-        > "$TMP/r/Source/Core/src/F.cpp"
-    _commit "$TMP/r"
+        > "$SANDBOX/r/Source/Core/src/F.cpp"
+    _commit "$SANDBOX/r"
 
-    run bash -c "cd '$TMP/r' && '$PY' '$AUD' --check"
+    run bash -c "cd '$SANDBOX/r' && '$PY' '$AUD' --check"
     [ "$status" -eq 0 ]
     [[ "$output" == *"WARN"* ]]
     [[ "$output" == *"Grandfathered"* ]]
 
-    mkdir -p "$TMP/r/docs/high-integrity"
-    (cd "$TMP/r" && "$PY" "$AUD" --baseline-md) > "$TMP/r/docs/high-integrity/dead-export-baseline.md"
-    run bash -c "cd '$TMP/r' && '$PY' '$AUD' --check"
+    mkdir -p "$SANDBOX/r/docs/high-integrity"
+    (cd "$SANDBOX/r" && "$PY" "$AUD" --baseline-md) > "$SANDBOX/r/docs/high-integrity/dead-export-baseline.md"
+    run bash -c "cd '$SANDBOX/r' && '$PY' '$AUD' --check"
     [ "$status" -eq 0 ]
     [[ "$output" != *"WARN"* ]]
     [[ "$output" == *"PASS"* ]]
 }
 
 @test "--check NOTEs a baselined symbol that is no longer dead (burn-down ratchet)" {
-    _mk_repo "$TMP/r"
-    mkdir -p "$TMP/r/docs/high-integrity"
+    _mk_repo "$SANDBOX/r"
+    mkdir -p "$SANDBOX/r/docs/high-integrity"
     printf '#pragma once\n#include <string>\nstd::string Revived(const std::string& s);\n' \
-        > "$TMP/r/Source/Core/include/F.h"
+        > "$SANDBOX/r/Source/Core/include/F.h"
     printf '#include "F.h"\nstd::string Revived(const std::string& s) { return s; }\n' \
-        > "$TMP/r/Source/Core/src/F.cpp"
-    _commit "$TMP/r"
-    (cd "$TMP/r" && "$PY" "$AUD" --baseline-md) > "$TMP/r/docs/high-integrity/dead-export-baseline.md"
+        > "$SANDBOX/r/Source/Core/src/F.cpp"
+    _commit "$SANDBOX/r"
+    (cd "$SANDBOX/r" && "$PY" "$AUD" --baseline-md) > "$SANDBOX/r/docs/high-integrity/dead-export-baseline.md"
 
     # Now give it a caller — the baselined entry is stale.
     printf '#include "F.h"\nstd::string Go(std::string s) { return Revived(s); }\n' \
-        > "$TMP/r/Source/Core/src/Caller.cpp"
-    _commit "$TMP/r"
-    run bash -c "cd '$TMP/r' && '$PY' '$AUD' --check"
+        > "$SANDBOX/r/Source/Core/src/Caller.cpp"
+    _commit "$SANDBOX/r"
+    run bash -c "cd '$SANDBOX/r' && '$PY' '$AUD' --check"
     [ "$status" -eq 0 ]
     [[ "$output" == *"NOTE"* ]]
     [[ "$output" == *"Revived"* ]]
@@ -247,11 +250,11 @@ _list() {
 # ---------- fail-closed ----------
 
 @test "a tree with no Core headers is an infra error, not a silent pass" {
-    _mk_repo "$TMP/r"
-    rm -rf "$TMP/r/Source"
-    printf 'placeholder\n' > "$TMP/r/README.md"
-    _commit "$TMP/r"
-    run bash -c "cd '$TMP/r' && '$PY' '$AUD' --check"
+    _mk_repo "$SANDBOX/r"
+    rm -rf "$SANDBOX/r/Source"
+    printf 'placeholder\n' > "$SANDBOX/r/README.md"
+    _commit "$SANDBOX/r"
+    run bash -c "cd '$SANDBOX/r' && '$PY' '$AUD' --check"
     [ "$status" -eq 2 ]
     [[ "$output" == *"fail closed"* ]]
 }
@@ -272,37 +275,37 @@ _from_project() { # $1 = layer root holding the copy, $2 = project root
 }
 
 @test "layer_paths: a layer that is the project keeps the path as is" {
-    _layer_copy "$TMP/one"
-    run _from_project "$TMP/one" "$TMP/one"
+    _layer_copy "$SANDBOX/one"
+    run _from_project "$SANDBOX/one" "$SANDBOX/one"
     [ "$status" -eq 0 ]
     [ "$output" = "agents/scripts/core/x.sh" ]
 }
 
 @test "layer_paths: the project's agent-layer/ mount is prefixed" {
-    _layer_copy "$TMP/host/agent-layer"
-    run _from_project "$TMP/host/agent-layer" "$TMP/host"
+    _layer_copy "$SANDBOX/host/agent-layer"
+    run _from_project "$SANDBOX/host/agent-layer" "$SANDBOX/host"
     [ "$status" -eq 0 ]
     [ "$output" = "agent-layer/agents/scripts/core/x.sh" ]
 }
 
 @test "layer_paths: a layer nested elsewhere below the project (a worktree) is not prefixed" {
-    _layer_copy "$TMP/host/.claude/worktrees/x"
-    run _from_project "$TMP/host/.claude/worktrees/x" "$TMP/host"
+    _layer_copy "$SANDBOX/host/.claude/worktrees/x"
+    run _from_project "$SANDBOX/host/.claude/worktrees/x" "$SANDBOX/host"
     [ "$output" = "agents/scripts/core/x.sh" ]
 }
 
 @test "layer_paths: an unrelated project, or a working directory inside the layer, is not prefixed" {
-    _layer_copy "$TMP/host/agent-layer"
-    mkdir -p "$TMP/elsewhere"
-    run _from_project "$TMP/host/agent-layer" "$TMP/elsewhere"
+    _layer_copy "$SANDBOX/host/agent-layer"
+    mkdir -p "$SANDBOX/elsewhere"
+    run _from_project "$SANDBOX/host/agent-layer" "$SANDBOX/elsewhere"
     [ "$output" = "agents/scripts/core/x.sh" ]
-    run _from_project "$TMP/host/agent-layer" "$TMP/host/agent-layer/agents"
+    run _from_project "$SANDBOX/host/agent-layer" "$SANDBOX/host/agent-layer/agents"
     [ "$output" = "agents/scripts/core/x.sh" ]
 }
 
 @test "layer_paths: a symlinked project path still finds the mount" {
-    _layer_copy "$TMP/host/agent-layer"
-    ln -s "$TMP/host" "$TMP/link"
-    run _from_project "$TMP/host/agent-layer" "$TMP/link"
+    _layer_copy "$SANDBOX/host/agent-layer"
+    ln -s "$SANDBOX/host" "$SANDBOX/link"
+    run _from_project "$SANDBOX/host/agent-layer" "$SANDBOX/link"
     [ "$output" = "agent-layer/agents/scripts/core/x.sh" ]
 }

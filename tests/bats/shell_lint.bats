@@ -238,9 +238,113 @@ setup() {
     [[ "$output" != *"SHELL_LINT_PY_PROBE"* ]]
 }
 
+# ---------- rule 10: recursive delete of the environment's own directories ----------
+
+# The fixtures are written here with @ for the dollar sign and ^ for the tilde: spelled out, this suite would
+# be a finding itself. Nothing below ever runs them.
+wipe_fixture() { # <file> <lines...>
+    local file="$1"; shift
+    mkdir -p "$(dirname "$file")"
+    printf '%s\n' "$@" | tr '@^' '$~' > "$file"
+}
+
+@test "rule 10 (env-dir delete): fires on every spelling" {
+    local line n=0
+    while IFS= read -r line; do
+        n=$((n + 1))
+        wipe_fixture "$BATS_TEST_TMPDIR/bad-$n.bats" "$line"
+        echo "spelling: $line"
+        run bash "$LINT" --target "$BATS_TEST_TMPDIR/bad-$n.bats"
+        echo "$output"
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"bad-$n.bats:1: SHELL_LINT_ENV_DIR_DELETE"* ]]
+        [[ "$output" == *"Passed: 0  Failed: 1"* ]]
+    done <<'EOF'
+    rm -rf "@TMP"
+rm -rf @TEMP
+rm -fr "@{TMPDIR}"
+rm -r -f "@HOME"
+rm --recursive --force "@{HOME}"
+rm -Rf "@{TMP:-}"
+rm -rf "@{TMP:-/tmp/x}"
+rm -rf "@{SANDBOX:-@TMP}"
+rm -rf "@{SANDBOX:-@{TMPDIR}}"
+rm -rf "@TMP"/*
+rm -rf "@TMP/"
+rm -rf -- "@TMP" other
+rm "@TMP" -rf
+rm -rf "@BATS_TMPDIR"
+rm -rf "@{SANDBOX:-@{TMPDIR:-/tmp}}"
+rm -rf ^
+rm -rf ^/
+teardown() { rm -rf "@TMP"; }
+[ -n "@{TMP:-}" ] && rm -rf "@TMP"
+trap 'rm -rf "@TMP"' EXIT
+trap "rm -rf \"\@TMP\"" EXIT
+( cd / && /bin/rm -rf @TMP )
+EOF
+    [ "$n" -eq 22 ]
+}
+
+@test "rule 10 (env-dir delete): reads a continued command and CRLF, and names the first line" {
+    wipe_fixture "$BATS_TEST_TMPDIR/split.bats" 'true' 'rm -rf \' '    "@TMP"'
+    run bash "$LINT" --target "$BATS_TEST_TMPDIR/split.bats"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"split.bats:2: SHELL_LINT_ENV_DIR_DELETE"* ]]
+    wipe_fixture "$BATS_TEST_TMPDIR/crlf.bats" $'rm -rf "@TMP"\r'
+    run bash "$LINT" --target "$BATS_TEST_TMPDIR/crlf.bats"
+    [ "$status" -eq 1 ]
+}
+
+@test "rule 10 (env-dir delete): does NOT fire on own names, named paths below, plain rm or comments" {
+    wipe_fixture "$BATS_TEST_TMPDIR/good.bats" \
+        'rm -rf "@SANDBOX"' 'rm -rf "@{SANDBOX:-}"' 'rm -rf "@TMPD" "@MY_TMP" "@TMP_DIR"' \
+        'rm -rf "@BATS_TEST_TMPDIR/x"' 'rm -rf "@HOME/.cache/smatchet"' 'rm -rf "@TMP.d"' \
+        'rm -f "@TMP"' 'mkdir -p "@TMP"; rm -rf build' '  # rm -rf "@TMP"' \
+        'confirm -rf "@TMP"' 'rm -rf build && ls "@HOME"' \
+        'rm -rf "@{TMPDIR:-@{TMP:-/tmp}}/smatchet-x"' 'rm -rf ~/.cache/x' 'rm -rf build~'
+    run bash "$LINT" --target "$BATS_TEST_TMPDIR/good.bats"
+    echo "$output"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Passed: 1  Failed: 0"* ]]
+}
+
+@test "rule 10 (env-dir delete): default run covers bats suites and hooks, also without shellcheck" {
+    local tree="$BATS_TEST_TMPDIR/tree" file tool
+    mkdir -p "$tree/agents/scripts/core" "$BATS_TEST_TMPDIR/bin"
+    cp "$LINT" "$tree/agents/scripts/core/"
+    git init -q "$tree"
+    for tool in bash awk git find sort dirname; do ln -s "$(command -v "$tool")" "$BATS_TEST_TMPDIR/bin/$tool"; done
+    # Outside every root rules 1-9 read, tracked or not.
+    # The accented name is one git quotes by default; two hits in a file count once.
+    for file in tests/bats/a.bats scripts/git-hooks/pre-push tools/deep/b.sh tests/bats/café.bats; do
+        wipe_fixture "$tree/$file" 'rm -rf "@TMP"' 'rm -rf "@TMP"'
+    done
+    git -C "$tree" add tests
+    run bash "$tree/agents/scripts/core/test-shell-lint.sh"
+    echo "$output"
+    [ "$status" -eq 1 ]
+    for file in tests/bats/a.bats scripts/git-hooks/pre-push tools/deep/b.sh tests/bats/café.bats; do
+        [[ "$output" == *"$file:1: SHELL_LINT_ENV_DIR_DELETE"* ]]
+    done
+    [[ "$output" == *"Failed: 4"* ]]
+    PATH="$BATS_TEST_TMPDIR/bin" run bash "$tree/agents/scripts/core/test-shell-lint.sh"
+    echo "$output"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"shellcheck not on PATH"* ]]
+    [[ "$output" == *"Passed: 0  Failed: 4"* ]]
+}
+
+@test "rule 10 (env-dir delete): a tree git cannot list fails instead of passing empty" {
+    mkdir -p "$BATS_TEST_TMPDIR/plain/agents/scripts/core"
+    cp "$LINT" "$BATS_TEST_TMPDIR/plain/agents/scripts/core/"
+    GIT_CEILING_DIRECTORIES="$BATS_TEST_TMPDIR" run bash "$BATS_TEST_TMPDIR/plain/agents/scripts/core/test-shell-lint.sh"
+    [ "$status" -ne 0 ]
+}
+
 # ---------- known-good: all rules clean ----------
 
-@test "known-good fixture passes all 9 rules" {
+@test "known-good fixture passes all 10 rules" {
     run bash "$LINT" --target "$FIXTURE_DIR/known-good.sh"
     [ "$status" -eq 0 ]
     [[ "$output" == *"Passed: 1  Failed: 0"* ]]

@@ -9,6 +9,9 @@
 # no-op so the (B) merged-PR check makes no network call and cleanly exits 0.
 # ----------------------------------------------------------------------------
 
+# Empty until setup makes it: teardown also runs when setup skips or fails before that.
+SANDBOX=""
+
 setup() {
     # This suite's subject is host content (scripts/), the scripts it pairs with
     # are layer content (agents/). Once the layer is the host's agent-layer/
@@ -18,25 +21,25 @@ setup() {
     LAYER_ROOT="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
     REPO_ROOT="$(PC_ROOTS_ONLY=1 . "$LAYER_ROOT/scripts/dev/project-config.sh" >/dev/null 2>&1; printf '%s' "${PROJECT_ROOT:-$LAYER_ROOT}")"
     HOOK="$REPO_ROOT/scripts/git-hooks/pre-push"
-    TMP="$(mktemp -d)"
-    git -C "$TMP" init -q -b feature
-    git -C "$TMP" config user.email t@local
-    git -C "$TMP" config user.name t
-    ( cd "$TMP" && echo x > f && git add -A && git commit -qm x )
-    STUB="$TMP/stub"; mkdir -p "$STUB"
+    SANDBOX="$(mktemp -d)"
+    git -C "$SANDBOX" init -q -b feature
+    git -C "$SANDBOX" config user.email t@local
+    git -C "$SANDBOX" config user.name t
+    ( cd "$SANDBOX" && echo x > f && git add -A && git commit -qm x )
+    STUB="$SANDBOX/stub"; mkdir -p "$STUB"
     printf '#!/usr/bin/env bash\nexit 0\n' > "$STUB/gh"; chmod +x "$STUB/gh"
     SHA="1111111111111111111111111111111111111111"
     ZERO="0000000000000000000000000000000000000000"
 }
 
-teardown() { rm -rf "$TMP"; }
+teardown() { rm -rf "$SANDBOX"; }
 
 # run_push <refline> [env-assignment]
 # (E) is neutralised by default — the fixture repo's HEAD legitimately has no
 # review-verdict marker (stage-neutraliser discipline); the (E) tests below
 # re-enable it via a later `SMATCHET_SKIP_REVIEW_MARKER=0` (last env wins).
 run_push() {
-    printf '%s\n' "$1" | ( cd "$TMP" && env SMATCHET_SKIP_REVIEW_MARKER=1 ${2:-} PATH="$STUB:$PATH" bash "$HOOK" origin url )
+    printf '%s\n' "$1" | ( cd "$SANDBOX" && env SMATCHET_SKIP_REVIEW_MARKER=1 ${2:-} PATH="$STUB:$PATH" bash "$HOOK" origin url )
 }
 
 @test "push to develop is REFUSED" {
@@ -72,20 +75,20 @@ run_push() {
 }
 
 # ---- (C) UNLOCKED-CONTENDED-PUSH (Layer B of plan-lock enforcement) ----------
-# Stand up the shared lib inside $TMP, an origin/develop base, a changed file on
+# Stand up the shared lib inside $SANDBOX, an origin/develop base, a changed file on
 # the feature branch, and inject the lock table via LTC_ROWS_OVERRIDE.
 
 # $1 = lock branch for the row covering the changed file (feat/other = cross,
 #      feature = my own). Sets ROWS + advances HEAD with the changed file.
 planlock_fixture() {
-    mkdir -p "$TMP/agents/scripts/core"
+    mkdir -p "$SANDBOX/agents/scripts/core"
     for x in lock-table-cache.sh _lock-json.py session-registry-lib.sh locks-show.sh; do
-        cp "$LAYER_ROOT/agents/scripts/core/$x" "$TMP/agents/scripts/core/$x"
+        cp "$LAYER_ROOT/agents/scripts/core/$x" "$SANDBOX/agents/scripts/core/$x"
     done
-    git -C "$TMP" update-ref refs/remotes/origin/develop HEAD       # base = current commit
-    ( cd "$TMP" && mkdir -p Source/Core/src/Sync && echo y > Source/Core/src/Sync/Foo.cpp \
+    git -C "$SANDBOX" update-ref refs/remotes/origin/develop HEAD       # base = current commit
+    ( cd "$SANDBOX" && mkdir -p Source/Core/src/Sync && echo y > Source/Core/src/Sync/Foo.cpp \
         && git add -A && git commit -qm change )
-    ROWS="$TMP/rows"
+    ROWS="$SANDBOX/rows"
     # Dynamic "fresh" epoch (now) so the <14-day-cutoff cases never expire on
     # calendar time — a hardcoded date would flip stale and break these tests.
     printf '%s\t%s\totherslug\tSource/Core/src/Sync/Foo.cpp\n' "${1:-feat/other}" "$(date -u +%s)" > "$ROWS"
@@ -129,7 +132,7 @@ planlock_fixture() {
 
 @test "(C) fails open when merge-base can't resolve (no origin/develop)" {
     planlock_fixture feat/other
-    git -C "$TMP" update-ref -d refs/remotes/origin/develop
+    git -C "$SANDBOX" update-ref -d refs/remotes/origin/develop
     run run_push "refs/heads/feature $SHA refs/heads/feature $SHA" "LTC_ROWS_OVERRIDE=$ROWS"
     [ "$status" -eq 0 ]
 }
@@ -151,7 +154,7 @@ planlock_fixture() {
 # recorder's own selftest covers the stamping path.
 
 @test "(E) feature push with NO review-verdict marker is REFUSED" {
-    HEADSHA="$(git -C "$TMP" rev-parse HEAD)"
+    HEADSHA="$(git -C "$SANDBOX" rev-parse HEAD)"
     run run_push "refs/heads/feature $HEADSHA refs/heads/feature $SHA" "SMATCHET_SKIP_REVIEW_MARKER=0"
     [ "$status" -eq 1 ]
     [[ "$output" == *"no review-verdict marker"* ]]
@@ -159,8 +162,8 @@ planlock_fixture() {
 }
 
 @test "(E) feature push WITH a marker for the pushed sha is allowed" {
-    HEADSHA="$(git -C "$TMP" rev-parse HEAD)"
-    touch "$TMP/.git/review-verdict-$HEADSHA"
+    HEADSHA="$(git -C "$SANDBOX" rev-parse HEAD)"
+    touch "$SANDBOX/.git/review-verdict-$HEADSHA"
     run run_push "refs/heads/feature $HEADSHA refs/heads/feature $SHA" "SMATCHET_SKIP_REVIEW_MARKER=0"
     [ "$status" -eq 0 ]
 }
@@ -168,9 +171,9 @@ planlock_fixture() {
 @test "(E) a marker for an EARLIER commit does not cover a new tip" {
     # Stamp for the current HEAD, then advance — the new commit is exactly the
     # unreviewed-push hole the binding exists to close.
-    touch "$TMP/.git/review-verdict-$(git -C "$TMP" rev-parse HEAD)"
-    ( cd "$TMP" && echo z > f && git add -A && git commit -qm advance )
-    NEWSHA="$(git -C "$TMP" rev-parse HEAD)"
+    touch "$SANDBOX/.git/review-verdict-$(git -C "$SANDBOX" rev-parse HEAD)"
+    ( cd "$SANDBOX" && echo z > f && git add -A && git commit -qm advance )
+    NEWSHA="$(git -C "$SANDBOX" rev-parse HEAD)"
     run run_push "refs/heads/feature $NEWSHA refs/heads/feature $SHA" "SMATCHET_SKIP_REVIEW_MARKER=0"
     [ "$status" -eq 1 ]
     [[ "$output" == *"no review-verdict marker"* ]]
@@ -180,11 +183,11 @@ planlock_fixture() {
     # The first cut keyed on HEAD, so `git push origin side` from a marked
     # checkout slid through unreviewed (CodeRabbit on PR #2003). Per-record
     # judging must refuse and NAME the unmarked ref.
-    HEADSHA="$(git -C "$TMP" rev-parse HEAD)"
-    touch "$TMP/.git/review-verdict-$HEADSHA"
-    ( cd "$TMP" && git checkout -qb side && echo s > s && git add -A \
+    HEADSHA="$(git -C "$SANDBOX" rev-parse HEAD)"
+    touch "$SANDBOX/.git/review-verdict-$HEADSHA"
+    ( cd "$SANDBOX" && git checkout -qb side && echo s > s && git add -A \
         && git commit -qm side && git checkout -q feature )
-    SIDESHA="$(git -C "$TMP" rev-parse side)"
+    SIDESHA="$(git -C "$SANDBOX" rev-parse side)"
     run run_push "refs/heads/feature $HEADSHA refs/heads/feature $SHA
 refs/heads/side $SIDESHA refs/heads/side $ZERO" "SMATCHET_SKIP_REVIEW_MARKER=0"
     [ "$status" -eq 1 ]
@@ -219,10 +222,10 @@ refs/heads/side $SIDESHA refs/heads/side $ZERO" "SMATCHET_SKIP_REVIEW_MARKER=0"
 # macOS (CI) — review_ack_gate.bats carries the platform-independent sweep.
 
 @test "the p4 drift check runs even when its script is not executable" {
-    mkdir -p "$TMP/agents/scripts/project"
+    mkdir -p "$SANDBOX/agents/scripts/project"
     printf '#!/usr/bin/env bash\necho P4-CHECK-RAN >&2\nexit 2\n' \
-        > "$TMP/agents/scripts/project/p4-reconcile-check.sh"
-    chmod 644 "$TMP/agents/scripts/project/p4-reconcile-check.sh"
+        > "$SANDBOX/agents/scripts/project/p4-reconcile-check.sh"
+    chmod 644 "$SANDBOX/agents/scripts/project/p4-reconcile-check.sh"
     run run_push "refs/heads/feature $SHA refs/heads/feature $SHA"
     [ "$status" -eq 2 ]
     [[ "$output" == *"P4-CHECK-RAN"* ]]

@@ -42,13 +42,13 @@ if [ ! -x "$HOOK" ]; then
     exit 1
 fi
 
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+SANDBOX="$(mktemp -d)"
+trap 'rm -rf "$SANDBOX"' EXIT
 
 # Mock-gh helper: write a gh stub to a sandbox bin dir, prepend to PATH.
 make_gh_stub() {
     local state="$1"   # OPEN | MERGED | CLOSED | NONE
-    local stub_dir="$TMP/bin"
+    local stub_dir="$SANDBOX/bin"
     mkdir -p "$stub_dir"
     cat > "$stub_dir/gh" <<EOF
 #!/bin/bash
@@ -77,7 +77,7 @@ EOF
 # overridden via a custom git wrapper in PATH.
 make_git_stub() {
     local branch="$1"
-    local stub_dir="$TMP/git-bin"
+    local stub_dir="$SANDBOX/git-bin"
     mkdir -p "$stub_dir"
     # Find the real git so the wrapper can delegate non-rev-parse calls.
     local real_git
@@ -129,6 +129,9 @@ run_hook() {
     # Append a minimal real PATH so basic utils still resolve.
     sandbox_path="$sandbox_path:/usr/bin:/bin"
 
+    # AUTONOMY_GRANTS_LEDGER: the hook logs a skipped gate as an approval, and these
+    # pushes are not real ones, so the rows must not reach the project's ledger.
+    #
     # Isolate the merged-PR guard (the unit under test) from the hook's two
     # sibling pre-gh probes, both of which depend on environment state this
     # stripped `env -i` sandbox does not provide and which therefore mis-fire
@@ -150,7 +153,7 @@ run_hook() {
     #     legitimately has no marker during a test run. -> SKIP_REVIEW_MARKER.
     local out exit_code
     set +e
-    out=$(env -i \
+    out=$(env -i AUTONOMY_GRANTS_LEDGER="$SANDBOX/grants.jsonl" \
         PATH="$sandbox_path" \
         HOME="$HOME" \
         SMATCHET_ALLOW_DEVELOP_PUSH=1 \
