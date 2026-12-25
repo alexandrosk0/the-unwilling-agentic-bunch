@@ -2561,8 +2561,9 @@ STUB
     export MERGE_GATES_STUB_PR_DIFF="src/a.cpp" MERGE_GATES_PLANLOCK_NOTE_SECS=2
     export TMPDIR="$BATS_TEST_TMPDIR/note-tmp"
     mkdir "$TMPDIR"
-    # Decoding the file names runs after the look-up created its files.
-    printf '#!/usr/bin/env bash\nls -A "$TMPDIR" > "%s"\nsleep 60\n' "$BATS_TEST_TMPDIR/seen" > "$STUB_BIN_DIR/base64"
+    # Decoding the file names runs after the look-up created its files, and
+    # this one ignores the first signal.
+    printf '#!/usr/bin/env bash\nls -A "$TMPDIR" > "%s"\ntrap "" TERM\nsleep 60\n' "$BATS_TEST_TMPDIR/seen" > "$STUB_BIN_DIR/base64"
     chmod +x "$STUB_BIN_DIR/base64"
     run poll_merge_gates org repo 1
     [ "$status" -eq 0 ]
