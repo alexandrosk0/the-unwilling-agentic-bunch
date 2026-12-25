@@ -25,6 +25,9 @@
 # Requires: bash, bats, a working python interpreter (python3/python/py), git.
 # ----------------------------------------------------------------------------
 
+# Empty until setup makes it: teardown also runs when setup skips or fails before that.
+SANDBOX=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     export REPO_ROOT
@@ -36,12 +39,12 @@ setup() {
     done
     export PY
     [ -n "$PY" ] || skip "no working python interpreter"
-    TMP="$(mktemp -d)"
-    export TMP
+    SANDBOX="$(mktemp -d)"
+    export SANDBOX
 }
 
 teardown() {
-    [ -n "${TMP:-}" ] && rm -rf "$TMP"
+    [ -n "${SANDBOX:-}" ] && rm -rf "$SANDBOX"
     return 0
 }
 
@@ -97,12 +100,12 @@ print('ceiling', s.HELPER_MAX_TOKENS)
 # ---------- the three narrowings ----------
 
 @test "a copy-then-RENAME across 3 TUs IS reported" {
-    _mk_repo "$TMP/r"
-    _lower_helper "$TMP/r/Source/Core/src/A.cpp" ToLowerAscii
-    _lower_helper "$TMP/r/Source/Core/src/B.cpp" LowerAscii
-    _lower_helper "$TMP/r/Source/Core/src/C.cpp" AsciiLowerCopy
-    git -C "$TMP/r" add -A
-    run _list "$TMP/r"
+    _mk_repo "$SANDBOX/r"
+    _lower_helper "$SANDBOX/r/Source/Core/src/A.cpp" ToLowerAscii
+    _lower_helper "$SANDBOX/r/Source/Core/src/B.cpp" LowerAscii
+    _lower_helper "$SANDBOX/r/Source/Core/src/C.cpp" AsciiLowerCopy
+    git -C "$SANDBOX/r" add -A
+    run _list "$SANDBOX/r"
     [ "$status" -eq 0 ]
     [[ "$output" == *"ToLowerAscii"* ]]
     [[ "$output" == *"LowerAscii"* ]]
@@ -110,20 +113,20 @@ print('ceiling', s.HELPER_MAX_TOKENS)
 }
 
 @test "the same body in only 2 TUs is NOT reported (a pair is not a pattern)" {
-    _mk_repo "$TMP/r"
-    _lower_helper "$TMP/r/Source/Core/src/A.cpp" ToLowerAscii
-    _lower_helper "$TMP/r/Source/Core/src/B.cpp" LowerAscii
-    git -C "$TMP/r" add -A
-    run _list "$TMP/r"
+    _mk_repo "$SANDBOX/r"
+    _lower_helper "$SANDBOX/r/Source/Core/src/A.cpp" ToLowerAscii
+    _lower_helper "$SANDBOX/r/Source/Core/src/B.cpp" LowerAscii
+    git -C "$SANDBOX/r" add -A
+    run _list "$SANDBOX/r"
     [ "$status" -eq 0 ]
     [ -z "$output" ]
 }
 
 @test "a genuinely different body does NOT group with the std::tolower family" {
-    _mk_repo "$TMP/r"
-    _lower_helper "$TMP/r/Source/Core/src/A.cpp" ToLowerAscii
-    _lower_helper "$TMP/r/Source/Core/src/B.cpp" LowerAscii
-    cat > "$TMP/r/Source/Core/src/C.cpp" <<'EOF'
+    _mk_repo "$SANDBOX/r"
+    _lower_helper "$SANDBOX/r/Source/Core/src/A.cpp" ToLowerAscii
+    _lower_helper "$SANDBOX/r/Source/Core/src/B.cpp" LowerAscii
+    cat > "$SANDBOX/r/Source/Core/src/C.cpp" <<'EOF'
 #include <algorithm>
 #include <string>
 std::string BranchyLower(std::string s) {
@@ -132,31 +135,31 @@ std::string BranchyLower(std::string s) {
     return s;
 }
 EOF
-    git -C "$TMP/r" add -A
-    run _list "$TMP/r"
+    git -C "$SANDBOX/r" add -A
+    run _list "$SANDBOX/r"
     [ "$status" -eq 0 ]
     # Only 2 TUs share the std::tolower body once the branchy one is excluded -> no group at all.
     [ -z "$output" ]
 }
 
 @test "a body at or above dup_audit's floor is left to the DRY gate" {
-    _mk_repo "$TMP/r"
+    _mk_repo "$SANDBOX/r"
     local big
     big="$(printf 'Step(a); %.0s' $(seq 1 40))"
     for tu in A B C; do
         printf 'void Step(int);\nvoid Big%s(int a) { %s }\n' "$tu" "$big" \
-            > "$TMP/r/Source/Core/src/$tu.cpp"
+            > "$SANDBOX/r/Source/Core/src/$tu.cpp"
     done
-    git -C "$TMP/r" add -A
-    run _list "$TMP/r"
+    git -C "$SANDBOX/r" add -A
+    run _list "$SANDBOX/r"
     [ "$status" -eq 0 ]
     [[ "$output" != *"Big"* ]]
 }
 
 @test "an if-statement head is never extracted as a function definition" {
-    _mk_repo "$TMP/r"
+    _mk_repo "$SANDBOX/r"
     for tu in A B C; do
-        cat > "$TMP/r/Source/Core/src/$tu.cpp" <<'EOF'
+        cat > "$SANDBOX/r/Source/Core/src/$tu.cpp" <<'EOF'
 void Work(int);
 void Outer(bool ready, int a) {
     if (ready) {
@@ -165,8 +168,8 @@ void Outer(bool ready, int a) {
 }
 EOF
     done
-    git -C "$TMP/r" add -A
-    run _list "$TMP/r"
+    git -C "$SANDBOX/r" add -A
+    run _list "$SANDBOX/r"
     [ "$status" -eq 0 ]
     [[ "$output" != *"	if"* ]]
 }
@@ -174,38 +177,38 @@ EOF
 # ---------- baseline grandfathering ----------
 
 @test "--check WARNs on a new group and stops once it is baselined" {
-    _mk_repo "$TMP/r"
-    _lower_helper "$TMP/r/Source/Core/src/A.cpp" ToLowerAscii
-    _lower_helper "$TMP/r/Source/Core/src/B.cpp" LowerAscii
-    _lower_helper "$TMP/r/Source/Core/src/C.cpp" AsciiLowerCopy
-    git -C "$TMP/r" add -A
+    _mk_repo "$SANDBOX/r"
+    _lower_helper "$SANDBOX/r/Source/Core/src/A.cpp" ToLowerAscii
+    _lower_helper "$SANDBOX/r/Source/Core/src/B.cpp" LowerAscii
+    _lower_helper "$SANDBOX/r/Source/Core/src/C.cpp" AsciiLowerCopy
+    git -C "$SANDBOX/r" add -A
 
-    run bash -c "cd '$TMP/r' && '$PY' '$AUD' --check"
+    run bash -c "cd '$SANDBOX/r' && '$PY' '$AUD' --check"
     [ "$status" -eq 0 ]
     [[ "$output" == *"WARN"* ]]
 
-    mkdir -p "$TMP/r/docs/high-integrity"
-    (cd "$TMP/r" && "$PY" "$AUD" --baseline-md) > "$TMP/r/docs/high-integrity/small-helper-baseline.md"
-    run bash -c "cd '$TMP/r' && '$PY' '$AUD' --check"
+    mkdir -p "$SANDBOX/r/docs/high-integrity"
+    (cd "$SANDBOX/r" && "$PY" "$AUD" --baseline-md) > "$SANDBOX/r/docs/high-integrity/small-helper-baseline.md"
+    run bash -c "cd '$SANDBOX/r' && '$PY' '$AUD' --check"
     [ "$status" -eq 0 ]
     [[ "$output" != *"WARN"* ]]
     [[ "$output" == *"PASS"* ]]
 }
 
 @test "--check NOTEs a baselined group that is no longer duplicated (burn-down ratchet)" {
-    _mk_repo "$TMP/r"
-    mkdir -p "$TMP/r/docs/high-integrity"
-    _lower_helper "$TMP/r/Source/Core/src/A.cpp" ToLowerAscii
-    _lower_helper "$TMP/r/Source/Core/src/B.cpp" LowerAscii
-    _lower_helper "$TMP/r/Source/Core/src/C.cpp" AsciiLowerCopy
-    git -C "$TMP/r" add -A
-    (cd "$TMP/r" && "$PY" "$AUD" --baseline-md) > "$TMP/r/docs/high-integrity/small-helper-baseline.md"
+    _mk_repo "$SANDBOX/r"
+    mkdir -p "$SANDBOX/r/docs/high-integrity"
+    _lower_helper "$SANDBOX/r/Source/Core/src/A.cpp" ToLowerAscii
+    _lower_helper "$SANDBOX/r/Source/Core/src/B.cpp" LowerAscii
+    _lower_helper "$SANDBOX/r/Source/Core/src/C.cpp" AsciiLowerCopy
+    git -C "$SANDBOX/r" add -A
+    (cd "$SANDBOX/r" && "$PY" "$AUD" --baseline-md) > "$SANDBOX/r/docs/high-integrity/small-helper-baseline.md"
 
     # Migrate two of the three onto the survivor — the group drops below the spread floor.
-    printf '#include <string>\nstd::string LowerAscii(std::string);\n' > "$TMP/r/Source/Core/src/B.cpp"
-    printf '#include <string>\nstd::string AsciiLowerCopy(std::string);\n' > "$TMP/r/Source/Core/src/C.cpp"
-    git -C "$TMP/r" add -A
-    run bash -c "cd '$TMP/r' && '$PY' '$AUD' --check"
+    printf '#include <string>\nstd::string LowerAscii(std::string);\n' > "$SANDBOX/r/Source/Core/src/B.cpp"
+    printf '#include <string>\nstd::string AsciiLowerCopy(std::string);\n' > "$SANDBOX/r/Source/Core/src/C.cpp"
+    git -C "$SANDBOX/r" add -A
+    run bash -c "cd '$SANDBOX/r' && '$PY' '$AUD' --check"
     [ "$status" -eq 0 ]
     [[ "$output" == *"NOTE"* ]]
 }
@@ -213,11 +216,11 @@ EOF
 # ---------- fail-closed ----------
 
 @test "a tree with no first-party C++ is an infra error, not a silent pass" {
-    _mk_repo "$TMP/r"
-    rm -rf "$TMP/r/Source"
-    printf 'placeholder\n' > "$TMP/r/README.md"
-    git -C "$TMP/r" add -A
-    run bash -c "cd '$TMP/r' && '$PY' '$AUD' --check"
+    _mk_repo "$SANDBOX/r"
+    rm -rf "$SANDBOX/r/Source"
+    printf 'placeholder\n' > "$SANDBOX/r/README.md"
+    git -C "$SANDBOX/r" add -A
+    run bash -c "cd '$SANDBOX/r' && '$PY' '$AUD' --check"
     [ "$status" -eq 2 ]
     [[ "$output" == *"fail closed"* ]]
 }

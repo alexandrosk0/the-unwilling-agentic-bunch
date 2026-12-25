@@ -12,6 +12,10 @@
 # file (`<path>.md` + section sign + heading; the checker's module doc step 6).
 # ----------------------------------------------------------------------------
 
+# teardown deletes HOST and DECOY; without this it could be a directory the environment names.
+HOST=""
+DECOY=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     CHECKER_SRC="$REPO_ROOT/agents/scripts/core/test_doc_anchors.py"

@@ -15,9 +15,12 @@
 # Requires: bash, git, python, bats.
 # ----------------------------------------------------------------------------
 
+# Empty until setup makes it: teardown also runs when setup skips or fails before that.
+SANDBOX=""
+
 setup() {
-    TMP="$(mktemp -d)"
-    export TMP
+    SANDBOX="$(mktemp -d)"
+    export SANDBOX
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     # When this checkout is itself a submodule (the layer mounted in a host, which
     # is how the host's test-all.sh reaches this suite after the flip), rung 2 owns
@@ -25,14 +28,14 @@ setup() {
     # roots it accepts as its own) would read the host's. They run against a
     # standalone copy instead: the same script and config, outside any superproject.
     if [ -n "$(git -C "$REPO_ROOT" rev-parse --show-superproject-working-tree 2>/dev/null)" ]; then
-        mkdir -p "$TMP/solo/scripts/dev"
-        cp "$REPO_ROOT/scripts/dev/project-config.sh" "$TMP/solo/scripts/dev/"
-        cp "$REPO_ROOT/project.config.json" "$TMP/solo/"
+        mkdir -p "$SANDBOX/solo/scripts/dev"
+        cp "$REPO_ROOT/scripts/dev/project-config.sh" "$SANDBOX/solo/scripts/dev/"
+        cp "$REPO_ROOT/project.config.json" "$SANDBOX/solo/"
         if [ -f "$REPO_ROOT/project.config.schema.json" ]; then
-            cp "$REPO_ROOT/project.config.schema.json" "$TMP/solo/"
+            cp "$REPO_ROOT/project.config.schema.json" "$SANDBOX/solo/"
         fi
-        git -C "$TMP/solo" init -q
-        REPO_ROOT="$(cd "$TMP/solo" && pwd)"
+        git -C "$SANDBOX/solo" init -q
+        REPO_ROOT="$(cd "$SANDBOX/solo" && pwd)"
     fi
     export REPO_ROOT
     export CONFIG_SH="$REPO_ROOT/scripts/dev/project-config.sh"
@@ -51,7 +54,7 @@ setup() {
 }
 
 teardown() {
-    [ -n "${TMP:-}" ] && rm -rf "$TMP"
+    [ -n "${SANDBOX:-}" ] && rm -rf "$SANDBOX"
 }
 
 # Value of one exported root, as printed by a direct (non-sourced) run.
@@ -94,29 +97,29 @@ make_config_dir() {
 }
 
 @test "rung 1: SMATCHET_PROJECT_CONFIG as a directory moves PROJECT_ROOT only" {
-    make_config_dir "$TMP/host"
+    make_config_dir "$SANDBOX/host"
     local project layer
-    project="$(root_of PC_PROJECT_ROOT env SMATCHET_PROJECT_CONFIG="$TMP/host")"
-    layer="$(root_of PC_AGENT_LAYER_ROOT env SMATCHET_PROJECT_CONFIG="$TMP/host")"
-    [ "$(cd "$project" && pwd)" = "$(cd "$TMP/host" && pwd)" ]
+    project="$(root_of PC_PROJECT_ROOT env SMATCHET_PROJECT_CONFIG="$SANDBOX/host")"
+    layer="$(root_of PC_AGENT_LAYER_ROOT env SMATCHET_PROJECT_CONFIG="$SANDBOX/host")"
+    [ "$(cd "$project" && pwd)" = "$(cd "$SANDBOX/host" && pwd)" ]
     # The layer root follows the SCRIPT, never the config — that separation is
     # the whole point of the pair.
     [ "$(cd "$layer" && pwd)" = "$(cd "$REPO_ROOT" && pwd)" ]
 }
 
 @test "rung 1: SMATCHET_PROJECT_CONFIG as a file resolves to that file's directory" {
-    make_config_dir "$TMP/host"
+    make_config_dir "$SANDBOX/host"
     local project
-    project="$(root_of PC_PROJECT_ROOT env SMATCHET_PROJECT_CONFIG="$TMP/host/project.config.json")"
-    [ "$(cd "$project" && pwd)" = "$(cd "$TMP/host" && pwd)" ]
+    project="$(root_of PC_PROJECT_ROOT env SMATCHET_PROJECT_CONFIG="$SANDBOX/host/project.config.json")"
+    [ "$(cd "$project" && pwd)" = "$(cd "$SANDBOX/host" && pwd)" ]
 }
 
 @test "rung 0: PC_CONFIG_FILE outranks SMATCHET_PROJECT_CONFIG" {
-    make_config_dir "$TMP/host"
+    make_config_dir "$SANDBOX/host"
     local project
     project="$(root_of PC_PROJECT_ROOT env \
         PC_CONFIG_FILE="$REPO_ROOT/project.config.json" \
-        SMATCHET_PROJECT_CONFIG="$TMP/host")"
+        SMATCHET_PROJECT_CONFIG="$SANDBOX/host")"
     [ "$(cd "$project" && pwd)" = "$(cd "$REPO_ROOT" && pwd)" ]
 }
 
@@ -129,7 +132,7 @@ make_config_dir() {
 @test "rung 2: a copy inside a submodule resolves the superproject's config" {
     # Build a throwaway superproject whose submodule carries this script at the
     # same relative path, then run the submodule's copy from inside it.
-    local layer="$TMP/layer" super="$TMP/super"
+    local layer="$SANDBOX/layer" super="$SANDBOX/super"
     mkdir -p "$layer/scripts/dev"
     cp "$CONFIG_SH" "$layer/scripts/dev/project-config.sh"
     # The layer standalone-resolves against its own root, so give it a config too;
@@ -162,7 +165,7 @@ make_config_dir() {
     [ -z "$output" ]
     # The host's agent-layer/ mount is the flip's CI value for the host's own
     # scripts: a host copy of this file takes it, silently.
-    local host="$TMP/mount-host"
+    local host="$SANDBOX/mount-host"
     make_config_dir "$host"
     mkdir -p "$host/scripts/dev" "$host/agent-layer"
     cp "$CONFIG_SH" "$host/scripts/dev/project-config.sh"
@@ -172,17 +175,17 @@ make_config_dir() {
     [[ "$output" == *"PC_AGENT_LAYER_ROOT=$(cd "$host/agent-layer" && pwd)"* ]]
     # Another tree is taken only on the explicit override (a test fixture).
     local project layer
-    project="$(root_of PC_PROJECT_ROOT env SMATCHET_PROJECT_ROOT_OVERRIDE=1 PROJECT_ROOT="$TMP")"
-    [ "$project" = "$TMP" ]
-    layer="$(root_of PC_AGENT_LAYER_ROOT env SMATCHET_PROJECT_ROOT_OVERRIDE=1 AGENT_LAYER_ROOT="$TMP")"
-    [ "$layer" = "$TMP" ]
+    project="$(root_of PC_PROJECT_ROOT env SMATCHET_PROJECT_ROOT_OVERRIDE=1 PROJECT_ROOT="$SANDBOX")"
+    [ "$project" = "$SANDBOX" ]
+    layer="$(root_of PC_AGENT_LAYER_ROOT env SMATCHET_PROJECT_ROOT_OVERRIDE=1 AGENT_LAYER_ROOT="$SANDBOX")"
+    [ "$layer" = "$SANDBOX" ]
 }
 
 @test "caller-set roots naming another tree are ignored, with a warning" {
     # The bare name is common, and a stale export from a sibling checkout (which
     # has a project.config.json of its own) carries BOTH roots — honouring either
     # half alone would split the pair.
-    local sibling="$TMP/sibling" host
+    local sibling="$SANDBOX/sibling" host
     host="$(cd "$REPO_ROOT" && pwd)"   # pwd spelling: git-bash prints C:/ for rev-parse, /c/ for pwd
     mkdir -p "$sibling"
     printf '{}\n' > "$sibling/project.config.json"
@@ -200,7 +203,7 @@ make_config_dir() {
 @test "row 12: the host's copy takes a populated agent-layer/ mount as its layer" {
     # Post-flip layout: the host carries the mirrored project-config.sh, and the layer
     # is mounted at agent-layer/ with its own copy. No root variables (a hook, a shell).
-    local host="$TMP/flip-host"
+    local host="$SANDBOX/flip-host"
     make_config_dir "$host"
     mkdir -p "$host/scripts/dev" "$host/agent-layer/scripts/dev"
     cp "$CONFIG_SH" "$host/scripts/dev/project-config.sh"
@@ -220,15 +223,15 @@ make_config_dir() {
     # A config missing a required key next to a schema that demands it must trip
     # the no-deps required-key gate (exit 2). If the schema were still read from
     # the script's root the pairing would be wrong and this would pass silently.
-    mkdir -p "$TMP/host"
-    printf '{"project": {"name": "x"}}\n' >"$TMP/host/project.config.json"
-    printf '{"required": ["project", "vcs"]}\n' >"$TMP/host/project.config.schema.json"
+    mkdir -p "$SANDBOX/host"
+    printf '{"project": {"name": "x"}}\n' >"$SANDBOX/host/project.config.json"
+    printf '{"required": ["project", "vcs"]}\n' >"$SANDBOX/host/project.config.schema.json"
     #
     # The gate's own exit 2 does not reach the caller: the `|| { ... exit 1; }`
     # guard around the python capture rewrites every failure to 1. That is
     # pre-existing behaviour and not this suite's subject, so assert on the
     # message, which is what proves the right schema was read.
-    run env SMATCHET_PROJECT_CONFIG="$TMP/host" bash "$CONFIG_SH"
+    run env SMATCHET_PROJECT_CONFIG="$SANDBOX/host" bash "$CONFIG_SH"
     [ "$status" -ne 0 ]
     [[ "$output" == *"missing required key"* ]]
 }
@@ -236,13 +239,13 @@ make_config_dir() {
 @test "relative caller-set roots are made absolute" {
     # CI sets the pair relative to the workspace (`PROJECT_ROOT: .`); a consumer
     # that cds into one root and reads the other must still name the right tree.
-    mkdir -p "$TMP/ws/agent-layer"
+    mkdir -p "$SANDBOX/ws/agent-layer"
     local project layer
-    # $TMP/ws is not this copy's host, so the pair needs the override.
-    project="$(cd "$TMP/ws" && root_of PC_PROJECT_ROOT env SMATCHET_PROJECT_ROOT_OVERRIDE=1 PROJECT_ROOT=. AGENT_LAYER_ROOT=agent-layer)"
-    layer="$(cd "$TMP/ws" && root_of PC_AGENT_LAYER_ROOT env SMATCHET_PROJECT_ROOT_OVERRIDE=1 PROJECT_ROOT=. AGENT_LAYER_ROOT=agent-layer)"
-    [ "$project" = "$(cd "$TMP/ws" && pwd)" ]
-    [ "$layer" = "$(cd "$TMP/ws/agent-layer" && pwd)" ]
+    # $SANDBOX/ws is not this copy's host, so the pair needs the override.
+    project="$(cd "$SANDBOX/ws" && root_of PC_PROJECT_ROOT env SMATCHET_PROJECT_ROOT_OVERRIDE=1 PROJECT_ROOT=. AGENT_LAYER_ROOT=agent-layer)"
+    layer="$(cd "$SANDBOX/ws" && root_of PC_AGENT_LAYER_ROOT env SMATCHET_PROJECT_ROOT_OVERRIDE=1 PROJECT_ROOT=. AGENT_LAYER_ROOT=agent-layer)"
+    [ "$project" = "$(cd "$SANDBOX/ws" && pwd)" ]
+    [ "$layer" = "$(cd "$SANDBOX/ws/agent-layer" && pwd)" ]
 }
 
 @test "roots-only: sourcing exports the pair without loading the config" {
@@ -268,14 +271,14 @@ make_config_dir() {
 @test "roots-only: needs no config file and follows the same rungs" {
     # Rung 0 names a config that does not exist: a full load fails (tested above),
     # roots-only still resolves PROJECT_ROOT to that file's directory.
-    mkdir -p "$TMP/host"
+    mkdir -p "$SANDBOX/host"
     local project
-    project="$(root_of PC_PROJECT_ROOT env PC_ROOTS_ONLY=1 PC_CONFIG_FILE="$TMP/host/project.config.json")"
-    [ "$project" = "$(cd "$TMP/host" && pwd)" ]
+    project="$(root_of PC_PROJECT_ROOT env PC_ROOTS_ONLY=1 PC_CONFIG_FILE="$SANDBOX/host/project.config.json")"
+    [ "$project" = "$(cd "$SANDBOX/host" && pwd)" ]
 }
 
 @test "roots-only: a copy inside a submodule resolves the superproject" {
-    local layer="$TMP/layer" super="$TMP/super"
+    local layer="$SANDBOX/layer" super="$SANDBOX/super"
     mkdir -p "$layer/scripts/dev"
     cp "$CONFIG_SH" "$layer/scripts/dev/project-config.sh"
     make_config_dir "$layer"

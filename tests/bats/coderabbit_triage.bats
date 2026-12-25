@@ -15,6 +15,9 @@
 # 49 on `-c ''`), bats, git.
 # ----------------------------------------------------------------------------
 
+# teardown deletes WORK; without this it could be a directory the environment names.
+WORK=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     export REPO_ROOT

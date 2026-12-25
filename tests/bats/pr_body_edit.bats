@@ -17,6 +17,9 @@
 # Requires: bash, git, python3, bats.
 # ----------------------------------------------------------------------------
 
+# Empty until setup makes it: teardown also runs when setup skips or fails before that.
+SANDBOX=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     export RRV="$REPO_ROOT/agents/scripts/core/record-review-verdict.sh"
@@ -24,13 +27,13 @@ setup() {
     export CHECKER="$REPO_ROOT/agents/scripts/core/check-pr-intent.sh"
     unset SMATCHET_SKIP_REVIEW_GATE
 
-    TMP="$(mktemp -d)"
-    export TMP
-    export WORK="$TMP/work"
-    export STUB_BIN="$TMP/bin"
-    export GH_BODY="$TMP/body.md"
-    export GH_PATCHED="$TMP/patched.json"
-    export GH_CALLS="$TMP/gh.calls"
+    SANDBOX="$(mktemp -d)"
+    export SANDBOX
+    export WORK="$SANDBOX/work"
+    export STUB_BIN="$SANDBOX/bin"
+    export GH_BODY="$SANDBOX/body.md"
+    export GH_PATCHED="$SANDBOX/patched.json"
+    export GH_CALLS="$SANDBOX/gh.calls"
     export REPO="test/repo"
     mkdir -p "$STUB_BIN"
 
@@ -71,7 +74,7 @@ STUB
 }
 
 teardown() {
-    rm -rf "${TMP:-}"
+    rm -rf "${SANDBOX:-}"
 }
 
 # rrv <args…> — record-review-verdict from the throwaway repo, gh stub first.
@@ -113,8 +116,8 @@ patched_body() {
     # The placeholder inside the comment is left alone ...
     [[ "$output" == *$'\n''adversarial-code-review: N findings, <disposition> (head=<sha>)'$'\n''-->'* ]]
     # ... and the appended line satisfies the real Intent checker for this head.
-    printf '%s' "$output" > "$TMP/new.md"
-    run env PR_HEAD_SHA="$(git -C "$WORK" rev-parse HEAD)" bash "$CHECKER" "$TMP/new.md"
+    printf '%s' "$output" > "$SANDBOX/new.md"
+    run env PR_HEAD_SHA="$(git -C "$WORK" rev-parse HEAD)" bash "$CHECKER" "$SANDBOX/new.md"
     [ "$status" -eq 0 ]
     [[ "$output" == *"head-bound"* ]]
 }
@@ -158,8 +161,8 @@ patched_body() {
 
 @test "pr-body-edit.sh refuses a rewrite that drops a bare lock-slug line" {
     printf '## Intent\n\nShip it.\n\nlock-slug: keep-me\n' > "$GH_BODY"
-    printf '## Intent\n\nShip it, rewritten.\n' > "$TMP/new.md"
-    run bash -c 'PATH="$STUB_BIN:$PATH" bash "$PBE" 42 "$1"' _ "$TMP/new.md"
+    printf '## Intent\n\nShip it, rewritten.\n' > "$SANDBOX/new.md"
+    run bash -c 'PATH="$STUB_BIN:$PATH" bash "$PBE" 42 "$1"' _ "$SANDBOX/new.md"
     [ "$status" -eq 1 ]
     [[ "$output" == *"REFUSED"* ]]
     [[ "$output" == *"lock-slug: keep-me"* ]]
@@ -168,8 +171,8 @@ patched_body() {
 
 @test "pr-body-edit.sh refuses a rewrite that comments out a bare holds-lock line" {
     printf 'holds-lock: shared-lock\n' > "$GH_BODY"
-    printf '<!-- holds-lock: shared-lock -->\n' > "$TMP/new.md"
-    run bash -c 'PATH="$STUB_BIN:$PATH" bash "$PBE" 42 "$1"' _ "$TMP/new.md"
+    printf '<!-- holds-lock: shared-lock -->\n' > "$SANDBOX/new.md"
+    run bash -c 'PATH="$STUB_BIN:$PATH" bash "$PBE" 42 "$1"' _ "$SANDBOX/new.md"
     [ "$status" -eq 1 ]
     [[ "$output" == *"holds-lock: shared-lock"* ]]
     [ ! -e "$GH_PATCHED" ]
@@ -177,8 +180,8 @@ patched_body() {
 
 @test "pr-body-edit.sh writes a rewrite that keeps its markers (template placeholders may go)" {
     printf '## Intent\n\nlock-slug: keep-me\n<!-- lock-slug: your-slug-here -->\n' > "$GH_BODY"
-    printf '## Intent\n\nNew text.\n\nlock-slug: keep-me\n' > "$TMP/new.md"
-    run bash -c 'PATH="$STUB_BIN:$PATH" bash "$PBE" 42 "$1"' _ "$TMP/new.md"
+    printf '## Intent\n\nNew text.\n\nlock-slug: keep-me\n' > "$SANDBOX/new.md"
+    run bash -c 'PATH="$STUB_BIN:$PATH" bash "$PBE" 42 "$1"' _ "$SANDBOX/new.md"
     [ "$status" -eq 0 ]
     run patched_body
     [[ "$output" == *'New text.'* ]]
@@ -197,18 +200,18 @@ patched_body() {
     # Re-sync the patched body (gh prints it + one newline): nothing may grow.
     { patched_body; printf '\n'; } > "$GH_BODY"
     rm -f "$GH_BODY.gets"
-    python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["body"]))' "$GH_PATCHED" > "$TMP/len1"
+    python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["body"]))' "$GH_PATCHED" > "$SANDBOX/len1"
     rrv "0 findings" HEAD --sync-pr 42
     [ "$status" -eq 0 ]
-    python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["body"]))' "$GH_PATCHED" > "$TMP/len2"
-    [ "$(cat "$TMP/len1")" = "$(cat "$TMP/len2")" ]
+    python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["body"]))' "$GH_PATCHED" > "$SANDBOX/len2"
+    [ "$(cat "$SANDBOX/len1")" = "$(cat "$SANDBOX/len2")" ]
 }
 
 @test "pr-body-edit.sh refuses to overwrite a body edited since it was read (exit 3, no PATCH)" {
     printf '## Intent\n\nOriginal.\n' > "$GH_BODY"
     printf '## Intent\n\nSomeone else edited this.\n' > "$GH_BODY.2"
-    printf '## Intent\n\nMy rewrite.\n' > "$TMP/new.md"
-    run bash -c 'PATH="$STUB_BIN:$PATH" bash "$PBE" 42 "$1"' _ "$TMP/new.md"
+    printf '## Intent\n\nMy rewrite.\n' > "$SANDBOX/new.md"
+    run bash -c 'PATH="$STUB_BIN:$PATH" bash "$PBE" 42 "$1"' _ "$SANDBOX/new.md"
     [ "$status" -eq 3 ]
     [[ "$output" == *"changed since it was read"* ]]
     [ ! -e "$GH_PATCHED" ]
@@ -218,10 +221,10 @@ patched_body() {
     # The caller read "Original." and derived its rewrite from it; the body was
     # edited before the CLI ran, so every GET the CLI makes sees the edit. Only a
     # comparison against the caller's own base can catch that.
-    printf '## Intent\n\nOriginal.' > "$TMP/base.md"
+    printf '## Intent\n\nOriginal.' > "$SANDBOX/base.md"
     printf '## Intent\n\nSomeone else edited this.\n' > "$GH_BODY"
-    printf '## Intent\n\nMy rewrite.\n' > "$TMP/new.md"
-    run bash -c 'PATH="$STUB_BIN:$PATH" bash "$PBE" --base "$1" 42 "$2"' _ "$TMP/base.md" "$TMP/new.md"
+    printf '## Intent\n\nMy rewrite.\n' > "$SANDBOX/new.md"
+    run bash -c 'PATH="$STUB_BIN:$PATH" bash "$PBE" --base "$1" 42 "$2"' _ "$SANDBOX/base.md" "$SANDBOX/new.md"
     [ "$status" -eq 3 ]
     [[ "$output" == *"changed since it was read"* ]]
     [ ! -e "$GH_PATCHED" ]
@@ -230,10 +233,10 @@ patched_body() {
 @test "pr-body-edit.sh --base= writes when the live body still equals the base" {
     # Saved the way `gh pr view --json body --jq .body > base.md` saves it: with
     # the one trailing newline gh appends, which does not count as an edit.
-    printf '## Intent\n\nOriginal.\n\nlock-slug: keep-me\n' > "$TMP/base.md"
+    printf '## Intent\n\nOriginal.\n\nlock-slug: keep-me\n' > "$SANDBOX/base.md"
     printf '## Intent\n\nOriginal.\n\nlock-slug: keep-me\n' > "$GH_BODY"
-    printf '## Intent\n\nMy rewrite.\n\nlock-slug: keep-me\n' > "$TMP/new.md"
-    run bash -c 'PATH="$STUB_BIN:$PATH" bash "$PBE" --base="$1" 42 "$2"' _ "$TMP/base.md" "$TMP/new.md"
+    printf '## Intent\n\nMy rewrite.\n\nlock-slug: keep-me\n' > "$SANDBOX/new.md"
+    run bash -c 'PATH="$STUB_BIN:$PATH" bash "$PBE" --base="$1" 42 "$2"' _ "$SANDBOX/base.md" "$SANDBOX/new.md"
     [ "$status" -eq 0 ]
     [[ "$output" != *"no --base"* ]]
     run patched_body
@@ -242,12 +245,12 @@ patched_body() {
 
 @test "pr-body-edit.sh without --base says what it cannot detect; a missing base file is a usage error" {
     printf '## Intent\n\nOriginal.\n' > "$GH_BODY"
-    printf '## Intent\n\nMy rewrite.\n' > "$TMP/new.md"
-    run bash -c 'PATH="$STUB_BIN:$PATH" bash "$PBE" 42 "$1"' _ "$TMP/new.md"
+    printf '## Intent\n\nMy rewrite.\n' > "$SANDBOX/new.md"
+    run bash -c 'PATH="$STUB_BIN:$PATH" bash "$PBE" 42 "$1"' _ "$SANDBOX/new.md"
     [ "$status" -eq 0 ]
     [[ "$output" == *"no --base"* ]]
     rm -f "$GH_PATCHED"
-    run bash -c 'PATH="$STUB_BIN:$PATH" bash "$PBE" --base "$1" 42 "$2"' _ "$TMP/absent.md" "$TMP/new.md"
+    run bash -c 'PATH="$STUB_BIN:$PATH" bash "$PBE" --base "$1" 42 "$2"' _ "$SANDBOX/absent.md" "$SANDBOX/new.md"
     [ "$status" -eq 2 ]
     [ ! -e "$GH_PATCHED" ]
 }
@@ -279,8 +282,8 @@ patched_body() {
 }
 
 @test "pbe_upsert_line keeps CRLF line endings" {
-    printf 'a\r\nadversarial-code-review: old (head=000000000000)\r\nb\r\n' > "$TMP/in.md"
-    run bash -c '. "$PBE" && pbe_upsert_line "^adversarial-code-review:" "adversarial-code-review: new" "$1" "$2"' _ "$TMP/in.md" "$TMP/out.md"
+    printf 'a\r\nadversarial-code-review: old (head=000000000000)\r\nb\r\n' > "$SANDBOX/in.md"
+    run bash -c '. "$PBE" && pbe_upsert_line "^adversarial-code-review:" "adversarial-code-review: new" "$1" "$2"' _ "$SANDBOX/in.md" "$SANDBOX/out.md"
     [ "$status" -eq 0 ]
-    [ "$(cat "$TMP/out.md")" = "$(printf 'a\r\nadversarial-code-review: new\r\nb\r')" ]
+    [ "$(cat "$SANDBOX/out.md")" = "$(printf 'a\r\nadversarial-code-review: new\r\nb\r')" ]
 }

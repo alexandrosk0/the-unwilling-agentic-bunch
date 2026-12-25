@@ -16,6 +16,9 @@
 #
 # Requires: bash, git, python(3), bats.
 
+# teardown deletes SANDBOX; without this it could be a directory the environment names.
+SANDBOX=""
+
 setup() {
     # Cleared before any skip: bats runs teardown after a setup-time skip, and an
     # inherited SANDBOX must never reach its rm -rf.

@@ -2,7 +2,7 @@ name: Shell lint
 
 # Shell-script gates over the layer's own scripts: test-lint-bash.sh (the
 # shellcheck fail-set SC2086 / SC2046 / SC2155) and test-shell-lint.sh (the
-# nine-rule self-review lint — dependency preflight, curl --fail, sha256-pinned
+# ten-rule self-review lint — dependency preflight, curl --fail, sha256-pinned
 # downloads, --flag/--flag=value parity, SIGPIPE guards, NUL bytes, the python
 # resolver).
 #
@@ -50,5 +50,5 @@ jobs:
       - name: test-lint-bash — shellcheck fail-set (SC2086 / SC2046 / SC2155)
         run: bash agents/scripts/core/test-lint-bash.sh
 
-      - name: test-shell-lint — nine-rule self-review gate
+      - name: test-shell-lint — ten-rule self-review gate
         run: bash agents/scripts/core/test-shell-lint.sh

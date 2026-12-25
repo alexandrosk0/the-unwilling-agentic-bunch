@@ -1,6 +1,6 @@
 # Shell-script self-review checklist
 
-Five rules every `scripts/dev/*.sh` ships through, enforced by `agents/scripts/core/test-shell-lint.sh` (auto-runs via `scripts/dev/test-all.sh` at the pre-push gate). Each rule closes a real CodeRabbit finding class from session 2026-05-28. Plan: [`../plans/shipped/shell-script-self-review-lint.md`](../plans/shipped/shell-script-self-review-lint.md).
+The rules every `scripts/dev/*.sh` ships through. The five below and rule 10 are the ones to keep in mind while writing; the script header documents all ten. Enforced by `agents/scripts/core/test-shell-lint.sh` (auto-runs via `scripts/dev/test-all.sh` at the pre-push gate). Rules 1 to 5 each close a real CodeRabbit finding class from session 2026-05-28. Plan: [`../plans/shipped/shell-script-self-review-lint.md`](../plans/shipped/shell-script-self-review-lint.md).
 
 Bypass: `SMATCHET_SKIP_SHELL_LINT=1` (logged; emergency-only).
 
@@ -135,6 +135,29 @@ case "$1" in
         shift ;;
 esac
 ```
+
+---
+
+## 10. Never delete `TMP`, `TEMP`, `TMPDIR`, `BATS_TMPDIR` or `HOME` recursively (rule id `SHELL_LINT_ENV_DIR_DELETE`)
+
+The environment sets these names (Windows always sets `TMP`). A script that reuses one for its own directory deletes the machine's directory whenever it stops before its own `mktemp`. In bats, `teardown` runs even when `setup` skips.
+
+**Why**: on 2026-12-25 a suite skipped for a missing PyYAML before its `mktemp`, and its `teardown` wiped `/tmp`.
+
+**Bad**:
+```bash
+setup() { command -v python3 >/dev/null || skip "no python"; TMP="$(mktemp -d)"; }
+teardown() { rm -rf "$TMP"; }
+```
+
+**Good**:
+```bash
+SANDBOX=""
+setup() { command -v python3 >/dev/null || skip "no python"; SANDBOX="$(mktemp -d)"; }
+teardown() { rm -rf "$SANDBOX"; }
+```
+
+`BATS_TEST_TMPDIR` needs no cleanup at all. The rule reads every `*.sh`, `*.bash` and `*.bats` of the tree and the git hooks, runs without shellcheck too, and has no exemption: another name always works. It does not see a delete through a second variable, a function argument, `find -delete`, or a `cd` into the directory followed by `rm -rf ./*`. Any other name a suite deletes in `teardown` can be inherited too, so start each one empty at file level.
 
 ---
 
