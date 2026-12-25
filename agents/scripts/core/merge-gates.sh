@@ -413,8 +413,8 @@ _mg_planlock_red_cause() {
 #                         undetermined), so the list may be short
 #   ambiguous (<why>)   — the decision ran, but a gate line is ambiguous
 #   unknown             — the decision could not run (inputs unavailable)
-# With <since> (epoch seconds) only locks claimed or updated at or after it are
-# judged, and line 1 is just clean, collides or unknown: the question is what a
+# With <since> (epoch seconds) only locks claimed or updated at or after it, or
+# with no readable age, are judged, and line 1 is just clean, collides or unknown: the question is what a
 # GREEN run could not have seen (_mg_planlock_stale_green_note), so there is no
 # red whose cause matters.
 # Runs in a subshell: the gate script and the lock substrate set shell options
@@ -468,10 +468,13 @@ _mg_planlock_recheck_detail() {
         # shellcheck disable=SC2064  # expand now; this subshell's own EXIT
         trap "rm -f '$names' '$names.rows'" EXIT
         if [ -n "$since" ]; then
-            # Rows are branch, epoch, slug, path. An unreadable age is not newer.
+            # Rows are branch, epoch, slug, path. "?" stands for no epoch: `read`
+            # folds an empty tab-separated field and would shift the rest.
             ltc_lock_rows > "$names" 2>/dev/null \
-                && awk -F '\t' -v since="$since" '$2 ~ /^[0-9]+$/ && $2 + 0 >= since + 0' "$names" > "$names.rows" \
+                && awk -F '\t' -v since="$since" -v OFS='\t' '$2 == "" { $2 = "?" } $2 !~ /^[0-9]+$/ || $2 + 0 >= since + 0' "$names" > "$names.rows" \
                 || { printf 'unknown (lock table unreadable)\nunknown\n'; exit 0; }
+            # The usual case, answered without a walk over every changed file.
+            [ -s "$names.rows" ] || { printf 'clean\ncomplete\n'; exit 0; }
             export LTC_ROWS_OVERRIDE="$names.rows"
         fi
         undecodable=0
@@ -577,36 +580,57 @@ _mg_planlock_verdict_report() {
 # green "Plan-lock gate" judged the lock table of its own run. When another
 # branch has since claimed or updated a lock on a file this PR changes, print
 # one WARN naming the slug(s). It NEVER blocks (user decision, tooling
-# 2026-10-04 stale-plan-lock-red-overridden-instead-of-rerun, item 2) and
-# always returns 0. Silent when the head has no green Plan-lock gate. A lock
-# exactly as old as the run's start counts as newer: the gate reads the table
-# only after that.
+# 2026-10-04 stale-plan-lock-red-overridden-instead-of-rerun, item 2): it writes
+# only to stderr and always returns 0. Silent when the head has no green
+# Plan-lock gate.
+# The look-up (_mg_planlock_stale_green_text) runs in its own process under
+# `timeout`: the watcher kills a poll after 120 s, so a hanging lock fetch, or a
+# PR with very many files, would otherwise turn this note into a failed poll.
+_mg_planlock_stale_green_note() {
+    local secs="${MERGE_GATES_PLANLOCK_NOTE_SECS:-30}" text="" rc=0
+    case "$secs" in ''|*[!0-9]*|0*) secs=30 ;; esac
+    if ! command -v timeout >/dev/null 2>&1; then
+        text="could not check its green against newer plan-locks (no 'timeout' command to bound the look-up)"
+    else
+        # shellcheck disable=SC2016  # expanded by the inner bash
+        text="$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -oBatchMode=yes}" \
+            timeout -k 2 "$secs" bash -c '. "$1"; PC_PROJECT_ROOT="$2"; shift 2; _mg_planlock_stale_green_text "$@"' \
+            _ "$SCRIPT_DIR/merge-gates.sh" "${PC_PROJECT_ROOT:-${PROJECT_ROOT:-}}" "$@" 2>/dev/null </dev/null)" || rc=$?
+        [ "$rc" -eq 0 ] || text="could not check its green against newer plan-locks (no answer within ${secs} s, or the look-up failed)"
+    fi
+    [ -z "$text" ] || echo "WARN: Plan-lock gate: ${text}. Not blocking." >&2
+    return 0
+}
+
+# _mg_planlock_stale_green_text <same arguments> — the note's text on stdout, or
+# nothing when there is nothing to say. A lock exactly as old as the run's start
+# counts as newer: the gate reads the table only after that. So does one whose
+# age is unreadable.
 _MG_PLANLOCK_GREEN_JQ='.check_runs | sort_by(.started_at // "") | last
     | if . != null and .conclusion == "success" then (.started_at | fromdateiso8601) else empty end'
-_mg_planlock_stale_green_note() {
+_mg_planlock_stale_green_text() {
     local owner="$1" repo="$2" pr="$3" head_ref="$4" sha="$5" since detail slugs
-    local cannot="WARN: Plan-lock gate: could not check its green against plan-locks claimed after it ran"
+    local cannot="could not check its green against newer plan-locks"
     if ! since="$(gh api "repos/${owner}/${repo}/commits/${sha}/check-runs?check_name=Plan-lock%20gate" \
             --jq "$_MG_PLANLOCK_GREEN_JQ" 2>/dev/null)"; then
-        echo "$cannot (its run could not be read). Not blocking." >&2
+        printf '%s (its run could not be read)' "$cannot"
         return 0
     fi
     [ -n "$since" ] || return 0
-    case "$since" in *[!0-9]*) echo "$cannot (its start time is unreadable). Not blocking." >&2; return 0 ;; esac
+    case "$since" in *[!0-9]*) printf '%s (its start time is unreadable)' "$cannot"; return 0 ;; esac
     detail="$(_mg_planlock_recheck_detail "$owner" "$repo" "$pr" "$head_ref" "$sha" "$since")" || detail=unknown
     slugs="${detail#*$'\n'}"
-    case "${detail%%$'\n'*}" in
+    detail="${detail%%$'\n'*}"
+    case "$detail" in
         clean) return 0 ;;
         collides) case "$slugs" in
             "complete "*|"partial "*)
-                echo "WARN: Plan-lock gate: its green is older than plan-lock(s) ${slugs#* } — another branch claimed or updated them after the gate ran, and they cover files this PR changes. Not blocking. Ask the holder before you merge, or re-run the gate to have it judge them." >&2
+                printf '%s' "its green is older than plan-lock(s) ${slugs#* } — another branch claimed or updated them after the gate ran (or their age is unreadable), and they cover files this PR changes. Ask the holder before you merge, or re-run the gate to have it judge them"
                 return 0 ;;
             esac ;;
     esac
-    detail="${detail%%$'\n'*}"
     case "$detail" in unknown*) detail="${detail#unknown}" ;; *) detail=" (the lock table gave no clear answer)" ;; esac
-    echo "$cannot${detail}. Not blocking." >&2
-    return 0
+    printf '%s%s' "$cannot" "$detail"
 }
 
 # ----------------------------------------------------------------------------

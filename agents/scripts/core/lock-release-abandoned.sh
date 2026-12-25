@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # lock-release-abandoned.sh — delete another session's plan-lock without asking,
 # under the one rule that allows it (docs/agent-rules/autonomy-mode.md):
-#   - the lock's branch is gone: neither on the remote nor in this checkout, AND
+#   - the lock's branch is gone: on no remote configured here, not in this
+#     checkout and not checked out in one of its worktrees, AND
 #   - the lock is at least 14 days old, counted from its last claim or update.
 # Anything that cannot be checked keeps the lock: no readable age, no usable
-# branch name, no answer from the remote. The rule has no override. A lock it
+# branch name, no answer from any one of the remotes. The rule has no override. A lock it
 # keeps needs the user's OK (lock-release.sh).
 #
 # A lock is another session's claim, so every deletion is logged BEFORE it
@@ -33,7 +34,7 @@
 #   0 — deleted, already absent, or (--check) may be deleted
 #   1 — kept: the rule does not allow it, or the lock moved meanwhile
 #   2 — argument / environment error, or the row could not be written
-#   3 — the remote did not answer, or refused the delete
+#   3 — a remote did not answer, or the delete did not go through
 
 set -euo pipefail
 
@@ -60,25 +61,44 @@ HELPER="$SCRIPT_DIR/_lock-json.py"
 remote="${LOCK_REMOTE:-origin}"
 ref="refs/locks/${slug}"
 
+# No remote call may wait for a prompt, or for ever.
+export GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -oBatchMode=yes}"
+bounded() { if command -v timeout >/dev/null 2>&1; then timeout 60 "$@"; else "$@"; fi; }
+
 # rc 2 is git's own "no matching ref", the only answer that means absent.
 rc=0
-git ls-remote --exit-code "$remote" "$ref" >/dev/null 2>&1 || rc=$?
+listed="$(bounded git ls-remote --exit-code "$remote" "$ref" 2>/dev/null)" || rc=$?
 case "$rc" in
     0) ;;
     2) say "$ref is not on $remote; nothing to delete"; exit 0 ;;
     *) say "$remote did not answer for $ref; nothing was deleted"; exit 3 ;;
 esac
-if ! git fetch --quiet --no-tags "$remote" "$ref" 2>/dev/null \
-    || ! sha="$(git rev-parse --verify --quiet 'FETCH_HEAD^{commit}')"; then
-    say "could not fetch $ref from $remote; nothing was deleted"
+# The commit comes from the listing, not FETCH_HEAD, which any other fetch in
+# this checkout replaces. ls-remote matches name tails, so take the exact ref.
+sha="$(awk -v ref="$ref" '$2 == ref { print $1 }' <<< "$listed")"
+if [ -z "$sha" ]; then say "$ref is not on $remote; nothing to delete"; exit 0; fi
+if ! bounded git fetch --quiet --no-tags "$remote" "$ref" 2>/dev/null \
+    || ! git cat-file -e "${sha}^{commit}" 2>/dev/null; then
+    say "could not fetch $ref at $sha from $remote; nothing was deleted"
     exit 3
 fi
 claim="$(git cat-file blob "${sha}:claim.json" 2>/dev/null)" || claim=""
 
-# Age.
-latest="$(printf '%s' "$claim" | "$PY" "$HELPER" latest-ts 2>/dev/null)" || latest=""
-epoch="$(LATEST_TS="$latest" "$PY" "$HELPER" iso-to-epoch 2>/dev/null)" || epoch=""
-if [[ ! "$epoch" =~ ^[0-9]+$ ]]; then
+# Age: the later of claim and update. One that is set but unreadable, or has no
+# time zone, could be the later one, so it keeps the lock.
+latest=""
+epoch=0
+for field in started updated; do
+    ts="$(printf '%s' "$claim" | "$PY" "$HELPER" read-field "$field" 2>/dev/null)" || { latest=""; break; }
+    [ -n "$ts" ] || continue
+    at=""
+    if [[ "$ts" =~ T.*(Z|[+-][0-9]{2}:[0-9]{2})$ ]]; then
+        at="$(LATEST_TS="$ts" "$PY" "$HELPER" iso-to-epoch 2>/dev/null)" || at=""
+    fi
+    if [[ ! "$at" =~ ^[0-9]+$ ]]; then latest=""; break; fi
+    if [ "$at" -gt "$epoch" ]; then epoch="$at"; latest="$ts"; fi
+done
+if [ -z "$latest" ]; then
     say "kept: the age of '$slug' cannot be read from its claim"
     exit 1
 fi
@@ -88,23 +108,41 @@ if [ "$age" -lt $((MIN_AGE_DAYS * 86400)) ]; then
     exit 1
 fi
 
-# Branch. "detached" is what older claims recorded for a detached HEAD.
+# Branch. "detached" is what older claims recorded for a detached HEAD. A ref
+# path or a remote-tracking name is not a branch name: looked up as one it would
+# always read as gone.
+remotes="$(git remote)"
 branch="$(printf '%s' "$claim" | "$PY" "$HELPER" read-field branch 2>/dev/null)" || branch=""
 if [ -z "$branch" ] || [ "$branch" = detached ] || ! git check-ref-format "refs/heads/$branch" 2>/dev/null; then
+    usable=0
+else
+    usable=1
+    case "$branch" in HEAD|@|refs/*) usable=0 ;; esac
+    while IFS= read -r r; do
+        [ -z "$r" ] || [[ "$branch" != "$r"/* ]] || usable=0
+    done <<< "$remotes"
+fi
+if [ "$usable" -eq 0 ]; then
     say "kept: '$slug' names no usable branch ('$branch'), so it cannot be checked"
     exit 1
 fi
-if git show-ref --verify --quiet "refs/heads/$branch"; then
+# A worktree can hold a branch with no commit yet, which has no ref.
+trees="$(git worktree list --porcelain)" || { say "kept: the worktrees of this checkout could not be listed, so '$slug' cannot be checked"; exit 2; }
+if git show-ref --verify --quiet "refs/heads/$branch" || grep -Fxq "branch refs/heads/$branch" <<< "$trees"; then
     say "kept: the branch '$branch' of '$slug' still exists in this checkout"
     exit 1
 fi
-rc=0
-git ls-remote --exit-code "$remote" "refs/heads/$branch" >/dev/null 2>&1 || rc=$?
-case "$rc" in
-    2) ;;
-    0) say "kept: the branch '$branch' of '$slug' still exists on $remote"; exit 1 ;;
-    *) say "kept: $remote did not answer for the branch '$branch' of '$slug', so it cannot be checked"; exit 3 ;;
-esac
+# Every configured remote: a contributor's branch can live on a fork.
+while IFS= read -r r; do
+    [ -n "$r" ] || continue
+    rc=0
+    bounded git ls-remote --exit-code "$r" "refs/heads/$branch" >/dev/null 2>&1 || rc=$?
+    case "$rc" in
+        2) ;;
+        0) say "kept: the branch '$branch' of '$slug' still exists on $r"; exit 1 ;;
+        *) say "kept: $r did not answer for the branch '$branch' of '$slug', so it cannot be checked"; exit 3 ;;
+    esac
+done <<< "$(printf '%s\n%s\n' "$remote" "$remotes" | awk '!seen[$0]++')"
 
 age_days=$((age / 86400))
 say "'$slug' may be deleted: its branch '$branch' is gone and it was last active $latest, $age_days days ago"
@@ -136,8 +174,11 @@ say "logged to $ledger"
 
 rc=0
 LOCK_EXPECT_SHA="$sha" LOCK_REMOTE="$remote" bash "$SCRIPT_DIR/lock-release.sh" "$slug" || rc=$?
-if [ "$rc" -eq 3 ]; then
-    say "the delete did not go through. If the server refused it (HTTP 403), let GitHub Actions delete this exact lock:"
+# 1 = the lock moved. 2 = a refusal of its own (wrong repository), named by it.
+# Any other failure is the remote's; a dying git passes its own code through.
+if [ "$rc" -gt 2 ]; then
+    rc=3
+    say "the delete did not go through; the row above over-reports until it does. If the server refused it (HTTP 403), let GitHub Actions delete this exact lock:"
     echo "  gh workflow run lock-release-dispatch.yml -f slug=$slug -f expect_sha=$sha" >&2
 fi
 exit "$rc"

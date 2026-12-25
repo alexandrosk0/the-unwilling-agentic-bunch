@@ -101,6 +101,38 @@ abandoned() {
     no_row
 }
 
+@test "the branch exists on another configured remote (a fork): kept" {
+    git init --quiet --bare "$SANDBOX/fork.git"
+    git -C "$SANDBOX/seed" push --quiet "$SANDBOX/fork.git" HEAD:refs/heads/claude/forked
+    git -C "$CLONE" remote add fork "$SANDBOX/fork.git"
+    lock fork-lock claude/forked $((90 * DAY))
+    abandoned fork-lock
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"still exists on fork"* ]]
+    held fork-lock
+    no_row
+}
+
+@test "another configured remote does not answer: kept" {
+    git -C "$CLONE" remote add fork "$SANDBOX/nowhere.git"
+    lock fork-lock claude/gone $((90 * DAY))
+    abandoned fork-lock
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"fork did not answer"*"cannot be checked"* ]]
+    held fork-lock
+    no_row
+}
+
+@test "the branch is checked out in a worktree but has no commit yet: kept" {
+    git -C "$CLONE" checkout --quiet --orphan claude/unborn
+    lock unborn-lock claude/unborn $((90 * DAY))
+    abandoned unborn-lock
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"still exists"* ]]
+    held unborn-lock
+    no_row
+}
+
 @test "just under 14 days old: kept" {
     lock young-lock claude/gone $((14 * DAY - 600))
     abandoned young-lock
@@ -138,6 +170,18 @@ abandoned() {
     no_row
 }
 
+@test "one unreadable timestamp keeps the lock, whatever the other says" {
+    local v
+    for v in 12/24/2026 2026-12-01T00:00:00 7; do
+        put_lock mixed-lock "{\"slug\":\"mixed-lock\",\"branch\":\"claude/gone\",\"started\":\"$(iso $((60 * DAY)))\",\"updated\":\"$v\"}"
+        abandoned mixed-lock
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"age"* ]]
+        held mixed-lock
+    done
+    no_row
+}
+
 @test "a claim that is not JSON: kept" {
     put_lock broken-lock 'not json'
     abandoned broken-lock
@@ -148,7 +192,7 @@ abandoned() {
 
 @test "a missing, detached or malformed branch name cannot be checked: kept" {
     local b
-    for b in "" detached "bad..name" "ends/" "claude/*"; do
+    for b in "" detached "bad..name" "ends/" "claude/*" HEAD @ refs/heads/develop origin/develop; do
         lock odd-lock "$b" $((90 * DAY))
         abandoned odd-lock
         [ "$status" -eq 1 ]
@@ -225,6 +269,39 @@ STUB
     [ "$status" -eq 3 ]
     [[ "$output" == *"lock-release-dispatch.yml"*"slug=old-lock"*"expect_sha=$sha"* ]]
     held old-lock
+}
+
+@test "the remote drops between the check and the delete: exit 3 with a message" {
+    lock old-lock claude/gone $((15 * DAY))
+    mkdir "$SANDBOX/bin"
+    # The log row exists by then: fail every remote call after it.
+    cat > "$SANDBOX/bin/git" <<STUB
+#!/usr/bin/env bash
+case "\$1" in ls-remote|push) [ ! -s "$PLAN_LOCK_RELEASES_LEDGER" ] || exit 128 ;; esac
+exec "$(command -v git)" "\$@"
+STUB
+    chmod +x "$SANDBOX/bin/git"
+    PATH="$SANDBOX/bin:$PATH" abandoned old-lock
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"did not go through"* ]]
+    held old-lock
+}
+
+@test "another fetch in the same checkout cannot swap the lock being judged" {
+    lock old-lock claude/gone $((15 * DAY))
+    lock young-lock claude/gone $((1 * DAY))
+    # Every fetch leaves the OTHER lock in FETCH_HEAD.
+    mkdir "$SANDBOX/bin"
+    cat > "$SANDBOX/bin/git" <<STUB
+#!/usr/bin/env bash
+"$(command -v git)" "\$@"; rc=\$?
+case "\$1" in fetch) "$(command -v git)" fetch --quiet origin refs/locks/old-lock ;; esac
+exit \$rc
+STUB
+    chmod +x "$SANDBOX/bin/git"
+    PATH="$SANDBOX/bin:$PATH" abandoned --check young-lock
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"less than 14 days"* ]]
 }
 
 @test "--check reports and changes nothing" {

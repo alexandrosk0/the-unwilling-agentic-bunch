@@ -2524,6 +2524,36 @@ planlock_rows() {
     [[ "$output" == *"WARN: Plan-lock gate: could not check"*"PR file list unavailable"* ]]
 }
 
+@test "stale Plan-lock green: a lock whose age is unreadable is named, not dropped" {
+    set_fixture "$FIXTURES_DIR/merge_gates_pass.json"
+    planlock_green 7200
+    export LTC_ROWS_OVERRIDE="$BATS_TEST_TMPDIR/lock-rows" MERGE_GATES_STUB_PR_DIFF="src/a.cpp"
+    printf 'claude/other\t\tageless-lock\tsrc/a.cpp\n' > "$LTC_ROWS_OVERRIDE"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"older than plan-lock(s) ageless-lock "* ]]
+}
+
+@test "stale Plan-lock green: a lock fetch that hangs is cut off, and the gates still pass" {
+    local clone began
+    clone="$(planlock_fork_sandbox)"
+    set_fixture "$FIXTURES_DIR/merge_gates_pass.json"
+    planlock_green 7200
+    export MERGE_GATES_STUB_PR_DIFF="docs/plans/INDEX.md" MERGE_GATES_PLANLOCK_NOTE_SECS=2
+    cat > "$STUB_BIN_DIR/git" <<STUB
+#!/usr/bin/env bash
+case "\$*" in *fetch*refs/locks/*) sleep 60 ;; esac
+exec "$(command -v git)" "\$@"
+STUB
+    chmod +x "$STUB_BIN_DIR/git"
+    began=$SECONDS
+    PC_PROJECT_ROOT="$clone" run poll_merge_gates org Smatchet 1
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"GATES_PASSED"* ]]
+    [[ "$output" == *"WARN: Plan-lock gate: could not check"*"2 s"* ]]
+    [ $((SECONDS - began)) -lt 40 ]
+}
+
 @test "stale Plan-lock green: a blocked poll does not look" {
     set_fixture "$FIXTURES_DIR/merge_gates_ci_fail.json"
     planlock_green 7200
