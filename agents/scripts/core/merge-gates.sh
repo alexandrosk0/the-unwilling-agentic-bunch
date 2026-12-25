@@ -386,7 +386,7 @@ _mg_planlock_red_cause() {
     echo "$cause"
 }
 
-# _mg_planlock_recheck_detail <owner> <repo> <pr> <head ref> <head sha> — re-run
+# _mg_planlock_recheck_detail <owner> <repo> <pr> <head ref> <head sha> [<since>] — re-run
 # the Plan-lock gate's own decision (plan_lock_gate_decide, sourced from
 # plan-lock-gate.sh) against the CURRENT refs/locks table of the PR's base
 # repository and the PR's changed files. A "Plan-lock gate" verdict is frozen
@@ -413,10 +413,14 @@ _mg_planlock_red_cause() {
 #                         undetermined), so the list may be short
 #   ambiguous (<why>)   — the decision ran, but a gate line is ambiguous
 #   unknown             — the decision could not run (inputs unavailable)
+# With <since> (epoch seconds) only locks claimed or updated at or after it are
+# judged, and line 1 is just clean, collides or unknown: the question is what a
+# GREEN run could not have seen (_mg_planlock_stale_green_note), so there is no
+# red whose cause matters.
 # Runs in a subshell: the gate script and the lock substrate set shell options
 # and define helpers that must not leak into a sourcing caller.
 _mg_planlock_recheck_detail() {
-    local owner="$1" repo="$2" pr="$3" head_ref="$4" head_sha="${5:-}"
+    local owner="$1" repo="$2" pr="$3" head_ref="$4" head_sha="${5:-}" since="${6:-}"
     (
         if [ -z "$owner" ] || [ -z "$repo" ] || [ -z "$head_ref" ]; then printf 'unknown (no PR head ref)\nunknown\n'; exit 0; fi
         # The changed names come from the PR's file list (REST), each one
@@ -462,7 +466,14 @@ _mg_planlock_recheck_detail() {
         # Decode into NUL-separated names and decide on them byte for byte.
         names="$(mktemp 2>/dev/null)" || { printf 'unknown (no temp file)\nunknown\n'; exit 0; }
         # shellcheck disable=SC2064  # expand now; this subshell's own EXIT
-        trap "rm -f '$names'" EXIT
+        trap "rm -f '$names' '$names.rows'" EXIT
+        if [ -n "$since" ]; then
+            # Rows are branch, epoch, slug, path. An unreadable age is not newer.
+            ltc_lock_rows > "$names" 2>/dev/null \
+                && awk -F '\t' -v since="$since" '$2 ~ /^[0-9]+$/ && $2 + 0 >= since + 0' "$names" > "$names.rows" \
+                || { printf 'unknown (lock table unreadable)\nunknown\n'; exit 0; }
+            export LTC_ROWS_OVERRIDE="$names.rows"
+        fi
         undecodable=0
         while IFS= read -r entry; do
             for enc in $entry; do   # split on the joining spaces only (base64: no glob chars)
@@ -477,6 +488,7 @@ _mg_planlock_recheck_detail() {
             printf '%s\n' "$decided" | _mg_planlock_gate_slugs recheck
             exit 0
         fi
+        [ -z "$since" ] || { printf 'clean\ncomplete\n'; exit 0; }
         case "$(_mg_planlock_red_cause "$owner" "$repo" "$head_sha")" in
             collision) echo clean ;;
             infra)     echo "infra (the red is an infrastructure failure, not a collision)" ;;
@@ -559,6 +571,42 @@ _mg_planlock_verdict_report() {
             ;;
     esac
     return 1
+}
+
+# _mg_planlock_stale_green_note <owner> <repo> <pr> <head ref> <head sha> — a
+# green "Plan-lock gate" judged the lock table of its own run. When another
+# branch has since claimed or updated a lock on a file this PR changes, print
+# one WARN naming the slug(s). It NEVER blocks (user decision, tooling
+# 2026-10-04 stale-plan-lock-red-overridden-instead-of-rerun, item 2) and
+# always returns 0. Silent when the head has no green Plan-lock gate. A lock
+# exactly as old as the run's start counts as newer: the gate reads the table
+# only after that.
+_MG_PLANLOCK_GREEN_JQ='.check_runs | sort_by(.started_at // "") | last
+    | if . != null and .conclusion == "success" then (.started_at | fromdateiso8601) else empty end'
+_mg_planlock_stale_green_note() {
+    local owner="$1" repo="$2" pr="$3" head_ref="$4" sha="$5" since detail slugs
+    local cannot="WARN: Plan-lock gate: could not check its green against plan-locks claimed after it ran"
+    if ! since="$(gh api "repos/${owner}/${repo}/commits/${sha}/check-runs?check_name=Plan-lock%20gate" \
+            --jq "$_MG_PLANLOCK_GREEN_JQ" 2>/dev/null)"; then
+        echo "$cannot (its run could not be read). Not blocking." >&2
+        return 0
+    fi
+    [ -n "$since" ] || return 0
+    case "$since" in *[!0-9]*) echo "$cannot (its start time is unreadable). Not blocking." >&2; return 0 ;; esac
+    detail="$(_mg_planlock_recheck_detail "$owner" "$repo" "$pr" "$head_ref" "$sha" "$since")" || detail=unknown
+    slugs="${detail#*$'\n'}"
+    case "${detail%%$'\n'*}" in
+        clean) return 0 ;;
+        collides) case "$slugs" in
+            "complete "*|"partial "*)
+                echo "WARN: Plan-lock gate: its green is older than plan-lock(s) ${slugs#* } — another branch claimed or updated them after the gate ran, and they cover files this PR changes. Not blocking. Ask the holder before you merge, or re-run the gate to have it judge them." >&2
+                return 0 ;;
+            esac ;;
+    esac
+    detail="${detail%%$'\n'*}"
+    case "$detail" in unknown*) detail="${detail#unknown}" ;; *) detail=" (the lock table gave no clear answer)" ;; esac
+    echo "$cannot${detail}. Not blocking." >&2
+    return 0
 }
 
 # ----------------------------------------------------------------------------
@@ -2466,6 +2514,7 @@ poll_merge_gates() {
                 break
             fi
             if [ "$proof_ok" = true ]; then
+                _mg_planlock_stale_green_note "$owner" "$repo" "$prNumber" "${fields[38]}" "$head_sha"
                 local cr_override_flag=0
                 [ "$cr_overridden" = true ] && cr_override_flag=1
                 # GATE_HEAD — the head SHA this passing poll evaluated, so a merge

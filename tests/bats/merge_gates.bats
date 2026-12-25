@@ -251,6 +251,20 @@ case "$1" in
                         | "${MERGE_GATES_STUB_JQ:-jq}" --arg n "$_proof_name" '{check_runs: (.[$n] // [])}' \
                         | "${MERGE_GATES_STUB_JQ:-jq}" -r "$_filter"; exit $?
                 fi
+                # The stale-GREEN Plan-lock note: the caller's real --jq filter runs
+                # over a {"check_runs": [...]} page.
+                #   MERGE_GATES_STUB_PLANLOCK_RUNS_JSON — that page (default: no
+                #   such check on the head); "fail" → read error
+                case "$*" in *fromdateiso8601*)
+                    [ "${MERGE_GATES_STUB_PLANLOCK_RUNS_JSON:-}" = fail ] && { echo "gh: stub check-runs error" >&2; exit 1; }
+                    _filter=""; _prev=""
+                    for _a in "$@"; do
+                        if [ "$_prev" = "--jq" ]; then _filter="$_a"; break; fi
+                        _prev="$_a"
+                    done
+                    [ -n "${MERGE_GATES_STUB_PLANLOCK_RUNS_JSON:-}" ] || MERGE_GATES_STUB_PLANLOCK_RUNS_JSON='{"check_runs":[]}'
+                    printf '%s' "$MERGE_GATES_STUB_PLANLOCK_RUNS_JSON" | "${MERGE_GATES_STUB_JQ:-jq}" -r "$_filter"; exit $? ;;
+                esac
                 # Stale-red Plan-lock re-check, step 1: the head's latest
                 # "Plan-lock gate" run id (the --jq output).
                 #   MERGE_GATES_STUB_PLANLOCK_RUN_ID — id to emit (default 4242)
@@ -386,7 +400,7 @@ teardown() {
     unset MERGE_GATES_OUTAGE_POLLS MERGE_GATES_STUB_RUNS_CREATED MERGE_GATES_STUB_HEAD_RUNS MERGE_GATES_STUB_HEAD_SUITES
     unset MERGE_GATES_PRIOR_OUTAGE_HEAD MERGE_GATES_PRIOR_OUTAGE_STREAK MERGE_GATES_PRIOR_OUTAGE_SINCE
     unset MERGE_GATES_STUB_ARGV_FILE MERGE_GATES_STUB_JQ MERGE_GATES_STUB_PR_DIFF LTC_ROWS_OVERRIDE
-    unset MERGE_GATES_STUB_PLANLOCK_RUN_ID MERGE_GATES_STUB_PLANLOCK_ANNOTATIONS
+    unset MERGE_GATES_STUB_PLANLOCK_RUN_ID MERGE_GATES_STUB_PLANLOCK_ANNOTATIONS MERGE_GATES_STUB_PLANLOCK_RUNS_JSON
 }
 
 # ---------- helpers ----------
@@ -2404,6 +2418,120 @@ planlock_fork_sandbox() {
     [[ "$output" == *"GATES_PASSED"* ]]
     [[ "$output" == *"no git remote of this checkout points at elsewhere/Smatchet"* ]]
     rm -f "$f"
+}
+
+# Stale-green note (same backlog entry, item 2): a green Plan-lock gate judged
+# the lock table of its own run. A lock claimed or updated later on a file this
+# PR changes was never judged, so the pass names it. It warns and never blocks.
+
+# planlock_green <seconds ago the gate ran> [<conclusion>] — the head's gate run.
+planlock_green() {
+    export MERGE_GATES_STUB_PLANLOCK_RUNS_JSON
+    MERGE_GATES_STUB_PLANLOCK_RUNS_JSON="$(jq -cn --argjson ago "$1" --arg c "${2:-success}" \
+        '{check_runs: [{id: 1, conclusion: $c, started_at: ((now | floor) - $ago | todateiso8601)}]}')"
+}
+
+# planlock_rows <seconds ago> <slug> <branch> <path> … — the lock table.
+planlock_rows() {
+    export LTC_ROWS_OVERRIDE="$BATS_TEST_TMPDIR/lock-rows"
+    : > "$LTC_ROWS_OVERRIDE"
+    while [ "$#" -ge 4 ]; do
+        printf '%s\t%s\t%s\t%s\n' "$3" "$(( $(date -u +%s) - $1 ))" "$2" "$4" >> "$LTC_ROWS_OVERRIDE"
+        shift 4
+    done
+}
+
+@test "stale Plan-lock green: a newer lock on a changed file is named, and the gates still pass" {
+    set_fixture "$FIXTURES_DIR/merge_gates_pass.json"
+    planlock_green 7200
+    planlock_rows 600 newer-lock claude/other src/a.cpp \
+                  9000 older-lock claude/third src/a.cpp \
+                  600 elsewhere claude/other docs/x.md
+    export MERGE_GATES_STUB_PR_DIFF="src/a.cpp"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"GATES_PASSED"* ]]
+    [[ "$output" == *"WARN: Plan-lock gate: its green is older than plan-lock(s) newer-lock "* ]]
+    [[ "$output" != *"older-lock"* ]]
+    [[ "$output" != *"elsewhere"* ]]
+    # A note, not a waiver: nothing was downgraded.
+    grep -qx 'GATE_SNAPSHOT cr_override=0 downgraded=' <<<"$output"
+}
+
+@test "stale Plan-lock green: every newer lock is named, a directory lock and a renamed-away path included" {
+    set_fixture "$FIXTURES_DIR/merge_gates_pass.json"
+    planlock_green 7200
+    planlock_rows 600 dir-lock claude/other src/ \
+                  600 old-name claude/third docs/was.md
+    export MERGE_GATES_STUB_PR_DIFF="src/a.cpp"
+    export MERGE_GATES_STUB_PR_RENAMES="$(printf 'docs/was.md\tdocs/is.md')"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"older than plan-lock(s) dir-lock old-name "* ]]
+}
+
+@test "stale Plan-lock green: silent when every lock is older, or is this PR's own" {
+    set_fixture "$FIXTURES_DIR/merge_gates_pass.json"
+    planlock_green 7200
+    planlock_rows 9000 older-lock claude/other src/a.cpp \
+                  600 own-lock feature/pass src/a.cpp
+    export MERGE_GATES_STUB_PR_DIFF="src/a.cpp"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"GATES_PASSED"* ]]
+    [[ "$output" != *"Plan-lock gate"* ]]
+}
+
+@test "stale Plan-lock green: silent where the check does not exist or did not pass" {
+    set_fixture "$FIXTURES_DIR/merge_gates_pass.json"
+    planlock_rows 600 newer-lock claude/other src/a.cpp
+    export MERGE_GATES_STUB_PR_DIFF="src/a.cpp"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"Plan-lock gate"* ]]
+    planlock_green 7200 skipped
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"Plan-lock gate"* ]]
+}
+
+@test "stale Plan-lock green: the newest run decides, so a re-run clears the note" {
+    set_fixture "$FIXTURES_DIR/merge_gates_pass.json"
+    planlock_rows 600 newer-lock claude/other src/a.cpp
+    export MERGE_GATES_STUB_PR_DIFF="src/a.cpp"
+    export MERGE_GATES_STUB_PLANLOCK_RUNS_JSON
+    MERGE_GATES_STUB_PLANLOCK_RUNS_JSON="$(jq -cn '(now | floor) as $n | {check_runs: [
+        {id: 2, conclusion: "success", started_at: ($n - 60 | todateiso8601)},
+        {id: 1, conclusion: "success", started_at: ($n - 7200 | todateiso8601)}]}')"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"Plan-lock gate"* ]]
+}
+
+@test "stale Plan-lock green: a check that cannot be made says so and still passes" {
+    set_fixture "$FIXTURES_DIR/merge_gates_pass.json"
+    planlock_rows 600 newer-lock claude/other src/a.cpp
+    export MERGE_GATES_STUB_PLANLOCK_RUNS_JSON=fail MERGE_GATES_STUB_PR_DIFF="src/a.cpp"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"GATES_PASSED"* ]]
+    [[ "$output" == *"WARN: Plan-lock gate: could not check"* ]]
+    planlock_green 7200
+    export MERGE_GATES_STUB_PR_DIFF=fail
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"GATES_PASSED"* ]]
+    [[ "$output" == *"WARN: Plan-lock gate: could not check"*"PR file list unavailable"* ]]
+}
+
+@test "stale Plan-lock green: a blocked poll does not look" {
+    set_fixture "$FIXTURES_DIR/merge_gates_ci_fail.json"
+    planlock_green 7200
+    planlock_rows 600 newer-lock claude/other src/a.cpp
+    export MERGE_GATES_STUB_PR_DIFF="src/a.cpp"
+    run poll_merge_gates org repo 1
+    [ "$status" -eq 1 ]
+    [[ "$output" != *"newer-lock"* ]]
 }
 
 # Per-slug disposition rule: a plan-lock-out-of-band waiver stands only when

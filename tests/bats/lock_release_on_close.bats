@@ -298,6 +298,29 @@ SHIM
     held x-lock
 }
 
+@test "--expect-sha deletes the lock that was checked and keeps one that moved" {
+    local sha
+    sha="$(git -C "$BARE" rev-parse refs/locks/x-lock)"
+    release --slug x-lock --expect-sha "$(git -C "$BARE" rev-parse refs/locks/y-lock)"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"left as is"* ]]
+    held x-lock
+    release --slug x-lock --expect-sha "$sha"
+    [ "$status" -eq 0 ]
+    gone x-lock
+    held y-lock
+}
+
+@test "--expect-sha needs --slug and a full commit id" {
+    release --slug x-lock --expect-sha abc123
+    [ "$status" -eq 2 ]
+    release --slug x-lock --expect-sha ""
+    [ "$status" -eq 2 ]
+    release --branch feat/x --expect-sha "$(git -C "$BARE" rev-parse refs/locks/x-lock)"
+    [ "$status" -eq 2 ]
+    held x-lock
+}
+
 @test "no mode argument is a usage error" {
     release
     [ "$status" -eq 2 ]
@@ -386,4 +409,11 @@ dispatch_wf() {
 @test "dispatch workflow: checks the release script out from develop, never an input ref" {
     dispatch_wf
     grep -qE '^[[:space:]]*ref:[[:space:]]*develop[[:space:]]*$' "$DISPATCH_WF"
+}
+
+@test "dispatch workflow: an optional expect_sha input pins the delete, only through env" {
+    dispatch_wf
+    grep -qE '^[[:space:]]*expect_sha:' "$DISPATCH_WF"
+    grep -qE 'EXPECT_SHA:[[:space:]]*\$\{\{[[:space:]]*inputs\.expect_sha[[:space:]]*\}\}' "$DISPATCH_WF"
+    grep -qF -- '--expect-sha "$EXPECT_SHA"' "$DISPATCH_WF"
 }

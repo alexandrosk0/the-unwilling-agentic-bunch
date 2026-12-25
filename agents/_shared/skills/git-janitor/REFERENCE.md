@@ -76,7 +76,7 @@ esac
 Before any destructive op:
 1. **Worktree bookkeeping audit.** Parse `git worktree list --porcelain`. The main worktree has no `gitdir` line; skip it. Each other entry's `gitdir` points at `.git/worktrees/<id>/`; a missing dir means the working dir is orphaned. Conversely, flag directories under `.claude/worktrees/<id>/` with no matching `worktree` line. Remove a phantom dir by hand only after the user confirms; basename parity against `.git/worktrees/` is not reliable.
 2. **Detached-HEAD salvage tag.** For each worktree on a detached HEAD, `git -C <path> log --oneline HEAD ^origin/develop ^origin/main` lists its unique commits. If any exist, tag `salvage/<worktree-name>-<short-summary>` before any prune or remove, so a parallel agent's WIP is not garbage-collected.
-3. **Lock-staleness sweep.** `bash agents/scripts/core/lock-staleness-sweep.sh` surfaces plan-locks whose PR merged without the auto-release firing (a squash-merge edge case). Run it before the final report.
+3. **Lock-staleness sweep.** `bash agents/scripts/core/lock-staleness-sweep.sh` surfaces plan-locks whose PR merged without the auto-release firing (a squash-merge edge case). Run it before the final report. For each stale lock it names, `bash agents/scripts/core/lock-release-abandoned.sh <slug>` deletes and logs the lock when its branch is gone and it is at least 14 days old, no approval needed; it keeps every other lock.
 4. **Backstop bump proposer** (two-repo hosts only), next.
 
 ### Backstop bump proposer
