@@ -44,6 +44,10 @@
 #     silently falls through to `exit 0` and the assertion tests nothing.
 # ----------------------------------------------------------------------------
 
+# Empty until set: teardown deletes them, also when setup skips.
+STUB_BIN=""
+GTMP=""
+
 setup() {
     # Autonomous mode must not leak in either direction: a host whose config
     # turns it on would stamp merges and append grant rows to the REAL ledger.

@@ -25,6 +25,10 @@
 #
 # Requires: bash, git, python(3), bats.
 
+# Empty until set: teardown deletes them, also when setup skips.
+REPO_TMP=""
+STUB_BIN=""
+
 setup() {
     SCRIPT="$(git rev-parse --show-toplevel)/agents/scripts/core/lock-staleness-sweep.sh"
     export SCRIPT

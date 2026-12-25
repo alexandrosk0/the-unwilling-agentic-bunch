@@ -342,9 +342,167 @@ EOF
     [ "$status" -ne 0 ]
 }
 
+# ---------- rule 11: a bats teardown that turns a skip into a failure, or deletes an inherited path ----------
+
+suite() { # <file> <lines...>
+    local file="$1"; shift
+    mkdir -p "$(dirname "$file")"
+    printf '%s\n' "$@" > "$file"
+}
+
+@test "rule 11 (teardown status): fires when the last command is a bare test && command" {
+    local line n=0 f="$BATS_TEST_TMPDIR/status.bats"
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        suite "$f" 'WORK=""' 'teardown() {' '    true' "$line" '    # a comment is not a command' '' '}'
+        run bash "$LINT" --target "$f"
+        echo "[$line] -> $output"
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"status.bats:4: SHELL_LINT_TEARDOWN_STATUS"* ]]
+        [[ "$output" == *"Passed: 0  Failed: 1"* ]]
+        n=$((n + 1))
+    done <<'EOF'
+    [ -n "$WORK" ] && rm -rf "$WORK"
+    [[ -n "$WORK" ]] && rm -rf "$WORK"
+    test -n "$WORK" && rm -rf "$WORK"
+    [ -n "$WORK" ] && kill "$WORK" 2>/dev/null
+    [ -n "$WORK" ] && rm -rf "$WORK" # don't; see above
+    [ -n "$WORK" ] && { rm -rf "$WORK"; WORK=""; }
+EOF
+    [ "$n" -eq 6 ]
+}
+
+@test "rule 11 (teardown status): reads one-line, teardown_file, continued and CRLF forms" {
+    local f="$BATS_TEST_TMPDIR/forms.bats"
+    suite "$f" 'WORK=""' 'teardown() { [ -n "$WORK" ] && rm -rf "$WORK"; }'
+    run bash "$LINT" --target "$f"
+    [[ "$output" == *"forms.bats:2: SHELL_LINT_TEARDOWN_STATUS"* ]]
+    suite "$f" 'WORK=""' 'teardown_file() {' '    [ -n "$WORK" ] && \' '        rm -rf "$WORK"' '}'
+    run bash "$LINT" --target "$f"
+    [[ "$output" == *"forms.bats:3: SHELL_LINT_TEARDOWN_STATUS"* ]]
+    suite "$f" 'WORK=""' 'teardown() { rm -f x; [ -n "$WORK" ] && rm -rf "$WORK"; } # clean up'
+    run bash "$LINT" --target "$f"
+    [[ "$output" == *"forms.bats:2: SHELL_LINT_TEARDOWN_STATUS"* ]]
+    suite "$f" $'WORK=""\r' $'teardown() {\r' $'    [ -n "$WORK" ] && rm -rf "$WORK"\r' $'}\r'
+    run bash "$LINT" --target "$f"
+    [[ "$output" == *"forms.bats:3: SHELL_LINT_TEARDOWN_STATUS"* ]]
+}
+
+@test "rule 11 (teardown status): does NOT fire on safe endings or outside teardown" {
+    local line n=0 f="$BATS_TEST_TMPDIR/safe.bats"
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        suite "$f" 'WORK=""' 'setup() {' '    [ -n "$WORK" ] && true' '}' 'teardown() {' "$line" '}' \
+            'helper() {' '    [ -n "$WORK" ] && true' '}'
+        run bash "$LINT" --target "$f"
+        echo "[$line] -> $output"
+        [ "$status" -eq 0 ]
+        n=$((n + 1))
+    done <<'EOF'
+    [ -z "$WORK" ] || rm -rf "$WORK"
+    if [ -n "$WORK" ]; then rm -rf "$WORK"; fi
+    [ -n "$WORK" ] && rm -rf "$WORK" || true
+    [ -n "$WORK" ] && rm -rf "$WORK"; return 0
+    [ -n "$WORK" ] && { rm -rf "$WORK"; WORK=""; } || true
+    rm -rf "$WORK" "a # b"; [ -z "x # [ y ] && z" ] || true
+    rm -rf "$WORK"
+EOF
+    [ "$n" -eq 7 ]
+    suite "$f" 'WORK=""' 'teardown() {' '    [ -n "$WORK" ] && rm -rf "$WORK"' '    return 0' '}'
+    run bash "$LINT" --target "$f"
+    [ "$status" -eq 0 ]
+}
+
+@test "rule 11 (teardown unset): fires on a variable a skipped or failed test never set" {
+    local f="$BATS_TEST_TMPDIR/unset.bats" down='teardown() { rm -rf "${WORK:-}" "$SANDBOX"; }'
+    # After a skip, only inside a test, only as fixture text, and from its own inherited value.
+    suite "$f" 'SANDBOX=""' 'setup() {' '    command -v jq || skip "no jq"' '    WORK="$(mktemp -d)"' '}' "$down"
+    run bash "$LINT" --target "$f"
+    echo "$output"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"unset.bats:6: SHELL_LINT_TEARDOWN_UNSET: teardown deletes WORK, "* ]]
+    suite "$f" 'SANDBOX=""' "$down" '@test "a" {' '    WORK="$(mktemp -d)"' '}'
+    run bash "$LINT" --target "$f"
+    [[ "$output" == *"unset.bats:2: SHELL_LINT_TEARDOWN_UNSET"* ]]
+    suite "$f" 'SANDBOX=""' "$down" 'cat > x <<EOF' 'WORK=""' 'EOF'
+    run bash "$LINT" --target "$f"
+    [[ "$output" == *"unset.bats:2: SHELL_LINT_TEARDOWN_UNSET"* ]]
+    suite "$f" 'SANDBOX=""' 'WORK="${WORK:-}"' "$down"
+    run bash "$LINT" --target "$f"
+    [[ "$output" == *"unset.bats:3: SHELL_LINT_TEARDOWN_UNSET"* ]]
+    # Reset only after the delete, and set only in a one-line test or helper.
+    suite "$f" 'SANDBOX=""' 'teardown() {' '    rm -rf "$WORK"; WORK=""' '    WORK=""' '}'
+    run bash "$LINT" --target "$f"
+    [[ "$output" == *"unset.bats:3: SHELL_LINT_TEARDOWN_UNSET"* ]]
+    suite "$f" 'SANDBOX=""' '@test "a" { true; WORK="$(mktemp -d)"; }' 'mk() { local d; WORK="$(mktemp -d)"; }' "$down"
+    run bash "$LINT" --target "$f"
+    [[ "$output" == *"unset.bats:4: SHELL_LINT_TEARDOWN_UNSET"* ]]
+    # A one-line helper with something after its brace does not swallow the teardown.
+    suite "$f" 'SANDBOX=""' 'mk() { true; } 2>/dev/null' 'teardown() {' '    rm -rf "$WORK"' '}'
+    run bash "$LINT" --target "$f"
+    [[ "$output" == *"unset.bats:4: SHELL_LINT_TEARDOWN_UNSET"* ]]
+    # Every name is reported.
+    suite "$f" "$down"
+    run bash "$LINT" --target "$f"
+    [[ "$output" == *"teardown deletes WORK SANDBOX, "* ]]
+}
+
+@test "rule 11 (teardown unset): does NOT fire on a variable that always has the suite's own value" {
+    local f="$BATS_TEST_TMPDIR/set.bats"
+    suite "$f" 'WORK=""' 'export OUT=""' 'setup() {' '    # skip nothing here' '    SANDBOX="$(mktemp -d)"' \
+        '    export FIX="$SANDBOX/f"' '    command -v jq || skip "no jq"' '}' \
+        'teardown() {' '    local dir="$SANDBOX/x"' \
+        '    rm -rf "$WORK" "$OUT" "$SANDBOX" "$FIX" "$dir" "$BATS_TEST_TMPDIR/y"' '    rm -f "$OTHER"' '}'
+    run bash "$LINT" --target "$f"
+    echo "$output"
+    [ "$status" -eq 0 ]
+}
+
+@test "rule 11 (teardown unset): reads setup_file, one-line setup and several assignments on a line" {
+    local f="$BATS_TEST_TMPDIR/one.bats"
+    suite "$f" 'setup_file() {' '    export OUT="$(mktemp -d)"' '}' 'setup() { echo "skip nothing"; WORK="$(mktemp -d)"; }' \
+        'A=""; B=""' 'teardown() {' '    local c="$A" d="$B"' '    E="$WORK/e"' '    rm -rf "$A" "$B" "$c" "$d" "$E" "$WORK"' '}' \
+        'teardown_file() { rm -rf "$OUT"; }'
+    run bash "$LINT" --target "$f"
+    echo "$output"
+    [ "$status" -eq 0 ]
+    suite "$f" 'setup() { command -v jq || skip "no jq"; WORK="$(mktemp -d)"; }' 'teardown() { rm -rf "$WORK"; }'
+    run bash "$LINT" --target "$f"
+    [[ "$output" == *"one.bats:2: SHELL_LINT_TEARDOWN_UNSET"* ]]
+}
+
+@test "rule 11: heredoc-looking text does not hide the teardown after it" {
+    local f="$BATS_TEST_TMPDIR/text.bats"
+    suite "$f" '@test "a" {' "    run hook 'cat <<EOF'" '}' 'teardown() {' '    rm -rf "$WORK"' '}'
+    run bash "$LINT" --target "$f"
+    echo "$output"
+    [[ "$output" == *"text.bats:5: SHELL_LINT_TEARDOWN_UNSET"* ]]
+}
+
+@test "rule 11: default run reads every suite on its own, also without shellcheck" {
+    local tree="$BATS_TEST_TMPDIR/tree11" tool
+    mkdir -p "$tree/agents/scripts/core" "$BATS_TEST_TMPDIR/bin11"
+    cp "$LINT" "$tree/agents/scripts/core/"
+    git init -q "$tree"
+    for tool in bash awk git find sort dirname; do ln -s "$(command -v "$tool")" "$BATS_TEST_TMPDIR/bin11/$tool"; done
+    # a.bats ends inside a block and starts WORK; neither may reach b.bats or c.bats.
+    suite "$tree/tests/bats/a.bats" 'WORK=""' '@test "a" {' '    true' '  }'
+    suite "$tree/tests/bats/b.bats" 'teardown() {' '    [ -n "$WORK" ] && rm -rf "$WORK"' '}'
+    suite "$tree/tests/bats/c.bats" 'WORK=""' 'teardown() {' '    rm -rf "$WORK"' '}'
+    # Not a suite: a shell script may name a function teardown.
+    suite "$tree/tools/d.sh" 'teardown() {' '    [ -n "$WORK" ] && rm -rf "$WORK"' '}'
+    PATH="$BATS_TEST_TMPDIR/bin11" run bash "$tree/agents/scripts/core/test-shell-lint.sh"
+    echo "$output"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"b.bats:2: SHELL_LINT_TEARDOWN_STATUS"* ]]
+    [[ "$output" == *"b.bats:2: SHELL_LINT_TEARDOWN_UNSET"* ]]
+    [[ "$output" != *"a.bats"* && "$output" != *"c.bats"* && "$output" != *"d.sh"* ]]
+    [[ "$output" == *"Passed: 0  Failed: 1"* ]]
+}
+
 # ---------- known-good: all rules clean ----------
 
-@test "known-good fixture passes all 10 rules" {
+@test "known-good fixture passes all 11 rules" {
     run bash "$LINT" --target "$FIXTURE_DIR/known-good.sh"
     [ "$status" -eq 0 ]
     [[ "$output" == *"Passed: 1  Failed: 0"* ]]

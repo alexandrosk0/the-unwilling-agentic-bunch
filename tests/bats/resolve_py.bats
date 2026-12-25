@@ -21,7 +21,7 @@ setup() {
 }
 
 teardown() {
-    [ -n "${STUB_DIR:-}" ] && rm -rf "$STUB_DIR"
+    [ -z "${STUB_DIR:-}" ] || rm -rf "$STUB_DIR"
 }
 
 @test "resolve_py rejects a Python 2 stub even when it shadows every candidate name" {

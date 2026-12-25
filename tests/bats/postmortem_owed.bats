@@ -200,7 +200,7 @@ STUB
 
 teardown() {
     [ -n "${PM_DATA:-}" ] && rm -rf "$PM_DATA"
-    [ -n "${STUB_BIN_DIR:-}" ] && rm -rf "$STUB_BIN_DIR"
+    [ -z "${STUB_BIN_DIR:-}" ] || rm -rf "$STUB_BIN_DIR"
 }
 
 # Write the gh-pr-list fixture from stdin (a JSON array).

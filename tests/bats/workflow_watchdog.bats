@@ -38,7 +38,7 @@ setup() {
 }
 
 teardown() {
-    [ -n "${WD_DATA:-}" ] && rm -rf "$WD_DATA"
+    [ -z "${WD_DATA:-}" ] || rm -rf "$WD_DATA"
 }
 
 # Create N deliverable files in the results dir.

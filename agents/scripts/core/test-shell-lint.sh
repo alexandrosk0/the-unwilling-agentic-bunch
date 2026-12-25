@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# test-shell-lint.sh — ten-rule self-review lint for shell scripts.
+# test-shell-lint.sh — eleven-rule self-review lint for shell scripts.
 #
 # Closes docs/self-improvement/categories/process.md 2026-05-28 P1 entry
 # "Implementer-side self-review didn't catch real shell-script bugs".
@@ -53,6 +53,13 @@
 #      environment does not set (SANDBOX="" first, then mktemp). No exemption.
 #      Runs over every *.sh, *.bash and *.bats of the tree plus the git hooks, and
 #      without shellcheck too.
+#  11. bats teardown, which bats also runs after a skip or a failure in setup. (a) Its last
+#      command must not be `[ … ] && cmd`: a false test makes the skipped test a failure.
+#      (b) A variable it deletes recursively must have been given a value by the suite,
+#      at file level or in setup before the first skip, return or exit; otherwise it
+#      deletes whatever path the environment gave that name. Not covered: a setup that
+#      stops on an ordinary failing command, and a delete inside a helper function.
+#      Runs over every *.bats, without shellcheck too.
 #
 # Targets of rules 1-9: scripts/dev/*.sh + agents/scripts/{core,project}/*.sh (post-#609
 # layout; maxdepth 1, so scripts/dev/local/ is excluded) + scripts/mobile/**
@@ -62,8 +69,8 @@
 # Bypass: SMATCHET_SKIP_SHELL_LINT=1 (logged when used).
 #
 # Exit codes:
-#   0 — all-pass (Passed: N  Failed: 0), or shellcheck not on PATH and rule 10
-#       clean (warn-only fallback matches the cppcheck/clang-tidy missing-toolchain
+#   0 — all-pass (Passed: N  Failed: 0), or shellcheck not on PATH and rules
+#       10-11 clean (warn-only fallback matches the cppcheck/clang-tidy missing-toolchain
 #       pattern)
 #   1 — at least one violation (Passed: N  Failed: M)
 
@@ -96,7 +103,7 @@ fi
 # and agents/scripts/project/lint-rules.d (sourced libraries / rule modules —
 # live one level down). Per-harness guards: docs/harness/<harness>/hooks/*.sh.
 TARGETS=()
-ALL_SHELL=()  # rule 10's wider set
+ALL_SHELL=()  # the wider set of rules 10 and 11
 if [ "${1:-}" = "--target" ] && [ -n "${2:-}" ]; then
     ALL_SHELL=("$2")
     # Rules 1-9 read plain shell; a bats suite is not that.
@@ -167,24 +174,189 @@ scan_env_dir_delete() {
     ' "$@"
 }
 
-WIPE_FILES=$'\n'
-WIPED=0
+# Rule 11 — a bats teardown that is wrong after a skip or a failure in setup, when bats
+# still runs it. Prints "<line>:<file>:STATUS" for a last command `[ … ] && cmd`, and
+# "<line>:<file>:UNSET <names>" for a recursive delete of variables that are given a
+# value neither at file level nor in setup before its first skip, return or exit. Each
+# suite is held whole, so text that only looks like a heredoc start is not taken for one.
+scan_teardown() {
+    awk '
+        # A value given by the suite itself; X="${X:-}" keeps the inherited one.
+        function note_assignment(text, names,    name, value) {
+            if (!match(text, /^[ \t]*((export|local)[ \t]+)?[A-Za-z_][A-Za-z0-9_]*=/)) return
+            name = substr(text, 1, RLENGTH - 1)
+            value = substr(text, RLENGTH + 1)
+            sub(/^[ \t]*((export|local)[ \t]+)?/, "", name)
+            if (value !~ ("[$][{]?" name "([^A-Za-z0-9_]|$)")) names[name] = 1
+        }
+        function read_commands(text, in_setup,    part, n, i, bare) {
+            n = split(text, part, /;/)
+            for (i = 1; i <= n; i++) {
+                bare = part[i]
+                gsub(/"[^"]*"|\047[^\047]*\047/, "", bare)
+                if (in_setup && bare ~ /(^|[^A-Za-z0-9_-])(skip|return|exit)([^A-Za-z0-9_-]|$)/) early = 1
+                if (!early) note_assignment(part[i], given)
+            }
+        }
+        # A name teardown sets itself counts only for the deletes after it.
+        function read_teardown(text, line,    part, n, i) {
+            n = split(text, part, /;/)
+            for (i = 1; i <= n; i++) {
+                if (part[i] ~ /^[ \t]*$/) continue
+                if (!group || part[i] ~ /^[ \t]*\}.*\|\|/) { last = part[i]; last_line = line }
+                if (part[i] ~ /&&[ \t]*\{/) group = 1
+                if (part[i] ~ /^[ \t]*\}/) group = 0
+                read_deletes(part[i], line)
+                note_assignment(part[i], own)
+                note_locals(part[i])
+            }
+        }
+        function note_locals(text,    name) {
+            if (text !~ /^[ \t]*local[ \t]/) return
+            while (match(text, /[ \t][A-Za-z_][A-Za-z0-9_]*(=|[ \t]|$)/)) {
+                name = substr(text, RSTART + 1, RLENGTH - 1)
+                text = substr(text, RSTART + RLENGTH - (name ~ /[ \t]$/))
+                sub(/[= \t]$/, "", name)
+                own[name] = 1
+            }
+        }
+        function read_deletes(text, line,    part, n, i, rest, name, names) {
+            n = split(text, part, /[|&]/)
+            for (i = 1; i <= n; i++) {
+                if (!match(part[i], /(^|[^A-Za-z0-9_.-])rm[ \t]/)) continue
+                rest = substr(part[i], RSTART + RLENGTH - 1)
+                if (rest !~ /[ \t](-[A-Za-z]*[rR]|--recursive)/) continue
+                names = ""
+                while (match(rest, /[$][{]?[A-Za-z_][A-Za-z0-9_]*/)) {
+                    name = substr(rest, RSTART, RLENGTH)
+                    gsub(/[${]/, "", name)
+                    rest = substr(rest, RSTART + RLENGTH)
+                    if (name !~ /^BATS_/ && !(name in own)) names = names " " name
+                }
+                if (names != "") { delete_line[++deletes] = line; delete_names[deletes] = names }
+            }
+        }
+        function begin_teardown() { block = "teardown"; last = ""; group = 0; split("", own) }
+        function end_teardown() {
+            if (last ~ /^[ \t]*(\[|test[ \t]).*&&/ && last !~ /\|\|/) print last_line ":" file ":STATUS"
+            block = ""
+        }
+        function without_comment(text,    i, c, quote, before) {
+            for (i = 1; i <= length(text); i++) {
+                c = substr(text, i, 1)
+                if (c == "\\" && quote != "\047") { i++; before = c; continue }
+                if (quote != "") { if (c == quote) quote = "" }
+                else if (c == "\"" || c == "\047") quote = c
+                else if (c == "#" && (i == 1 || before ~ /[ \t;]/)) return substr(text, 1, i - 1)
+                before = c
+            }
+            return text
+        }
+        function heredoc_end(text, from,    word, i, line) {
+            if (text ~ /^[ \t]*#/ || text ~ /<<</) return 0
+            if (!match(text, /<<-?[ \t]*["\047\\]?[A-Za-z_][A-Za-z0-9_]*/)) return 0
+            word = substr(text, RSTART, RLENGTH)
+            sub(/^<<-?[ \t]*["\047\\]?/, "", word)
+            for (i = from + 1; i <= count; i++) {
+                line = lines[i]
+                sub(/^[ \t]+/, "", line)
+                if (line == word) return i
+            }
+            return 0
+        }
+        # The text after "{"; one_line tells whether the function also ends on this line.
+        function body_of(text) {
+            sub(/^[^{]*\{/, "", text)
+            one_line = sub(/;?[ \t]*\}[ \t]*$/, "", text)
+            if (!one_line) one_line = sub(/;[ \t]*\}[ \t]*[0-9;|&<>].*$/, "", text)
+            return text
+        }
+        function read_suite(    i, n, text, start, stop, names, missing, v) {
+            split("", given)
+            deletes = 0
+            block = ""
+            for (i = 1; i <= count; i++) {
+                start = i
+                text = lines[i]
+                while (text ~ /\\$/ && i < count) text = substr(text, 1, length(text) - 1) " " lines[++i]
+                stop = heredoc_end(text, i)
+                if (stop) i = stop
+                if (text ~ /#/) text = without_comment(text)
+                if (block == "") {
+                    if (text ~ /^(function[ \t]+)?teardown(_file)?[ \t]*(\(\))?[ \t]*\{/) {
+                        begin_teardown()
+                        read_teardown(body_of(text), start)
+                        if (one_line) end_teardown()
+                    } else if (text ~ /^(function[ \t]+)?setup(_file)?[ \t]*(\(\))?[ \t]*\{/) {
+                        early = 0
+                        read_commands(body_of(text), 1)
+                        if (!one_line) { block = "setup" }
+                    } else if (text ~ /^(@test|(function[ \t]+)?[A-Za-z_][A-Za-z0-9_]*[ \t]*\(\)).*\{/) {
+                        body_of(text)
+                        if (!one_line) block = "other"
+                    } else if (text !~ /^[ \t]/) { early = 0; read_commands(text, 0) }
+                } else if (text ~ /^\}/) {
+                    if (block == "teardown") end_teardown()
+                    block = ""
+                } else if (block == "teardown") {
+                    read_teardown(text, start)
+                } else if (block == "setup") read_commands(text, 1)
+            }
+            for (i = 1; i <= deletes; i++) {
+                n = split(delete_names[i], names, " ")
+                missing = ""
+                for (v = 1; v <= n; v++) if (!(names[v] in given)) missing = missing " " names[v]
+                if (missing != "") print delete_line[i] ":" file ":UNSET" missing
+            }
+        }
+        FNR == 1 { if (count) read_suite(); file = FILENAME; count = 0 }
+        { sub(/\r$/, ""); lines[++count] = $0 }
+        END { if (count) read_suite() }
+    ' "$@"
+}
+
+# Files with a rule 10 or 11 finding, each counted once.
+WIDE_FILES=$'\n'
+WIDE_COUNT=0
+emit_wide() {
+    if [[ "$WIDE_FILES" != *$'\n'"$1"$'\n'* ]]; then
+        WIDE_FILES+="$1"$'\n'
+        WIDE_COUNT=$((WIDE_COUNT + 1))
+    fi
+    emit "$@"
+}
+
 wipe_hits="$(scan_env_dir_delete "${ALL_SHELL[@]}")"
 while IFS=: read -r lno file; do
     [ -n "$file" ] || continue
-    if [[ "$WIPE_FILES" != *$'\n'"$file"$'\n'* ]]; then
-        WIPE_FILES+="$file"$'\n'
-        WIPED=$((WIPED + 1))
-    fi
-    emit "$file" "$lno" "SHELL_LINT_ENV_DIR_DELETE" \
+    emit_wide "$file" "$lno" "SHELL_LINT_ENV_DIR_DELETE" \
         "recursive delete of TMP, TEMP, TMPDIR, BATS_TMPDIR or HOME: the environment sets these, so this removes the real directory when the script's own assignment did not run - use another name (SANDBOX=\"\" at the top, then mktemp)"
 done <<<"$wipe_hits"
+
+SUITES=()
+for script in "${ALL_SHELL[@]}"; do
+    case "$script" in *.bats) SUITES+=("$script") ;; esac
+done
+teardown_hits=""
+if [ "${#SUITES[@]}" -gt 0 ]; then teardown_hits="$(scan_teardown "${SUITES[@]}")"; fi
+while IFS=: read -r lno file finding; do
+    case "$finding" in
+        STATUS)
+            emit_wide "$file" "$lno" "SHELL_LINT_TEARDOWN_STATUS" \
+                "teardown ends with '[ … ] && command': when the test is false, bats reports a skipped or passed test as failed - write '[ -z \"\$X\" ] || command'"
+            ;;
+        "UNSET "*)
+            emit_wide "$file" "$lno" "SHELL_LINT_TEARDOWN_UNSET" \
+                "teardown deletes ${finding#UNSET }, which the suite may not have set when setup skips or fails, so an inherited value would be deleted - start each one empty at file level (X=\"\"), or set it first in setup_file if that is where it comes from"
+            ;;
+    esac
+done <<<"$teardown_hits"
 
 if ! command -v shellcheck >/dev/null 2>&1; then
     echo "test-shell-lint: WARN: shellcheck not on PATH; install via scoop (scoop install shellcheck), brew (brew install shellcheck), or apt (apt-get install shellcheck) — see https://github.com/koalaman/shellcheck#installing" >&2
     if [ "${#VIOLATIONS[@]}" -gt 0 ]; then
         printf '%s\n' "${VIOLATIONS[@]}" >&2
-        echo "Passed: 0  Failed: $WIPED"
+        echo "Passed: 0  Failed: $WIDE_COUNT"
         exit 1
     fi
     echo "Passed: 0  Failed: 0"
@@ -597,17 +769,17 @@ for script in ${TARGETS[@]+"${TARGETS[@]}"}; do
     check_early_break_pipe "$script"
     check_py_probe "$script"
     after="${#VIOLATIONS[@]}"
-    if [ "$after" -gt "$before" ] || [[ "$WIPE_FILES" == *$'\n'"$script"$'\n'* ]]; then
+    if [ "$after" -gt "$before" ] || [[ "$WIDE_FILES" == *$'\n'"$script"$'\n'* ]]; then
         FAILED=$((FAILED + 1))
     else
         PASSED=$((PASSED + 1))
     fi
 done
 
-# The files only rule 10 reads.
+# The files only rules 10 and 11 read.
 for script in "${ALL_SHELL[@]}"; do
     if [[ "$RULED" == *$'\n'"$script"$'\n'* ]]; then continue; fi
-    if [[ "$WIPE_FILES" == *$'\n'"$script"$'\n'* ]]; then
+    if [[ "$WIDE_FILES" == *$'\n'"$script"$'\n'* ]]; then
         FAILED=$((FAILED + 1))
     else
         PASSED=$((PASSED + 1))

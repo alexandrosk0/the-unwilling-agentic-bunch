@@ -51,7 +51,7 @@ SH
 }
 
 teardown() {
-    [ -n "${FR_DATA:-}" ] && rm -rf "$FR_DATA"
+    [ -z "${FR_DATA:-}" ] || rm -rf "$FR_DATA"
 }
 
 # Write a manifest with the given lane ids (one per line).
