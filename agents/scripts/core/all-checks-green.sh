@@ -107,8 +107,11 @@
 #     changed, if anyone else has written the aggregate since, or if another status changed
 #     state. The usual other writer is the CR finding gate: a required job, so it blocks
 #     while queued, and its first step puts the aggregate back to pending when a PR
-#     changes; its end evaluates again. What remains: a change between this last read and
-#     the write. That green stands until the evaluation the change itself starts.
+#     changes; its end evaluates again. A reset between this last read and the write is
+#     hidden by the newer green, so the statuses are read once more after it, and the
+#     green is taken back if one was hidden or if another status changed. The gate run that
+#     posted the reset normally still blocks at that time. What remains: a red that lands
+#     after that read, until the evaluation its own event or run starts.
 #   * ACG_DONE_RUN_ID / _ATTEMPT / _CONCLUSION: the workflow run whose completion
 #     triggered this evaluation. It counts as finished, with that conclusion, even if
 #     the runs list still lags: no later event would correct that pending verdict. A
@@ -714,5 +717,22 @@ if [ "$worst" = success ]; then
 fi
 cat "$WORK/summary"
 [ -z "${GITHUB_STEP_SUMMARY:-}" ] || cat "$WORK/summary" >> "$GITHUB_STEP_SUMMARY"
+rm -f "$WORK/written.json"
 publish "$worst" "$title" || fail_closed "the $worst verdict could not be published"
+if [ "$worst" = success ] && [ -e "$WORK/written.json" ]; then
+    # A reset between the last read and that write is older than the green, which hides it;
+    # another status may have changed in that moment too.
+    rest_get "repos/$REPO/commits/$SHA/statuses?per_page=100&page=1" "$WORK/after.json" \
+        || fail_closed "the head's commit statuses could not be read after the green"
+    if ! jq -en --arg self "$SELF_NAME" --slurpfile a "$WORK/last.json" --slurpfile w "$WORK/written.json" --slurpfile n "$WORK/after.json" \
+        "$JQ_OWN"' (($a[0] | own_status | .id?) // 0) as $seen
+        | ($a[0] | map({key: .context, value: .state}) | from_entries) as $was
+        | all($n[0][]; .context != $self or .id <= $seen or .id == $w[0].id)
+          and all($n[0] | group_by(.context)[] | max_by(.id);
+                  .context == $self or (.context | ascii_downcase | contains("advisory")) or .state == $was[.context])' >/dev/null; then
+        worst=pending
+        title="The pull request or another status changed while the green was written"
+        write_status "$worst" "$title" || fail_closed "the green could not be taken back"
+    fi
+fi
 echo "all-checks-green: published '$worst' on ${SHA:0:12} — $title"
