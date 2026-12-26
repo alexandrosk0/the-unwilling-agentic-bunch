@@ -15,7 +15,7 @@
 #   subjects-under-test. Only running the lanes finds that class, so this runs them.
 #
 # NOT named test-*.sh ON PURPOSE: test-all.sh auto-enrols that glob, and this
-# script runs the whole of test-all.sh inside the image (~25 min) — enrolling it
+# script runs the whole of test-all.sh inside the image — enrolling it
 # would recurse and double every agentic-selftests run.
 #
 # USAGE
@@ -75,7 +75,7 @@ declare -A LANE_TOOLS=(
     [docs]=""
 )
 declare -A LANE_COMMANDS=(
-    [bats]=$'bash agents/scripts/core/setup-harness.sh claude-code\nbash scripts/dev/test-all.sh --ci'
+    [bats]=$'bash agents/scripts/core/setup-harness.sh claude-code\nbash scripts/dev/run-selftests-parallel.sh'
     [shell]=$'bash agents/scripts/core/test-lint-bash.sh\nbash agents/scripts/core/test-shell-lint.sh'
     [docs]=$'bash scripts/dev/test-docs.sh'
 )
