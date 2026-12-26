@@ -21,6 +21,10 @@
 # Requires: bash, jq (on PATH), bats.
 # ----------------------------------------------------------------------------
 
+# Empty until set: teardown deletes them, also when setup skips or fails.
+PM_DATA=""
+STUB_BIN_DIR=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     export REPO_ROOT

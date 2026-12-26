@@ -12,6 +12,10 @@
 # the tools the launcher itself needs (git/bash/python/coreutils), so a real
 # `claude` on the dev box can never leak into a missing-CLI case.
 
+# Empty until set: teardown deletes them, also when setup skips or fails.
+FIX=""
+FAKE_BIN=""
+
 setup() {
     ROOT="$(git rev-parse --show-toplevel)"
     export ROOT

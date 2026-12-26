@@ -13,6 +13,9 @@
 # Requires: bash, GNU find (-printf), GNU touch (-d @epoch), bats.
 # ----------------------------------------------------------------------------
 
+# Empty until set: teardown deletes it, also when setup skips or fails.
+WD_DATA=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     export REPO_ROOT

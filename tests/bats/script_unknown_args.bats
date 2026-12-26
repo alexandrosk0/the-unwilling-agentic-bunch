@@ -3,6 +3,9 @@
 # sort-applied-md.sh once treated `--help` as a normal run and rewrote applied.md under
 # a read-only reviewer. Each script here writes, or changes the remote repository, by default.
 
+# Empty until set: teardown deletes it, also when setup skips or fails.
+D=""
+
 setup() {
     CORE="$(cd "$BATS_TEST_DIRNAME/../../agents/scripts/core" && pwd)"
     D="$(mktemp -d)"

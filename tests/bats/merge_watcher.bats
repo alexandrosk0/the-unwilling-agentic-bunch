@@ -47,6 +47,7 @@
 # Empty until set: teardown deletes them, also when setup skips.
 STUB_BIN=""
 GTMP=""
+SMATCHET_TEST_TMP=""
 
 setup() {
     # Autonomous mode must not leak in either direction: a host whose config

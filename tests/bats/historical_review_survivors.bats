@@ -12,8 +12,9 @@
 # Requires: bash, git, python (python3/python), bats.
 # ----------------------------------------------------------------------------
 
-# Empty until set: teardown deletes it, also when setup skips.
+# Empty until set: teardown deletes them, also when setup skips or fails.
 REMOTE_TMP=""
+SANDBOX=""
 
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"

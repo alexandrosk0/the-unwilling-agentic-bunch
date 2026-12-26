@@ -56,9 +56,9 @@
 #  11. bats teardown, which bats also runs after a skip or a failure in setup. (a) Its last
 #      command must not be `[ … ] && cmd`: a false test makes the skipped test a failure.
 #      (b) A variable it deletes recursively must have been given a value by the suite,
-#      at file level or in setup before the first skip, return or exit; otherwise it
-#      deletes whatever path the environment gave that name. Not covered: a setup that
-#      stops on an ordinary failing command, and a delete inside a helper function.
+#      at file level or in setup before the first command that can fail; otherwise it
+#      deletes whatever path the environment gave that name. Not covered: a delete
+#      inside a helper function.
 #      Runs over every *.bats, without shellcheck too.
 #
 # Targets of rules 1-9: scripts/dev/*.sh + agents/scripts/{core,project}/*.sh (post-#609
@@ -177,7 +177,7 @@ scan_env_dir_delete() {
 # Rule 11 — a bats teardown that is wrong after a skip or a failure in setup, when bats
 # still runs it. Prints "<line>:<file>:STATUS" for a last command `[ … ] && cmd`, and
 # "<line>:<file>:UNSET <names>" for a recursive delete of variables that are given a
-# value neither at file level nor in setup before its first skip, return or exit. Each
+# value neither at file level nor in setup before the first command that can fail. Each
 # suite is held whole, so text that only looks like a heredoc start is not taken for one.
 scan_teardown() {
     awk '
@@ -189,13 +189,22 @@ scan_teardown() {
             sub(/^[ \t]*((export|local)[ \t]+)?/, "", name)
             if (value !~ ("[$][{]?" name "([^A-Za-z0-9_]|$)")) names[name] = 1
         }
+        # In setup only what comes before the first command that can fail always runs. An
+        # assignment is made even if its own $(...) fails; without one, or ${X:?}, it cannot
+        # fail, and export hides the failure.
         function read_commands(text, in_setup,    part, n, i, bare) {
             n = split(text, part, /;/)
             for (i = 1; i <= n; i++) {
+                if (early || part[i] ~ /^[ \t]*$/) continue
                 bare = part[i]
                 gsub(/"[^"]*"|\047[^\047]*\047/, "", bare)
-                if (in_setup && bare ~ /(^|[^A-Za-z0-9_-])(skip|return|exit)([^A-Za-z0-9_-]|$)/) early = 1
-                if (!early) note_assignment(part[i], given)
+                # local ends with setup, and W=x cmd sets W for cmd only.
+                if (!in_setup || (bare !~ /^[ \t]*local[ \t]/ &&
+                    bare !~ /^[ \t]*[A-Za-z_][A-Za-z0-9_]*=[^ \t$`(]*[ \t]+[^ \t&|]/)) note_assignment(part[i], given)
+                if (!in_setup) continue
+                if (part[i] ~ /:[?]/) early = 1
+                else if (bare ~ /^[ \t]*(export|local|unset)[ \t]/) { if (bare ~ /&&/) early = 1 }
+                else if (part[i] ~ /[$]\(|`/ || bare !~ /^[ \t]*[A-Za-z_][A-Za-z0-9_]*=[^ \t&|]*[ \t]*$/) early = 1
             }
         }
         # A name teardown sets itself counts only for the deletes after it.
@@ -241,16 +250,18 @@ scan_teardown() {
             if (last ~ /^[ \t]*(\[|test[ \t]).*&&/ && last !~ /\|\|/) print last_line ":" file ":STATUS"
             block = ""
         }
-        function without_comment(text,    i, c, quote, before) {
+        # The text without its comment, and with each quoted ";" masked: it ends no command.
+        function plain(text,    i, c, quote, before, out) {
             for (i = 1; i <= length(text); i++) {
                 c = substr(text, i, 1)
-                if (c == "\\" && quote != "\047") { i++; before = c; continue }
-                if (quote != "") { if (c == quote) quote = "" }
+                if (c == "\\" && quote != "\047") { out = out substr(text, i++, 2); before = c; continue }
+                if (quote != "") { if (c == quote) quote = ""; else if (c == ";") c = "\001" }
                 else if (c == "\"" || c == "\047") quote = c
-                else if (c == "#" && (i == 1 || before ~ /[ \t;]/)) return substr(text, 1, i - 1)
+                else if (c == "#" && (i == 1 || before ~ /[ \t;]/)) return out
                 before = c
+                out = out c
             }
-            return text
+            return out
         }
         function heredoc_end(text, from,    word, i, line) {
             if (text ~ /^[ \t]*#/ || text ~ /<<</) return 0
@@ -281,7 +292,7 @@ scan_teardown() {
                 while (text ~ /\\$/ && i < count) text = substr(text, 1, length(text) - 1) " " lines[++i]
                 stop = heredoc_end(text, i)
                 if (stop) i = stop
-                if (text ~ /#/) text = without_comment(text)
+                if (text ~ /[#;]/) text = plain(text)
                 if (block == "") {
                     if (text ~ /^(function[ \t]+)?teardown(_file)?[ \t]*(\(\))?[ \t]*\{/) {
                         begin_teardown()

@@ -18,6 +18,8 @@
 # Empty until set: teardown deletes them, also when setup skips.
 NOREPO_TMP=""
 STUB_TMP=""
+REPO_TMP=""
+STATE_TMP=""
 
 setup() {
     ROOT="$(git rev-parse --show-toplevel)"

@@ -3,6 +3,9 @@
 # claim prints for open PRs that already edit the claimed files. `gh` is a stub that
 # serves $D/prs and $D/files_<n>, already in the shape the script's --jq yields.
 
+# Empty until set: teardown deletes it, also when setup skips or fails.
+D=""
+
 setup() {
     CORE="$(cd "$BATS_TEST_DIRNAME/../../agents/scripts/core" && pwd)"
     D="$(mktemp -d)"

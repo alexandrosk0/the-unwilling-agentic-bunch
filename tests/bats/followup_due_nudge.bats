@@ -11,6 +11,7 @@
 # Empty until set: teardown deletes them, also when setup skips.
 FAKEBIN=""
 PLANSDIR=""
+CATDIR=""
 
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"

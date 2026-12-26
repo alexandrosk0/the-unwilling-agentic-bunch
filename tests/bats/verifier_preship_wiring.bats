@@ -17,6 +17,9 @@
 #      push. A gate that goes down when an API goes down is worse than no gate.
 #   3. Backend healthy => verdict attached; the score is advisory, only hard_veto blocks.
 
+# Empty until set: teardown deletes it, also when setup skips or fails.
+REPO_TMP=""
+
 setup() {
     # This suite's subject is host content (scripts/), the scripts it pairs with
     # are layer content (agents/). Once the layer is the host's agent-layer/

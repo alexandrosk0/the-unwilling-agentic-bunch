@@ -25,6 +25,9 @@
 # Requires: bash, git, jq, bats.
 # ----------------------------------------------------------------------------
 
+# Empty until set: teardown deletes it, also when setup skips or fails.
+SANDBOX=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     export LIB="$REPO_ROOT/agents/scripts/core/session-registry-lib.sh"

@@ -17,6 +17,9 @@
 # the dirs under test — the outer `bash` stays discoverable on the bats PATH.
 # $LIB is exported in setup() so it survives the narrowed inner PATH.
 
+# Empty until set: teardown deletes it, also when setup skips or fails.
+FAKEBIN=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     export LIB="$REPO_ROOT/agents/scripts/core/lib/resolve-repo.sh"

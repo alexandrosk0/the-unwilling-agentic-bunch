@@ -12,6 +12,9 @@
 # be asserting the guard-hook outcome on a tree the probe rejects for an
 # unrelated reason. The layer states get their own cases below.
 
+# Empty until set: teardown deletes it, also when setup skips or fails.
+TMP_TREE=""
+
 setup() {
     # This suite's subject is host content (scripts/), the scripts it pairs with
     # are layer content (agents/). Once the layer is the host's agent-layer/

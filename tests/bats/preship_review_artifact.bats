@@ -20,6 +20,9 @@
 # Sibling suites: verifier_preship_wiring.bats (the verdict half), review_ack_gate.bats
 # (the commit-side ack).
 
+# Empty until set: teardown deletes it, also when setup skips or fails.
+REPO_TMP=""
+
 setup() {
     # This suite's subject is host content (scripts/), the scripts it pairs with
     # are layer content (agents/). Once the layer is the host's agent-layer/

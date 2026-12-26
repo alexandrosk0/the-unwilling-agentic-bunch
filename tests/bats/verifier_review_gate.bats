@@ -21,6 +21,9 @@
 # ordinary single sample — gating on either would either trust an uncalibrated
 # score or wedge nearly every commit.
 
+# Empty until set: teardown deletes it, also when setup skips or fails.
+REPO_TMP=""
+
 setup() {
     # This suite's subject is host content (scripts/), the scripts it pairs with
     # are layer content (agents/). Once the layer is the host's agent-layer/

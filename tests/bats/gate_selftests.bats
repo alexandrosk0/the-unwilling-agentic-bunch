@@ -13,6 +13,9 @@
 # untracked files in both directions — the mechanism the Windows (MSYS/NTFS)
 # --selftest run relies on, where `[ -x ]` is a shebang heuristic.
 
+# Empty until set: teardown deletes it, also when setup skips or fails.
+TMPREPO=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     SCRIPT="$REPO_ROOT/agents/scripts/core/test-gate-selftests.sh"

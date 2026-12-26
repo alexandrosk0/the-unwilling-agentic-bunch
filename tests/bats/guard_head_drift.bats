@@ -19,6 +19,9 @@
 # Requires: bash, git, jq, bats.
 # ----------------------------------------------------------------------------
 
+# Empty until set: teardown deletes it, also when setup skips or fails.
+SANDBOX=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     export HOOK="$REPO_ROOT/docs/harness/claude-code/hooks/guard-head-drift.sh"

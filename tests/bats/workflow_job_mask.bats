@@ -7,6 +7,9 @@
 # at a throwaway fixture tree (no network).
 # ----------------------------------------------------------------------------
 
+# Empty until set: teardown deletes it, also when setup skips or fails.
+FIX=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     GATE="$REPO_ROOT/agents/scripts/core/test-workflow-job-mask.sh"

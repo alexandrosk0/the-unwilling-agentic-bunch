@@ -16,6 +16,9 @@
 HOST=""
 DECOY=""
 
+# Empty until set: teardown deletes it, also when setup skips or fails.
+SANDBOX=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     CHECKER_SRC="$REPO_ROOT/agents/scripts/core/test_doc_anchors.py"

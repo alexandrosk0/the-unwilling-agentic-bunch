@@ -8,8 +8,9 @@
 # NEVER on the deferred-tier banner, graceful on pre-Status legacy plans, and the
 # secondary cited-PR-not-merged annotation via a STUBBED gh (no network).
 
-# Empty until set: teardown deletes it, also when setup skips.
+# Empty until set: teardown deletes them, also when setup skips or fails.
 FAKEBIN=""
+ACT=""
 
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"

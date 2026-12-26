@@ -178,7 +178,7 @@ setup() { command -v python3 >/dev/null || skip "no python"; WORK="$(mktemp -d)"
 teardown() { [ -z "$WORK" ] || rm -rf "$WORK"; }
 ```
 
-The rule reads every `*.bats` of the tree and runs without shellcheck too. It accepts a variable set in `setup` before the first `skip`, `return` or `exit`, but `setup` also stops on any failing command, so an empty start is safer there too. A variable from `setup_file` is the exception: bats reads the file again for each test, and `X=""` would wipe it, so set it first in `setup_file` instead. The rule does not see a delete inside a helper function, or a false test inside a final `if … fi`.
+The rule reads every `*.bats` of the tree and runs without shellcheck too. `setup` also stops on any failing command, so a value set there counts only if nothing before it can fail: `WORK="$(mktemp -d)"` as its first command is fine. A variable from `setup_file` is the exception: bats reads the file again for each test, and `X=""` would wipe it, so set it first in `setup_file` instead. The rule does not see a delete inside a helper function, or a false test inside a final `if … fi`.
 
 ---
 

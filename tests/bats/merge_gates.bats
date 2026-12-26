@@ -10,6 +10,9 @@
 # Requires: bash, jq (on PATH), bats.
 # ----------------------------------------------------------------------------
 
+# Empty until set: teardown deletes it, also when setup skips or fails.
+STUB_BIN_DIR=""
+
 setup() {
     # The host config's plan_locks.generated_paths must not leak in: no lock can hold a
     # path listed there, so a test's locked file would stop colliding.

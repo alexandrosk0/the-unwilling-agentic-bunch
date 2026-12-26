@@ -8,6 +8,9 @@
 # RC_ADR_ROOT + RC_ADR_BASE_CONTEXTS (no git/network).
 # ----------------------------------------------------------------------------
 
+# Empty until set: teardown deletes it, also when setup skips or fails.
+FIX=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     GATE="$REPO_ROOT/agents/scripts/core/test-required-context-adr-consistency.sh"

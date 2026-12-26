@@ -22,6 +22,9 @@
 # Requires: python3, bats. No jq / gh / network dep.
 # ----------------------------------------------------------------------------
 
+# Empty until set: teardown deletes it, also when setup skips or fails.
+SMATCHET_TEST_TMP=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     export REPO_ROOT

@@ -8,6 +8,9 @@
 # examples, images and deeper hops do not count.
 # ----------------------------------------------------------------------------
 
+# Empty until set: teardown deletes it, also when setup skips or fails.
+FX=""
+
 setup() {
     LAYER_ROOT="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
     GATE="$LAYER_ROOT/agents/scripts/core/test-skill-reachability.sh"
