@@ -51,6 +51,7 @@ AGENTS.md
 # --- deliberately dual-homed runners (host keeps a byte-identical mirror; row 8g) ---
 scripts/dev/project-config.sh
 scripts/dev/test-all.sh
+scripts/dev/run-selftests-parallel.sh
 scripts/dev/test-docs.sh
 
 # --- test fixtures + data the seeded suites read (HAND-MAINTAINED — see CONTRACT above) ---
@@ -101,10 +102,15 @@ tests/bats/all_checks_green.bats
 tests/bats/android_openssl_failfast.bats
 tests/bats/archive_backlog_entry.bats
 tests/bats/auto_merge_arm_guard.bats
+tests/bats/autonomy_mode.bats
+tests/bats/bats_inert.bats
 tests/bats/capture_intent.bats
+tests/bats/check_test_first.bats
 tests/bats/coderabbit_triage.bats
 tests/bats/cr_oob_review_backfill.bats
 tests/bats/dead_export_audit.bats
+tests/bats/develop_tip_required_green.bats
+tests/bats/doc_anchors.bats
 tests/bats/dup_audit.bats
 tests/bats/fail_open_authoring.bats
 tests/bats/fleet_preflight.bats
@@ -114,6 +120,7 @@ tests/bats/function_size.bats
 tests/bats/fuzz_closure_audit.bats
 tests/bats/gate_selftests.bats
 tests/bats/git_janitor.bats
+tests/bats/governance_banner.bats
 tests/bats/guard_head_drift.bats
 tests/bats/guard_plan_lock.bats
 tests/bats/guard_shared_tree.bats
@@ -125,8 +132,10 @@ tests/bats/is_pure_docs_diff.bats
 tests/bats/issue_sweep.bats
 tests/bats/lint_rules.bats
 tests/bats/lock_claim.bats
+tests/bats/lock_release_abandoned.bats
 tests/bats/lock_release_on_close.bats
 tests/bats/lock_staleness_sweep.bats
+tests/bats/locks_render_markdown.bats
 tests/bats/markdown_links.bats
 tests/bats/merge_gates.bats
 tests/bats/merge_snapshot_holes.bats
@@ -134,33 +143,43 @@ tests/bats/merge_watcher.bats
 tests/bats/merge_watcher_integration.bats
 tests/bats/migrate_bugs_to_issues.bats
 tests/bats/oob_label_impl.bats
+tests/bats/open_pr_overlap.bats
+tests/bats/p4_single_spawn.bats
 tests/bats/panel_verdicts.bats
 tests/bats/plan_archival_owed.bats
 tests/bats/plan_index_robustness.bats
 tests/bats/plan_lock_gate.bats
 tests/bats/portable_purity.bats
 tests/bats/postmortem_owed.bats
+tests/bats/pr_batch_guard.bats
 tests/bats/pr_body_edit.bats
 tests/bats/pre_push_guard.bats
 tests/bats/preship_review_artifact.bats
 tests/bats/pretool_workflow_fleet_preflight.bats
 tests/bats/project_config_roots.bats
+tests/bats/relocated_symbol_readers.bats
 tests/bats/repo_health_facts_nudge.bats
 tests/bats/required_context_adr_consistency.bats
 tests/bats/required_context_parity.bats
 tests/bats/resolve_py.bats
 tests/bats/resolve_repo.bats
 tests/bats/review_ack_gate.bats
+tests/bats/review_ack_globs.bats
 tests/bats/review_guard.bats
 tests/bats/run_gate.bats
 tests/bats/run_review.bats
+tests/bats/run_selftests_parallel.bats
 tests/bats/safe_admin_merge.bats
 tests/bats/safe_merge.bats
 tests/bats/script_freshness.bats
+tests/bats/script_unknown_args.bats
 tests/bats/session_registry.bats
 tests/bats/setup_branch_protection.bats
+tests/bats/setup_harness_copy_template.bats
 tests/bats/setup_harness_hooks_path.bats
+tests/bats/setup_harness_render_template.bats
 tests/bats/shell_lint.bats
+tests/bats/skill_reachability.bats
 tests/bats/small_helper_audit.bats
 tests/bats/subsystem_docs.bats
 tests/bats/sync_issue_labels.bats

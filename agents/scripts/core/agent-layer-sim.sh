@@ -330,8 +330,9 @@ main() {
 
     # The lanes must leave the tree as they found it — no tracked file rewritten, no
     # new file outside .gitignore (a rotated applied-*.md, say): in --run-only mode
-    # that tree is published next, and anywhere else it means a test reaches outside
-    # its fixture. Ignored paths (the harness adapters, /build/) are runtime output.
+    # that tree is published next. The bats lane runs its suites in throwaway copies
+    # (run-selftests-parallel.sh), so this does not show a suite that writes outside its
+    # fixture. Ignored paths (the harness adapters, /build/) are runtime output.
     local changed
     if ! changed="$(git -C "$DIR" status --porcelain --untracked-files=all)"; then
         printf '  FAIL  git status failed in %s — cannot show the lanes left it untouched\n' "$DIR" >&2
