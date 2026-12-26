@@ -93,7 +93,8 @@ The loop, per edit:
    changes only the gitlink, so no path-filtered host lane would otherwise fire.
 
 Some files are deliberately **dual-homed** — `scripts/dev/project-config.sh`,
-`scripts/dev/test-all.sh`, `scripts/dev/test-docs.sh`. The host must build with no
+`scripts/dev/test-all.sh`, `scripts/dev/run-selftests-parallel.sh`,
+`scripts/dev/test-docs.sh`. The host must build with no
 dependency on this tree, so it keeps its own copies. **The copy here is canonical**; the
 host copy is a byte-identical mirror, listed in `docs/mirrored-paths.txt` and held by a
 `cmp -s` drift gate. Edit direction is layer-first: change the canonical copy here, and the
