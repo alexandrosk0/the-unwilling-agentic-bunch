@@ -12,6 +12,9 @@
 # Requires: bash, git, python (python3/python), bats.
 # ----------------------------------------------------------------------------
 
+# Empty until set: teardown deletes it, also when setup skips.
+REMOTE_TMP=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     export SCRIPT="$REPO_ROOT/agents/scripts/core/historical-review-survivors.sh"

@@ -54,7 +54,7 @@ setup() {
 }
 
 teardown() {
-    [ -n "${SANDBOX:-}" ] && rm -rf "$SANDBOX"
+    [ -z "${SANDBOX:-}" ] || rm -rf "$SANDBOX"
 }
 
 # Value of one exported root, as printed by a direct (non-sourced) run.

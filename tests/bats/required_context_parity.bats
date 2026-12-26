@@ -13,6 +13,9 @@
 # Requires: bash, python (with PyYAML on the chosen interpreter), bats.
 # ----------------------------------------------------------------------------
 
+# Empty until set: teardown deletes it, also when setup skips.
+WF_DIR=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     export REPO_ROOT
@@ -34,7 +37,7 @@ setup() {
 }
 
 teardown() {
-    [ -n "${WF_DIR:-}" ] && rm -rf "$WF_DIR"
+    [ -z "${WF_DIR:-}" ] || rm -rf "$WF_DIR"
 }
 
 # Run the gate's --check against the synthetic config + workflow fixtures.

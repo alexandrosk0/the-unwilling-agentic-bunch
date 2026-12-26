@@ -1,6 +1,6 @@
 # Shell-script self-review checklist
 
-The rules every `scripts/dev/*.sh` ships through. The five below and rule 10 are the ones to keep in mind while writing; the script header documents all ten. Enforced by `agents/scripts/core/test-shell-lint.sh` (auto-runs via `scripts/dev/test-all.sh` at the pre-push gate). Rules 1 to 5 each close a real CodeRabbit finding class from session 2026-05-28. Plan: [`../plans/shipped/shell-script-self-review-lint.md`](../plans/shipped/shell-script-self-review-lint.md).
+The rules every `scripts/dev/*.sh` ships through. The five below and rules 10 and 11 are the ones to keep in mind while writing; the script header documents all eleven. Enforced by `agents/scripts/core/test-shell-lint.sh` (auto-runs via `scripts/dev/test-all.sh` at the pre-push gate). Rules 1 to 5 each close a real CodeRabbit finding class from session 2026-05-28. Plan: [`../plans/shipped/shell-script-self-review-lint.md`](../plans/shipped/shell-script-self-review-lint.md).
 
 Bypass: `SMATCHET_SKIP_SHELL_LINT=1` (logged; emergency-only).
 
@@ -157,7 +157,28 @@ setup() { command -v python3 >/dev/null || skip "no python"; SANDBOX="$(mktemp -
 teardown() { rm -rf "$SANDBOX"; }
 ```
 
-`BATS_TEST_TMPDIR` needs no cleanup at all. The rule reads every `*.sh`, `*.bash` and `*.bats` of the tree and the git hooks, runs without shellcheck too, and has no exemption: another name always works. It does not see a delete through a second variable, a function argument, `find -delete`, or a `cd` into the directory followed by `rm -rf ./*`. Any other name a suite deletes in `teardown` can be inherited too, so start each one empty at file level.
+`BATS_TEST_TMPDIR` needs no cleanup at all. The rule reads every `*.sh`, `*.bash` and `*.bats` of the tree and the git hooks, runs without shellcheck too, and has no exemption: another name always works. It does not see a delete through a second variable, a function argument, `find -delete`, or a `cd` into the directory followed by `rm -rf ./*`. Rule 11 covers the other names a suite deletes in `teardown`.
+
+---
+
+## 11. A bats `teardown` that is safe after a skip (rule ids `SHELL_LINT_TEARDOWN_STATUS`, `SHELL_LINT_TEARDOWN_UNSET`)
+
+bats runs `teardown` also when `setup` skips or fails. If its last command is `[ … ] && cmd` and the test is false, the skipped test is reported as failed. If it deletes a variable that `setup` had not reached yet, it deletes the path the environment gave that name.
+
+**Bad**:
+```bash
+setup() { command -v python3 >/dev/null || skip "no python"; WORK="$(mktemp -d)"; }
+teardown() { [ -n "${WORK:-}" ] && rm -rf "$WORK"; }
+```
+
+**Good**:
+```bash
+WORK=""
+setup() { command -v python3 >/dev/null || skip "no python"; WORK="$(mktemp -d)"; }
+teardown() { [ -z "$WORK" ] || rm -rf "$WORK"; }
+```
+
+The rule reads every `*.bats` of the tree and runs without shellcheck too. It accepts a variable set in `setup` before the first `skip`, `return` or `exit`, but `setup` also stops on any failing command, so an empty start is safer there too. A variable from `setup_file` is the exception: bats reads the file again for each test, and `X=""` would wipe it, so set it first in `setup_file` instead. The rule does not see a delete inside a helper function, or a false test inside a final `if … fi`.
 
 ---
 

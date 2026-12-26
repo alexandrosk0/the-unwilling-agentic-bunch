@@ -15,6 +15,10 @@
 # Runs against a REAL throwaway git repo — the guard reads git status/ls-files,
 # so a real repo is the faithful fixture.
 
+# Empty until set: teardown deletes them, also when setup skips.
+NOREPO_TMP=""
+STUB_TMP=""
+
 setup() {
     ROOT="$(git rev-parse --show-toplevel)"
     export ROOT

@@ -21,6 +21,9 @@
 
 LANE="Windows-on-ARM native build + ctest (atomics gate, runner-gated)"
 
+# Empty until set: teardown deletes it, also when setup skips.
+FIX=""
+
 setup() {
     SCRIPT="$(git rev-parse --show-toplevel)/agents/scripts/core/develop-tip-required-green.sh"
     command -v jq >/dev/null 2>&1 || skip "jq not on PATH"

@@ -43,7 +43,7 @@ setup() {
 }
 
 teardown() {
-    [ -n "${WORK:-}" ] && rm -rf "$WORK"
+    [ -z "${WORK:-}" ] || rm -rf "$WORK"
 }
 
 # Build a mirror tree at $WORK with the real py + a (possibly tampered) SKILL.md,

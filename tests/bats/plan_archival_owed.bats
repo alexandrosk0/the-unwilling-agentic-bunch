@@ -8,6 +8,9 @@
 # NEVER on the deferred-tier banner, graceful on pre-Status legacy plans, and the
 # secondary cited-PR-not-merged annotation via a STUBBED gh (no network).
 
+# Empty until set: teardown deletes it, also when setup skips.
+FAKEBIN=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     SCRIPT="$REPO_ROOT/agents/scripts/core/plan-archival-owed.sh"

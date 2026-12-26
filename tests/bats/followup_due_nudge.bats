@@ -8,6 +8,10 @@
 # fire), backward-compat (no-trigger entries invisible), and the offline
 # (#N)-grep fallback shape. No network: pr-count uses a fake `gh` on PATH.
 
+# Empty until set: teardown deletes them, also when setup skips.
+FAKEBIN=""
+PLANSDIR=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     SCRIPT="$REPO_ROOT/agents/scripts/core/followup-due-nudge.sh"

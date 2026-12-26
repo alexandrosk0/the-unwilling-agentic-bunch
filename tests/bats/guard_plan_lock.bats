@@ -29,6 +29,9 @@
 # Every other section runs with auto-claim off.
 # ----------------------------------------------------------------------------
 
+# Empty until set: teardown deletes it, also when setup skips.
+PROJ=""
+
 setup() {
     # A hook run takes well over ten seconds in Git Bash (process startup) and
     # under one on Linux, so explicit budgets and wall-clock bounds grow there.

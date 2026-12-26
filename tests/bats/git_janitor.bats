@@ -14,6 +14,10 @@
 # gh + cmake + git are stubbed on PATH so no network / build / HEAD move occurs.
 # The stubs are deliberately minimal — each test sets only what its guard reads.
 
+# Empty until set: teardown deletes them, also when setup fails.
+STUB_BIN=""
+WORKDIR=""
+
 setup() {
     SCRIPT="$(git rev-parse --show-toplevel)/agents/scripts/core/git-janitor.sh"
     export SCRIPT

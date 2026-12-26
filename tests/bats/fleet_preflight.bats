@@ -36,7 +36,7 @@ setup() {
 }
 
 teardown() {
-    [ -n "${FP_DATA:-}" ] && rm -rf "$FP_DATA"
+    [ -z "${FP_DATA:-}" ] || rm -rf "$FP_DATA"
 }
 
 # Write a workflow-script fixture from stdin; echo its absolute path.

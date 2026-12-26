@@ -34,6 +34,9 @@
 # script's `command -v gh` precondition; it records any invocation so case 9 can
 # assert it stayed unused.
 
+# Empty until set: teardown deletes it, also when setup skips.
+TMPDIR_T=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     cd "$REPO_ROOT" || return 1

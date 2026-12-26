@@ -22,6 +22,9 @@
 # Requires: bash, python3 or python (on PATH), bats.
 # ----------------------------------------------------------------------------
 
+# Empty until set: teardown deletes it, also when setup skips.
+PROJ_DIR=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     export REPO_ROOT
@@ -53,7 +56,7 @@ setup() {
 }
 
 teardown() {
-    [ -n "${PROJ_DIR:-}" ] && rm -rf "$PROJ_DIR"
+    [ -z "${PROJ_DIR:-}" ] || rm -rf "$PROJ_DIR"
 }
 
 # Run the redactor over a literal prompt string. Output captured in $output.
