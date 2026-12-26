@@ -15,6 +15,9 @@ UP=Source/UnrealPlugins/P/Source/P/Private/UP.cpp
 MB=Source/Mobile/Android/M.cpp
 UT=Source/UnrealPlugins/P/ThirdParty/X/include/T.h
 
+# Empty until set: teardown deletes it, also when setup skips or fails.
+REPO_TMP=""
+
 setup() {
     LAYER="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
     REPO_TMP="$(mktemp -d)"

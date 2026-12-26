@@ -16,6 +16,9 @@
 #
 # Requires: bash, git, bats.
 
+# Empty until set: teardown deletes it, also when setup skips or fails.
+BASE=""
+
 setup() {
     LAYER_ROOT="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
     SCRIPT="$LAYER_ROOT/agents/scripts/core/setup-harness.sh"

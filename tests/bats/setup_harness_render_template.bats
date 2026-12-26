@@ -8,6 +8,9 @@
 # The lib cases pin lib/render-template.sh; the end-to-end cases run the real
 # setup-harness.sh cursor against both layouts.
 
+# Empty until set: teardown deletes it, also when setup skips or fails.
+TMP_TREE=""
+
 setup() {
     LAYER_ROOT="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
     # shellcheck source=agents/scripts/core/lib/render-template.sh

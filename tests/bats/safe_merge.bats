@@ -15,6 +15,11 @@
 # Requires: bash, jq (on PATH), bats.
 # ----------------------------------------------------------------------------
 
+# Empty until set: teardown deletes them, also when setup skips or fails.
+STUB_BIN_DIR=""
+OBLIG_DIR=""
+SNAP_DIR=""
+
 setup() {
     # Autonomous mode must not leak in either direction: a host whose config
     # turns it on would stamp merges and append grant rows to the REAL ledger.

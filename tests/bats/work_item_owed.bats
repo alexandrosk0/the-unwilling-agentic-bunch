@@ -6,6 +6,9 @@
 # Covers the stage classifier walked backwards (latest artifact wins), the
 # silent-nudge contract on empty/missing items dirs, and the nudge block shape.
 
+# Empty until set: teardown deletes it, also when setup skips or fails.
+ITEMS=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     SCRIPT="$REPO_ROOT/agents/scripts/core/work-item-owed.sh"

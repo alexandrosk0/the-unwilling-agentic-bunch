@@ -16,6 +16,9 @@
 # fixture. base resolution prefers origin/<name>; with no remote it falls back
 # to the local branch, so the suite drives a local `develop` branch.
 
+# Empty until set: teardown deletes it, also when setup skips or fails.
+REPO_TMP=""
+
 setup() {
     SCRIPT="$(git rev-parse --show-toplevel)/agents/scripts/core/is-pure-docs-diff.sh"
     export SCRIPT

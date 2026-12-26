@@ -11,6 +11,10 @@
 #   git -C <integration-tree> merge  -> BLOCKED  (-C points back at shared HEAD)
 # ----------------------------------------------------------------------------
 
+# Empty until set: teardown deletes them, also when setup skips or fails.
+PROJ=""
+WT=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     HOOK="$REPO_ROOT/docs/harness/claude-code/hooks/guard-shared-tree.sh"

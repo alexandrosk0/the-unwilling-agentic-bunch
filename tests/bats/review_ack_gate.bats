@@ -18,6 +18,9 @@
 # Runs against a REAL throwaway git repo (no stubs): the scripts read git diff
 # output and the git index, so a real repo is the faithful fixture.
 
+# Empty until set: teardown deletes it, also when setup skips or fails.
+REPO_TMP=""
+
 setup() {
     # This suite's subject is host content (scripts/), the scripts it pairs with
     # are layer content (agents/). Once the layer is the host's agent-layer/

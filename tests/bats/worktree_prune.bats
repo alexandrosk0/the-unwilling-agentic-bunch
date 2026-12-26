@@ -6,6 +6,11 @@
 # worktree, with `gh` stubbed to report a chosen branch MERGED.
 # ----------------------------------------------------------------------------
 
+# Empty until set: teardown deletes them, also when setup skips or fails.
+MAIN=""
+WT=""
+STUB=""
+
 setup() {
     # This suite's subject is host content (scripts/), the scripts it pairs with
     # are layer content (agents/). Once the layer is the host's agent-layer/

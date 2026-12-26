@@ -17,6 +17,9 @@
 # assertion is what bats scores — the exact shape-G defect this suite tests for.
 # ----------------------------------------------------------------------------
 
+# Empty until set: teardown deletes it, also when setup skips or fails.
+tmp=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     export REPO_ROOT

@@ -366,10 +366,11 @@ suite() { # <file> <lines...>
     [[ -n "$WORK" ]] && rm -rf "$WORK"
     test -n "$WORK" && rm -rf "$WORK"
     [ -n "$WORK" ] && kill "$WORK" 2>/dev/null
+    [ "$WORK" != ";" ] && rm -rf "$WORK"
     [ -n "$WORK" ] && rm -rf "$WORK" # don't; see above
     [ -n "$WORK" ] && { rm -rf "$WORK"; WORK=""; }
 EOF
-    [ "$n" -eq 6 ]
+    [ "$n" -eq 7 ]
 }
 
 @test "rule 11 (teardown status): reads one-line, teardown_file, continued and CRLF forms" {
@@ -449,18 +450,47 @@ EOF
 
 @test "rule 11 (teardown unset): does NOT fire on a variable that always has the suite's own value" {
     local f="$BATS_TEST_TMPDIR/set.bats"
-    suite "$f" 'WORK=""' 'export OUT=""' 'setup() {' '    # skip nothing here' '    SANDBOX="$(mktemp -d)"' \
-        '    export FIX="$SANDBOX/f"' '    command -v jq || skip "no jq"' '}' \
+    suite "$f" 'WORK=""' 'export OUT=""' 'setup() {' '    # skip nothing here' '    unset GIT_DIR; FIX="$BATS_TEST_TMPDIR/f"' \
+        '    export LOG="$(date)"' '    SANDBOX="$(mktemp -d)"' '    command -v jq || skip "no jq"' '}' \
         'teardown() {' '    local dir="$SANDBOX/x"' \
-        '    rm -rf "$WORK" "$OUT" "$SANDBOX" "$FIX" "$dir" "$BATS_TEST_TMPDIR/y"' '    rm -f "$OTHER"' '}'
+        '    rm -rf "$WORK" "$OUT" "$SANDBOX" "$FIX" "$LOG" "$dir" "$BATS_TEST_TMPDIR/y"' '    rm -f "$OTHER"' '}'
     run bash "$LINT" --target "$f"
     echo "$output"
     [ "$status" -eq 0 ]
 }
 
+@test "rule 11 (teardown unset): fires when a command before the assignment can fail" {
+    local first n=0 f="$BATS_TEST_TMPDIR/failed.bats"
+    while IFS= read -r first; do
+        suite "$f" 'setup() {' "$first" '    WORK="$(mktemp -d)"' '}' 'teardown() {' '    rm -rf "$WORK"' '}'
+        run bash "$LINT" --target "$f"
+        echo "[$first] -> $output"
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"failed.bats:6: SHELL_LINT_TEARDOWN_UNSET"* ]]
+        n=$((n + 1))
+    done <<'EOF'
+    ROOT="$(git rev-parse --show-toplevel)"
+    ROOT=`git rev-parse --show-toplevel`
+    cd "$HOME"
+    LC_ALL=C git init -q
+    A=1 && false
+    export A=1 && cd "$HOME"
+    A="${NOPE:?need}"
+    if false; then return 1; fi
+EOF
+    [ "$n" -eq 8 ]
+    # Neither gives teardown a value: local ends with setup, W=x cmd is for cmd only.
+    for first in 'local WORK="$(mktemp -d)"' 'WORK=x true'; do
+        suite "$f" 'setup() {' "    $first" '}' 'teardown() {' '    rm -rf "$WORK"' '}'
+        run bash "$LINT" --target "$f"
+        echo "[$first] -> $output"
+        [[ "$output" == *"failed.bats:5: SHELL_LINT_TEARDOWN_UNSET"* ]]
+    done
+}
+
 @test "rule 11 (teardown unset): reads setup_file, one-line setup and several assignments on a line" {
     local f="$BATS_TEST_TMPDIR/one.bats"
-    suite "$f" 'setup_file() {' '    export OUT="$(mktemp -d)"' '}' 'setup() { echo "skip nothing"; WORK="$(mktemp -d)"; }' \
+    suite "$f" 'setup_file() {' '    export OUT="$(mktemp -d)"' '}' 'setup() { NOTE="skip; nothing"; WORK="$(mktemp -d)"; }' \
         'A=""; B=""' 'teardown() {' '    local c="$A" d="$B"' '    E="$WORK/e"' '    rm -rf "$A" "$B" "$c" "$d" "$E" "$WORK"' '}' \
         'teardown_file() { rm -rf "$OUT"; }'
     run bash "$LINT" --target "$f"

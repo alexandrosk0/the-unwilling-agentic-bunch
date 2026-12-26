@@ -18,6 +18,9 @@
 # Requires: bash, git (>= 2.20 for extensions.worktreeConfig), bats.
 # ----------------------------------------------------------------------------
 
+# Empty until set: teardown deletes it, also when setup skips or fails.
+BASE=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     BASE="$(mktemp -d)"

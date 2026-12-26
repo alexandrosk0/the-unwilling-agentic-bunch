@@ -11,6 +11,9 @@
 #   * SMATCHET_RESOLVE_PY_FORCE_NONE=1 forces the no-python branch (test seam).
 # ----------------------------------------------------------------------------
 
+# Empty until set: teardown deletes it, also when setup skips or fails.
+STUB_DIR=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     export REPO_ROOT

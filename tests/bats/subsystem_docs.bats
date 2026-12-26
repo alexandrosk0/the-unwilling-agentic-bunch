@@ -12,6 +12,9 @@
 # Requires: bash, git, bats.
 # ----------------------------------------------------------------------------
 
+# Empty until set: teardown deletes it, also when setup skips or fails.
+SANDBOX=""
+
 setup() {
     # The host's test-all.sh runs layer suites with PROJECT_ROOT pointed at the
     # layer and SMATCHET_PROJECT_ROOT_OVERRIDE=1; the sandbox below is its own

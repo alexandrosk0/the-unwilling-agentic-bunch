@@ -6,6 +6,9 @@
 # cases pin the edges around it: the not-configured and not-required no-ops, the
 # CLI contract, and the GitHub annotation the WARN-first mode relies on.
 
+# Empty until set: teardown deletes it, also when setup skips or fails.
+FIX=""
+
 setup() {
     ROOT="$(git rev-parse --show-toplevel)"
     SCRIPT="$ROOT/agents/scripts/core/check-test-first.sh"

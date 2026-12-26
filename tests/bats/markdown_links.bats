@@ -11,6 +11,9 @@
 # subsystem leaves scanned from a host fixture (rule 7).
 # ----------------------------------------------------------------------------
 
+# Empty until set: teardown deletes it, also when setup skips or fails.
+FIXTURE_DIR=""
+
 setup() {
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     export REPO_ROOT
