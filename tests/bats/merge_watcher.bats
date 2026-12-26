@@ -2088,6 +2088,39 @@ PY
     [[ "$output" == *"skip stripped ok"* ]]
 }
 
+@test "poll_one keeps the stale Plan-lock green warning of a pass, apart from the status line" {
+    # The warning is on stderr, which a pass otherwise drops: an unattended merge
+    # would never show it. It stays out of last_status_line, whose words the
+    # CodeRabbit and sanitizer classifiers act on.
+    run python - <<'PY'
+import importlib.util, os, sys, tempfile
+sd = os.path.join(os.environ["REPO_ROOT"], "agents", "scripts", "core")
+spec = importlib.util.spec_from_file_location("mw", os.path.join(sd, "merge-watcher.py"))
+m = importlib.util.module_from_spec(spec); sys.modules["mw"] = m; spec.loader.exec_module(m)
+m._pr_lifecycle_state = lambda pr, cp: "OPEN"
+m._poll_owner_repo = lambda pr, cp: ("alexandrosk0", "Smatchet")
+m.ensure_pr_ready_for_review = lambda owner, repo, pr: True
+m._resolve_orch_user = lambda cp: "bats"
+class _Gates:
+    returncode = 0
+    stdout = "Poll 1/1: CI: 3/3 pass (0 fail) | CodeRabbit: COMMENTED (0 actionable)\nGATE_SNAPSHOT cr_override=0 downgraded=\nGATES_PASSED\n"
+    stderr = "INFO: other\nWARN: Plan-lock gate: its green is older than plan-lock(s) sanitizer-lock x. Not blocking.\n"
+m._poll_run_gates = lambda owner, repo, pr, env: _Gates()
+state = m.poll_one({"pr": 996, "clone_path": tempfile.mkdtemp()})
+assert state["last_state"] == "GATES_PASSED", state
+line = state["last_status_line"]
+assert line.startswith("Poll 1/1") and "Plan-lock" not in line, line
+assert not m._looks_like_cr_finding_block(line), line
+assert not m._looks_like_sanitizer_failure(line), line
+assert state["plan_lock_warning"].startswith("WARN: Plan-lock gate: its green is older than plan-lock(s) sanitizer-lock"), state
+_Gates.stderr = ""
+assert "plan_lock_warning" not in m.poll_one({"pr": 996, "clone_path": tempfile.mkdtemp()})
+print("note ok")
+PY
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"note ok"* ]]
+}
+
 @test "poll_one maps merge-gates exit 7 to ACTIONS_UNAVAILABLE and surfaces the ESCALATE diagnosis" {
     # Exit 7 returns before the per-iteration Poll line AND before GATE_CARRY,
     # so stdout is empty and stderr leads with the long BLOCK: required-missing

@@ -98,7 +98,11 @@ if [ "$1" = "api" ]; then
             | jq --arg n "$_proof_name" '{check_runs: (.[$n] // [])}' | jq -r "$_filter"; exit $?
     fi
     case "$2" in
-        */commits/*/check-runs*) echo 4242; exit 0 ;;
+        */commits/*/check-runs*)
+            # The stale-green note's read: $SAM_STUB_PLANLOCK_GREEN_SINCE is the
+            # gate run's start (epoch; unset → no such run).
+            case "$_filter" in *fromdateiso8601*) printf '%s\n' "${SAM_STUB_PLANLOCK_GREEN_SINCE:-}"; exit 0 ;; esac
+            echo 4242; exit 0 ;;
         */check-runs/*/annotations*)
             [ -n "${SAM_STUB_ANNOTATIONS+x}" ] || exit 1
             printf '%s\n' "$SAM_STUB_ANNOTATIONS"; exit 0 ;;
@@ -118,7 +122,7 @@ STUB
 
 teardown() {
     rm -rf "$STUB_BIN_DIR"
-    unset SAM_STUB_PR_DIFF LTC_ROWS_OVERRIDE SAM_STUB_ANNOTATIONS \
+    unset SAM_STUB_PR_DIFF LTC_ROWS_OVERRIDE SAM_STUB_ANNOTATIONS SAM_STUB_PLANLOCK_GREEN_SINCE \
         SAM_STUB_PR_FILES_JSON SAM_STUB_PLAN_FILE SAM_STUB_PROOF_RUNS_JSON
 }
 
@@ -310,6 +314,20 @@ planlock_rollup() {
     run bash "$SCRIPT" 2300
     [ "$status" -eq 0 ]
     [[ "$output" != *"stale red"* ]]
+    [ -f "$MERGE_SENTINEL" ]
+}
+
+@test "a green Plan-lock gate older than a lock on this PR's files warns by slug and still merges" {
+    local rows="$BATS_TEST_TMPDIR/lock-rows" now
+    now="$(date -u +%s)"
+    printf 'claude/other-branch\t%s\tnewer-lock\tdocs/plans/INDEX.md\n' "$now" > "$rows"
+    export LTC_ROWS_OVERRIDE="$rows" SAM_STUB_PR_DIFF="docs/plans/INDEX.md"
+    export SAM_STUB_PLANLOCK_GREEN_SINCE="$((now - 3600))"
+    SAFE_ADMIN_MERGE_STUB_ROLLUP="$(green_rollup | jq -c '.headRefName = "claude/mine"')"
+    export SAFE_ADMIN_MERGE_STUB_ROLLUP
+    run bash "$SCRIPT" 1
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"WARN: Plan-lock gate: its green is older than plan-lock(s) newer-lock "* ]]
     [ -f "$MERGE_SENTINEL" ]
 }
 

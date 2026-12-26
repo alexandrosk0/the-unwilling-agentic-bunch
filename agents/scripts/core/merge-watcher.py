@@ -675,6 +675,15 @@ def poll_one(
     }
     if rerun_commands:
         result["rerun_commands"] = rerun_commands
+    if gates.returncode == 0:
+        # A pass drops stderr, so an unattended merge would never show that the
+        # Plan-lock green is older than a lock. Its own key, never part of
+        # last_status_line: classifiers search that line for words such as
+        # "block" or "sanitizer" and act on a match, on a pass too.
+        for ln in gates.stderr.splitlines():
+            if ln.startswith("WARN: Plan-lock gate:"):
+                result["plan_lock_warning"] = ln.strip()[:500]
+                break
     # GATE_CARRY — the poll emits "GATE_CARRY nudge_head=… stale_head=… stale_streak=…"
     # before its blocked return so the watcher can persist the once-per-HEAD nudge
     # guard + STALE streak across cycles (the in-process locals reset under
@@ -3339,6 +3348,8 @@ def process_registered_pr(entry: dict[str, Any]) -> dict[str, Any]:
     gate_snapshot = state.pop("gate_snapshot", None)
     # Phase 2 — PASS-branch auto-merge + cascade.
     if state.get("last_state") == "GATES_PASSED":
+        if state.get("plan_lock_warning"):
+            print(f"  PR#{state['pr']:<6} {state['plan_lock_warning']}")
         extras = handle_pass(entry, gate_snapshot=gate_snapshot)
         state.update(extras)
         if extras.get("merge_action") == "merged":

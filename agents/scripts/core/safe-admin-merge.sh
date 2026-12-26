@@ -191,7 +191,7 @@ fi
 # above — single-sourced so both merge paths accept the same attestations.
 for _sam_fn in _mg_planlock_recheck_detail _mg_planlock_verdict_report \
                _mg_planlock_colliding_slugs _mg_planlock_slug_report \
-               _mg_plan_proof_decide; do
+               _mg_planlock_stale_green_note _mg_plan_proof_decide; do
     if [ -z "${_MG_JQ_DISPOSITION_DEF:-}" ] || ! command -v "$_sam_fn" >/dev/null 2>&1; then
         echo "safe-admin-merge: merge-gates.sh did not provide the disposition reader / Plan-lock re-check ($_sam_fn) — refusing (fail-closed)." >&2
         exit 2
@@ -1216,6 +1216,11 @@ main() {
             case "$sans_verdict" in BLOCK*) cr_waived_red=1 ;; esac
         fi
     fi
+
+    # A green Plan-lock gate older than a lock on this PR's files: the poller's
+    # own note, a WARN that never refuses.
+    _mg_planlock_stale_green_note "$pp_owner" "$pp_repo" "$pr" \
+        "$(printf '%s' "$view_json" | jq -r '.headRefName // ""' 2>/dev/null)" "$pp_sha"
 
     echo "GREEN — PR #$pr: every required-or-allow-listed check is green (genuine stale-BLOCKED carve-out)."
     if [ "${SAFE_ADMIN_MERGE_DRY_RUN:-}" = "true" ]; then

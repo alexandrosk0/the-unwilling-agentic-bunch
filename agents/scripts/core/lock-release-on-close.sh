@@ -15,8 +15,10 @@
 #   bash agents/scripts/core/lock-release-on-close.sh --branch <head-ref>
 #       Release every lock whose claim.json `.branch` equals <head-ref>.
 #       Called by .github/workflows/lock-cleanup.yml on every PR close.
-#   bash agents/scripts/core/lock-release-on-close.sh --slug <slug>
-#       Release one lock by slug, whatever branch claimed it. Called by
+#   bash agents/scripts/core/lock-release-on-close.sh --slug <slug> [--expect-sha <commit>]
+#       Release one lock by slug, whatever branch claimed it; with --expect-sha
+#       only while it is still at that commit (what lock-release-abandoned.sh
+#       checked). Called by
 #       .github/workflows/lock-release-dispatch.yml — the release path for a
 #       lock whose branch never opened a PR (tooling backlog
 #       2026-08-17-abandoned-lock-from-unpushed-branch-has-no-agent-release-path).
@@ -64,21 +66,25 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SLUG_RE='^[a-z0-9][a-z0-9-]{0,63}$'
 
 usage() {
-    echo "usage: bash agents/scripts/core/lock-release-on-close.sh --branch <head-ref> | --slug <slug> | --check-open <head-ref>" >&2
+    echo "usage: bash agents/scripts/core/lock-release-on-close.sh --branch <head-ref> | --slug <slug> [--expect-sha <commit>] | --check-open <head-ref>" >&2
     exit 2
 }
 
 mode=""
 target=""
+expect=""
+expect_set=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --branch) [ "$#" -ge 2 ] || usage; mode="branch"; target="$2"; shift 2 ;;
         --branch=*) mode="branch"; target="${1#--branch=}"; shift ;;
         --slug) [ "$#" -ge 2 ] || usage; mode="slug"; target="$2"; shift 2 ;;
         --slug=*) mode="slug"; target="${1#--slug=}"; shift ;;
+        --expect-sha=*) expect="${1#--expect-sha=}"; expect_set=1; shift ;;
+        --expect-sha) [ "$#" -ge 2 ] || usage; expect="$2"; expect_set=1; shift 2 ;;
         --check-open) [ "$#" -ge 2 ] || usage; mode="check"; target="$2"; shift 2 ;;
         --check-open=*) mode="check"; target="${1#--check-open=}"; shift ;;
-        -h|--help) sed -n '2,62p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,61p' "$0"; exit 0 ;;
         *) usage ;;
     esac
 done
@@ -86,6 +92,11 @@ if [ -z "$mode" ] || [ -z "$target" ]; then usage; fi
 
 if [ "$mode" = "slug" ] && ! printf '%s' "$target" | grep -qE "$SLUG_RE"; then
     echo "lock-release-on-close: invalid slug '$target' — must match [a-z0-9][a-z0-9-]{0,63}" >&2
+    exit 2
+fi
+
+if [ "$expect_set" -eq 1 ] && { [ "$mode" != "slug" ] || [[ ! "$expect" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; }; then
+    echo "lock-release-on-close: --expect-sha needs --slug and a full hex commit id, got '$expect'" >&2
     exit 2
 fi
 
@@ -209,7 +220,12 @@ if [ "$mode" = "slug" ]; then
         echo "::error::Could not fetch ${ref} from ${remote}."
         exit 3
     fi
-    _release "$target" "$(git rev-parse "$ref")"
+    sha="$(git rev-parse "$ref")"
+    if [ "$expect_set" -eq 1 ] && [ "$sha" != "$expect" ]; then
+        echo "::notice::${ref} is at ${sha}, not the expected ${expect}; it was updated or re-claimed, so it is left as is."
+        exit 0
+    fi
+    _release "$target" "$sha"
     exit $?
 fi
 
