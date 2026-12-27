@@ -1132,6 +1132,47 @@ writes() { cat "$STUB/writes" 2>/dev/null || true; }
     [ "$(cat "$STUB/writes")" = $'success\npending' ]
 }
 
+@test "live: a green is withheld when a check or run changed after it was read, and taken back when that came during the write" {
+    # Another evaluation that saw the change writes nothing if "pending" already stands.
+    local n want
+    replay final "$GREEN_EDIT"
+    # The 2nd read comes right before the green, the 3rd right after it.
+    while read -r n want; do
+        stub_gh; serve; serve_run 1 completed
+        jq '.check_runs[0] |= (.id += 1000000 | .status = "queued" | .conclusion = null)' "$STUB/checks.json" > "$STUB/checks.$n.json"
+        run_live ACG_REQUIRED_CONTEXTS=
+        [ "$status" -eq 0 ]
+        [ "$(writes | tr '\n' ' ')" = "$want " ]
+        # A re-run that has no check yet shows only in the runs.
+        stub_gh; serve; serve_run 1 completed
+        jq '.workflow_runs[0] |= (.run_attempt = 2 | .status = "queued" | .conclusion = null)' "$STUB/runs.json" > "$STUB/runs.$n.json"
+        run_live ACG_REQUIRED_CONTEXTS=
+        [ "$status" -eq 0 ]
+        [ "$(writes | tr '\n' ' ')" = "$want " ]
+        # One that cannot be read is no proof.
+        stub_gh; serve; serve_run 1 completed
+        touch "$STUB/checks.$n.fail" "$STUB/checks.$(( n + 1 )).fail" "$STUB/checks.$(( n + 2 )).fail"
+        run_live ACG_REQUIRED_CONTEXTS=
+        [ "$status" -eq 2 ]
+        [ "$(writes | tr '\n' ' ')" = "$want " ]
+    done <<'EOF'
+2 pending
+3 success pending
+EOF
+    # An advisory check and the aggregate's own runs are no change.
+    stub_gh; serve; serve_run 1 completed
+    jq '.check_runs += [{id: 1, name: "x (advisory)", status: "queued", check_suite: {id: 1}}]' "$STUB/checks.json" | tee "$STUB/checks.2.json" > "$STUB/checks.3.json"
+    jq '.workflow_runs += [{id: 9, name: "All checks green", path: ".github/workflows/all-checks-green.yml", status: "queued"}]' "$STUB/runs.json" | tee "$STUB/runs.2.json" > "$STUB/runs.3.json"
+    run_live ACG_REQUIRED_CONTEXTS=
+    [ "$(writes)" = success ]
+    # A required one is judged whatever its name says.
+    jq '.check_runs += [{id: 1, name: "x (advisory)", status: "completed", conclusion: "success", check_suite: {id: 1}}]' "$STUB/checks.json" | keep checks.json
+    rm -f "$STUB"/*.count "$STUB/writes"
+    jq '{statuses}' "$SNAP" > "$STUB/status.json"
+    run_live ACG_REQUIRED_CONTEXTS="x (advisory)"
+    [ "$(writes)" = pending ]
+}
+
 @test "live: a commit status that turns red during the evaluation is judged, or withholds the green" {
     # A CR finding gate run posts its red status and ends green, so its run and job say nothing.
     local red='.statuses |= map(if .context == "CR findings (0 actionable)" then .state = "failure" else . end)'

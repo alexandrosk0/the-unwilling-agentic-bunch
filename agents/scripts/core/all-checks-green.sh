@@ -104,15 +104,16 @@
 #     write counts as later. The full report goes to the job log and summary.
 #   * Green needs the head to hold still. The aggregate's own status is read before
 #     everything but the PRs, and right before a green is published the PRs and then all
-#     statuses are read again. The verdict is pending if a label, a body or the head
-#     changed, if anyone else has written the aggregate since, or if another status changed
-#     state. The usual other writer is the CR finding gate: a required job, so it blocks
-#     while queued, and its first step puts the aggregate back to pending when a PR
-#     changes or gets a review; its end evaluates again. A reset between this last read and the write is
-#     hidden by the newer green, so the statuses are read once more after it, and the
-#     green is taken back if one was hidden or if another status changed. The gate run that
-#     posted the reset normally still blocks at that time. What remains: a red that lands
-#     after that read, until the evaluation its own event or run starts.
+#     statuses, workflow runs and check runs are read again. The verdict is pending if a
+#     label, a body or the head changed, if anyone else has written the aggregate since, or
+#     if another status, run or check changed. The usual other writer is the CR finding
+#     gate: a required job, so it blocks while queued, and its first step puts the aggregate
+#     back to pending when a PR changes or gets a review; its end evaluates again. A reset
+#     between this last read and the write is hidden by the newer green, so the statuses,
+#     runs and checks are read once more after it, and the green is taken back if one was
+#     hidden or if any of them changed. The gate run that posted the reset normally still
+#     blocks at that time. What remains: a red that lands after that read, until the
+#     evaluation its own event or run starts.
 #   * ACG_DONE_RUN_ID / _ATTEMPT / _CONCLUSION: the workflow run whose completion
 #     triggered this evaluation. It counts as finished, with that conclusion, even if
 #     the runs list still lags: no later event would correct that pending verdict. A
@@ -121,8 +122,11 @@
 #     seconds, default 30) -> the aggregate is published
 #     as pending, so an earlier green cannot outlive it, and exit 2. Re-running the
 #     job clears it, as does the next evaluation.
-#   * Evaluations of one commit must not overlap (a slow one could publish an older
-#     verdict last): the workflow's per-commit concurrency group serializes them.
+#   * Evaluations of one commit may overlap (a sweep outside the workflow's per-commit
+#     concurrency group). An older pending or red can then be published last, which blocks
+#     until the next evaluation; an older green cannot stand, because of the reads above.
+#     An evaluation that finds its verdict already on the head writes nothing, so the other
+#     one must see the change itself, not only the write.
 #
 # STUCK MODE: --list-stuck (env ACG_REPO, GH_TOKEN with read scopes) prints a JSON
 # array of the open PR heads whose aggregate is missing, unfinished or older than
@@ -618,6 +622,31 @@ fetch_prs() {
 
 STATUS_FIELDS='{id, context, state, description, created_at, updated_at}'
 
+# fetch_runs / fetch_checks <kind> — the head's workflow runs / check runs, as judged.
+fetch_runs() {
+    fetch_list "$1" "repos/$REPO/actions/runs?head_sha=$SHA" '.workflow_runs' \
+        "{id, name, path, html_url, run_attempt, status, conclusion}
+         | if .id == $DONE_RUN_ID and (.run_attempt // 1) <= $DONE_RUN_ATTEMPT and .status != \"completed\"
+           then .status = \"completed\" | .conclusion = (\"$DONE_RUN_CONCLUSION\" | if . == \"\" then null else . end) else . end"
+}
+fetch_checks() {
+    fetch_list "$1" "repos/$REPO/commits/$SHA/check-runs?filter=all" '.check_runs' \
+        '{id, name, status, conclusion, started_at, completed_at, details_url, app: {id: .app.id}, check_suite: {id: .check_suite.id}}'
+}
+
+# checks_moved — read both again: 0 when any is new, gone or in another state than the ones
+# judged, 1 when none is, and closed when that cannot be read. Advisory checks that
+# are not required and this workflow's own runs cannot change the verdict.
+checks_moved() {
+    fetch_runs runs.now || fail_closed "the head's workflow runs could not be read again"
+    fetch_checks checks.now || fail_closed "the head's check runs could not be read again"
+    ! jq -en --arg selfwf "$SELF_WORKFLOW" --arg self "$SELF_NAME" --argjson req "$REQ" --slurpfile r "$WORK/runs.json" --slurpfile rn "$WORK/runs.now.json" \
+        --slurpfile c "$WORK/checks.json" --slurpfile cn "$WORK/checks.now.json" '
+        def runs: map(select((.path // "") | split("@")[0] != $selfwf) | [.id, .run_attempt, .status, .conclusion]) | sort;
+        def checks: map(select(.name != $self and ((.name | ascii_downcase | contains("advisory") | not) or (.name | IN($req[]?)))) | [.id, .status, .conclusion]) | sort;
+        ($r[0] | runs) == ($rn[0] | runs) and ($c[0] | checks) == ($cn[0] | checks)' >/dev/null
+}
+
 # list_stuck — see STUCK MODE above. A head that cannot be read is skipped with a
 # note (the next sweep retries it); the rest are still listed. The heads are taken
 # in random order, so those past the cap are not the same ones every time.
@@ -658,14 +687,8 @@ fetch_list own "repos/$REPO/commits/$SHA/status" '.statuses' "$STATUS_FIELDS" \
     || fail_closed "the head's commit statuses could not be read"
 # Workflow runs before check runs: a run that finishes between the two reads is then seen
 # as unfinished, and its own completion event evaluates again.
-fetch_list runs "repos/$REPO/actions/runs?head_sha=$SHA" '.workflow_runs' \
-    "{id, name, path, html_url, run_attempt, status, conclusion}
-     | if .id == $DONE_RUN_ID and (.run_attempt // 1) <= $DONE_RUN_ATTEMPT and .status != \"completed\"
-       then .status = \"completed\" | .conclusion = (\"$DONE_RUN_CONCLUSION\" | if . == \"\" then null else . end) else . end" \
-    || fail_closed "the head's workflow runs could not be read"
-fetch_list checks "repos/$REPO/commits/$SHA/check-runs?filter=all" '.check_runs' \
-    '{id, name, status, conclusion, started_at, completed_at, details_url, app: {id: .app.id}, check_suite: {id: .check_suite.id}}' \
-    || fail_closed "the head's check runs could not be read"
+fetch_runs runs || fail_closed "the head's workflow runs could not be read"
+fetch_checks checks || fail_closed "the head's check runs could not be read"
 # The statuses to judge last: a job that posts one ends after it.
 fetch_list stats "repos/$REPO/commits/$SHA/status" '.statuses' "$STATUS_FIELDS" \
     || fail_closed "the head's commit statuses could not be read"
@@ -716,6 +739,10 @@ if [ "$worst" = success ]; then
         worst=pending
         title="Another commit status changed during the evaluation"
         echo "$title. The event of that change, or the end of the run that posted it, evaluates again." >> "$WORK/summary"
+    elif checks_moved; then
+        worst=pending
+        title="A check or workflow run changed during the evaluation"
+        echo "$title. The end of that run evaluates again." >> "$WORK/summary"
     fi
 fi
 cat "$WORK/summary"
@@ -724,17 +751,20 @@ rm -f "$WORK/written.json"
 publish "$worst" "$title" || fail_closed "the $worst verdict could not be published"
 if [ "$worst" = success ] && [ -e "$WORK/written.json" ]; then
     # A reset between the last read and that write is older than the green, which hides it;
-    # another status may have changed in that moment too.
+    # another status or check may have changed in that moment too. An overlapping evaluation
+    # that saw such a change leaves no trace if the verdict before the green already said so.
+    moved=false
+    if checks_moved; then moved=true; fi
     rest_get "repos/$REPO/commits/$SHA/statuses?per_page=100&page=1" "$WORK/after.json" \
         || fail_closed "the head's commit statuses could not be read after the green"
-    if ! jq -en --arg self "$SELF_NAME" --slurpfile a "$WORK/last.json" --slurpfile w "$WORK/written.json" --slurpfile n "$WORK/after.json" \
+    if "$moved" || ! jq -en --arg self "$SELF_NAME" --slurpfile a "$WORK/last.json" --slurpfile w "$WORK/written.json" --slurpfile n "$WORK/after.json" \
         "$JQ_OWN"' (($a[0] | own_status | .id?) // 0) as $seen
         | ($a[0] | map({key: .context, value: .state}) | from_entries) as $was
         | all($n[0][]; .context != $self or .id <= $seen or .id == $w[0].id)
           and all($n[0] | group_by(.context)[] | max_by(.id);
                   .context == $self or (.context | ascii_downcase | contains("advisory")) or .state == $was[.context])' >/dev/null; then
         worst=pending
-        title="The pull request or another status changed while the green was written"
+        title="The pull request, a check or another status changed while the green was written"
         write_status "$worst" "$title" || fail_closed "the green could not be taken back"
     fi
 fi
