@@ -132,7 +132,7 @@ if (!zones) {
     'Return one entry per zone: name (short subsystem name), dir (the repo-relative ' +
     'source directory the rules govern), leaf (the repo-relative path to that AGENTS.md). ' +
     'Do NOT edit anything. An empty list is a valid answer if the repo has no leaf AGENTS.md.'
-  const discovered = await agent(discoverPrompt, { label: 'discover-zones', phase: 'Discover', schema: ZONES })
+  const discovered = await agent(discoverPrompt, { label: 'discover-zones', phase: 'Discover', model: 'sonnet', effort: 'low', schema: ZONES })
   zones = (discovered && Array.isArray(discovered.zones)) ? discovered.zones : []
 }
 

@@ -39,7 +39,7 @@ All clarifications that the orchestrator anticipates needing are batched **once 
 
 **Do-not-pause checklist** — stages where the model is most likely to incorrectly pause for confirmation. At each of these, proceed automatically unless a defined exception applies:
 
-1. **After opening the PR**: start `agents/scripts/core/merge-gates.sh` polling immediately. DO NOT ask "should I poll?" or "will you check manually?"
+1. **After opening the PR**: start `agents/scripts/core/merge-gates.sh` polling immediately. DO NOT ask "should I poll?" or "will you check manually?" Run one poller per PR (`safe-merge.sh` when the merge is already authorised: it polls itself; otherwise `merge-gates.sh`) as a background command and let its exit wake you: no hand-written `sleep` loop and no repeated `gh pr checks` / `gh run view` beside it. Before starting a replacement, confirm the old poller process is gone. If the app also sends CI events for that PR, act on a new failure, conflict or comment, and answer an event that repeats a known state in one line.
 2. **After CodeRabbit posts actionable findings**: fetch the CR comments, assess each finding, fix valid ones, push, and resume polling. DO NOT ask the user whether to address CR findings.
 3. **After `GATES_PASSED`**: squash-merge immediately (when authorised). DO NOT ask "should I merge now?"
 

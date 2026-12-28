@@ -213,6 +213,19 @@ _clear_dir_link() {
   fi
 }
 
+# A saved workflow in .claude/workflows/ that is a plain file differing from its
+# source is a stale copy: a hardlink left behind by a submodule update (new
+# inodes) or an old cp fallback. link_file skips anything that exists, so the
+# old script, with its old model pins, would keep running by name. Remove it so
+# link_file relinks. A current hardlink or copy compares equal and stays.
+refresh_stale_workflow() {
+  local dst="$1" src="$2"
+  if [[ -f "$dst" && ! -L "$dst" ]] && ! cmp -s "$src" "$dst"; then
+    echo "  refresh    $dst (stale copy replaced)"
+    rm -f "$dst"
+  fi
+}
+
 # Idempotent file link.
 link_file() {
   local link="$1" target="$2"
@@ -231,7 +244,10 @@ link_file() {
     link_win="$(to_win_path "$link")"
     target_win="$(to_win_path "$(_layer_src "$target")")"
     if ! cmd.exe //c mklink "$link_win" "$target_win" >/dev/null 2>&1; then
-      cmd.exe //c mklink //H "$link_win" "$target_win" >/dev/null
+      # Copy when the hardlink fails too (as link_agents does): a destination that
+      # refresh_stale_workflow just removed must not stay missing or abort setup.
+      cmd.exe //c mklink //H "$link_win" "$target_win" >/dev/null 2>&1 \
+        || cp "$(_layer_src "$target")" "$link"
     fi
   else
     ln -s "$(realpath --relative-to="$(dirname "$link")" "$(_layer_src "$target")" 2>/dev/null || _layer_src "$target")" "$link"
@@ -478,6 +494,7 @@ PY
   if [[ -d "$ROOT/agents/_shared/workflows" ]]; then
     for wf in "$ROOT"/agents/_shared/workflows/*.js; do
       [[ -e "$wf" ]] || continue
+      refresh_stale_workflow ".claude/workflows/$(basename "$wf")" "$wf"
       link_file ".claude/workflows/$(basename "$wf")" "agents/_shared/workflows/$(basename "$wf")"
     done
   fi
@@ -490,6 +507,7 @@ PY
   if [[ -d "$PROJECT_ROOT/agents/project/workflows" ]]; then
     for wf in "$PROJECT_ROOT"/agents/project/workflows/*.js; do
       [[ -e "$wf" ]] || continue
+      refresh_stale_workflow ".claude/workflows/$(basename "$wf")" "$wf"
       link_file ".claude/workflows/$(basename "$wf")" "$wf"
     done
   fi
