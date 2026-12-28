@@ -22,3 +22,7 @@ exhaustive), and as the fallback when semantic search is unavailable.
 - Subagents may call grep directly — pass the task description.
 - Reserve Agent(Explore) for broad fan-out; a targeted Grep answers a
   single "who calls X / where is X" question more cheaply.
+
+## Status calls
+
+Each tool turn re-reads the whole context. Send a task-list update (`TaskUpdate`, `update_plan` or the harness's equivalent) in the same tool block as the next real call, never alone. To wait on a background task or another session, end the turn or use one blocking wait, not repeated status calls.
