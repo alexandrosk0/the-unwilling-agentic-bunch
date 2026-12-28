@@ -13,7 +13,7 @@
 #   4. sha256 verify within 10 lines after `curl -o <path>` / `--output <path>`.
 #   5. --key=value ↔ --key value parity when the flag takes a value.
 #   6. pipefail and `head` — in a script using `set -o pipefail`, a pipeline with a
-#      `| head` stage whose status is not replaced (`|| true`, `|| x=…`, `|| echo …`). head closes the pipe early, the producer
+#      `| head` stage whose status is not dropped with `|| true` or `|| :`. head closes the pipe early, the producer
 #      gets SIGPIPE (141), and under pipefail that is the status of the whole pipeline,
 #      wherever head stands in it: with `set -e` an assignment aborts the script. CI
 #      only, msys bash ignores SIGPIPE. Demand `|| true`, or no pipe.
@@ -335,8 +335,8 @@ scan_teardown() {
 # for a head and "<line>:<file>:QUIET" for a grep -q or -m whose status may count. Reads
 # commands, not lines: quoted text, comments and heredoc bodies are left out, code in a
 # "$(…)" is kept, a bar in a case pattern or in [[ ]] is no pipe, and a command continued
-# over several lines is one command. Prints "<line>:<file>:LOST" when a quote, heredoc or
-# case never ends, as what comes after it was not read, or not read right.
+# over several lines is one command. Prints "<line>:<file>:LOST" when a quote, heredoc,
+# case or [[ never ends, as what comes after it was not read, or not read right.
 # Only a file that sets pipefail counts: without it a pipeline reports its last command.
 # A library runs under the options of its caller: a file in lib/ or lint-rules.d/, or one
 # that a script with pipefail names in a source command or a "shellcheck source=" line.
@@ -351,18 +351,19 @@ scan_early_close() {
             word[depth] = last[depth] = ""
         }
         function push(kind,    inside) {
-            inside = kind == "paren" && in_test[depth]
+            inside = kind ~ /paren|arith/ && in_test[depth] ? 2 : 0
             stack[++depth] = kind
             clear_level()
             in_test[depth] = inside
         }
+        function at_command() { return last[depth] ~ /^([;&|({!]?|then|do|else|if|elif|while|until|time)$/ }
         function end_word(    w) {
             w = word[depth]
             if (w == "") return
             word[depth] = ""
-            if (w == "esac" && cases[depth] && (pattern[depth] || last[depth] ~ /^[;]?$/)) { cases[depth]--; pattern[depth] = 0 }
+            if (w == "esac" && cases[depth] && (pattern[depth] || last[depth] ~ /^(;|}|fi|done|esac)?$/)) { cases[depth]--; pattern[depth] = 0 }
             else if (!pattern[depth]) {
-                if (w == "case" && last[depth] ~ /^([;&|({!]?|then|do|else|if|elif|while|until|time)$/) { cases[depth]++; want_in[depth] = 1 }
+                if (w == "case" && at_command()) { cases[depth]++; want_in[depth] = 1 }
                 else if (w == "in" && want_in[depth]) { want_in[depth] = 0; pattern[depth] = 1; nested[depth] = 0 }
             }
             last[depth] = w
@@ -370,6 +371,7 @@ scan_early_close() {
         # Adds one character of code and follows the words it makes.
         function add(c) {
             if (c ~ /[A-Za-z0-9_]/) { word[depth] = word[depth] c; command = command c; return }
+            if (c == "=" && word[depth] == "case") word[depth] = "_"
             end_word()
             if (c == ";" && last[depth] == ";" && cases[depth]) { pattern[depth] = 1; nested[depth] = 0 }
             if (c == "|" && (pattern[depth] || (in_test[depth] && !double_bar))) c = "/"
@@ -386,10 +388,11 @@ scan_early_close() {
                 rest = substr(rest, RSTART + 1)
                 if (ahead == "|") continue
                 sub(/[ \t]--[ \t].*/, "", stage)
-                # Only a || that replaces the status of this pipeline, or of its $( ), helps:
-                # with "|| exit 1" a pipeline that did its work still ends the script.
+                # Only "|| true" or "|| :" after this pipeline, or after its $( ), helps: any
+                # other command also runs when the pipeline did its work, so "|| exit 1" ends
+                # the script and "|| x=" or "|| echo none" spoils the result.
                 if (stage !~ /grep/) {
-                    if (behind !~ /^([^;)&|]|>&|&>|[|]&?[^|;)&])*[)]?([^;)&|]|>&|&>)*[|][|][ \t]*(true|:|echo|printf|[A-Za-z_][A-Za-z0-9_]*=)([^A-Za-z0-9]|$)/) report(line, "HEAD")
+                    if (behind !~ /^([^;)&|]|>&|&>|[|]&?[^|;)&])*[)]?([^;)&|]|>&|&>)*[|][|][ \t]*(true|:)([ \t;)}&]|$)/) report(line, "HEAD")
                 } else if (stage ~ /[ \t](-[A-Za-z]*[qm]|--quiet|--silent|--max-count)/ &&
                            behind !~ /^[ \t]*[|][|][ \t]*(true|:)([ \t;)}]|$)/) report(line, "QUIET")
             }
@@ -404,7 +407,7 @@ scan_early_close() {
             if (file == "") return
             end_command()
             if (waits) report(opened, "LOST")
-            else if (cases[0] || (depth && stack[depth] ~ /single|ansi|double|brace/)) report(first, "LOST")
+            else if (cases[0] || in_test[0] || (depth && stack[depth] ~ /single|ansi|double|brace/)) report(first, "LOST")
         }
         # Remembers the names of the *.sh files a line sources.
         function note_sourced(text,    name) {
@@ -445,7 +448,7 @@ scan_early_close() {
                 else if (c == "\047") { add("_"); push("single") }
                 else if (c == "#" && (i == 1 || substr(text, i - 1, 1) ~ /[ \t;(]/)) return 0
                 else if (substr(text, i, 3) == "<<<") { add("<"); add("<"); add("<"); i += 2 }
-                else if (two == "<<" && !(depth > 1 && stack[depth] == "paren" && stack[depth - 1] ~ /paren|subst/) &&
+                else if (two == "<<" && top != "arith" &&
                          match(substr(text, i), /^<<-?[ \t]*("[^"]+"|\047[^\047]+\047|\\?[A-Za-z_][A-Za-z0-9_.-]*)/)) {
                     tag = substr(text, i, RLENGTH)
                     i += RLENGTH - 1
@@ -453,8 +456,13 @@ scan_early_close() {
                     gsub(/["\047\\]/, "", tag)
                     waiting[++waits] = tag
                     opened = FNR
-                } else if (two == "[[" && substr(text, i + 2, 1) ~ /^[ \t]?$/ && !pattern[depth]) { add("_"); in_test[depth] = 1; i++ }
-                else if (two == "]]" && in_test[depth] && (i == 1 || substr(text, i - 1, 1) ~ /[ \t]/)) { add("_"); in_test[depth] = 0; i++ }
+                } else if (two == "[[" && substr(text, i + 2, 1) ~ /^[ \t]?$/ && !pattern[depth] && at_command()) {
+                    if (in_test[depth]) report(first, "LOST")
+                    add("_")
+                    in_test[depth] = 1
+                    i++
+                }
+                else if (two == "]]" && in_test[depth] && (i == 1 || substr(text, i - 1, 1) ~ /[ \t)]/)) { add("_"); in_test[depth] = 0; i++ }
                 else if (c == "(" || c == ")") {
                     end_word()
                     if (pattern[depth]) {
@@ -462,9 +470,9 @@ scan_early_close() {
                         if (c == "(") { if (last[depth] !~ /^(in|;|&)?$/) nested[depth]++ }
                         else if (nested[depth]) nested[depth]--
                         else { pattern[depth] = 0; add(";"); last[depth] = "" }
-                    } else if (c == "(") { command = command c; push(substr(text, i - 1, 2) == "$(" ? "subst" : "paren") }
+                    } else if (c == "(") { command = command c; push(substr(text, i - 1, 2) == "$(" ? "subst" : (top == "arith" || (i > 1 && substr(text, i - 1, 1) == "(") ? "arith" : "paren")) }
                     else {
-                        if (top == "paren" || top == "subst") { if (cases[depth]) report(first, "LOST"); depth-- }
+                        if (top ~ /paren|arith|subst/) { if (cases[depth] || in_test[depth] == 1) report(first, "LOST"); depth-- }
                         command = command c
                         last[depth] = "_"
                     }
@@ -568,7 +576,7 @@ while IFS=: read -r lno file finding; do
             ;;
         LOST)
             emit_wide "$file" "$lno" "SHELL_LINT_UNREAD" \
-                "a quote, heredoc or case that starts here never ends for rules 6 and 12, so what follows was not checked; write it in a simpler form"
+                "a quote, heredoc, case or [[ that starts here never ends for rules 6 and 12, so what follows was not checked; write it in a simpler form"
             ;;
     esac
 done <<<"$early_hits"

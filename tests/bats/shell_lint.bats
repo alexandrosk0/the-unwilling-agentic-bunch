@@ -617,7 +617,7 @@ LINES
         'echo "write a | grep -q x"' \
         'cat > stub <<EOF' 'a | grep -q x' 'EOF' "cat > stub <<'END-OF'" 'a | grep -q x' 'END-OF' \
         'case "$1" in cat|head) ok ;; tail|head|sort) ok ;; (cat|head) ok ;; esac' \
-        'if [[ $x =~ ^[[:space:]]*(tail|head)$ ]]; then ok; fi' 'x="$(case "$1" in cat|head) ok ;; esac)"' 'for x in case esac in; do ok; done' \
+        'if [[ $x =~ ^[[:space:]]*(tail|head)$ ]]; then ok; fi' 'x="$(case "$1" in cat|head) ok ;; esac)"' 'for x in case esac in; do ok; done' 'case=1' 'n=$(( (1 << n) + 1 ))' \
         'some_command | grep -c -- -q'
     run bash "$LINT" --target "$f"
     echo "$output"
@@ -655,15 +655,17 @@ if x=$(some_command | head -1); then ok; else bad || worse; fi
 x=$(some_command | head -1) || exit 1
 x=$(some_command | head -1) || { echo none; exit 3; }
 x=$(some_command | head -1 || die none)
+x=$(some_command | head -1) || x=""
+x=$(some_command | head -1 || echo none)
 case "$1" in -a) x="$(some_command | head -1)" ;; esac
 x=$(case q in q) some_command ;; esac | head -1)
   local x=$(some_command | sort | head -n 1)
 export X=$(some_command | head -c 10)
 x=$(a "$(b)" | head)
 LINES
-    [ "$n" -eq 11 ]
+    [ "$n" -eq 13 ]
     suite "$f" 'set -euo pipefail' 'x="$(some_command | head -1)" || true' 'some_command | head -1 | sort 2>&1 || true' \
-        'x="$(some_command | head -1)" || x=""' 'some_command | head -1 &>/dev/null || :'
+        'some_command | head -1 &>/dev/null || :'
     run bash "$LINT" --target "$f"
     echo "$output"
     [ "$status" -eq 0 ]
@@ -729,6 +731,56 @@ LINES
     run bash "$LINT" --target "$f"
     [ "$status" -eq 1 ]
     [[ "$output" == *"SHELL_LINT_UNREAD"* ]]
+    suite "$f" 'set -euo pipefail' 'if [[ -n $a &&' 'ok' 'some_command | grep -q x'
+    run bash "$LINT" --target "$f"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"SHELL_LINT_UNREAD"* ]]
+}
+
+@test "rule 12 (grep -q): a [[ ]] or a nested heredoc does not hide what follows" {
+    local line n=0 f="$BATS_TEST_TMPDIR/hide.sh"
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        suite "$f" 'set -euo pipefail' "$line" 'some_command | grep -q x'
+        run bash "$LINT" --target "$f"
+        echo "[$line] -> $output"
+        [[ "$output" == *"hide.sh:3: SHELL_LINT_PIPEFAIL_GREP_Q"* ]]
+        [[ "$output" != *"SHELL_LINT_UNREAD"* ]]
+        n=$((n + 1))
+    done <<'LINES'
+[[ ( -n $a || -n $b )]] || c
+echo [[ a
+[[ a == b ]]
+if [[ $a =~ [[:space:]] ]]; then b; fi
+LINES
+    [ "$n" -eq 4 ]
+    suite "$f" 'set -euo pipefail' '( ( cat <<E' '[[ x' 'E' 'some_command | grep -q x' ') )'
+    run bash "$LINT" --target "$f"
+    echo "$output"
+    [[ "$output" == *"hide.sh:5: SHELL_LINT_PIPEFAIL_GREP_Q"* ]]
+}
+
+@test "rule 12 (grep -q): a planted pipe at the end of every real script is found" {
+    # A lexer that loses its place goes quiet. Real scripts hold every quote, heredoc and
+    # case shape in use, so a pipe added after the last line of each must be reported.
+    local dir="$BATS_TEST_TMPDIR/planted" file n=0
+    mkdir -p "$dir"
+    sed -n '/^scan_early_close() {$/,/^}$/p' "$LINT" > "$dir/scan.bash"
+    # shellcheck disable=SC1091
+    . "$dir/scan.bash"
+    while IFS= read -r file; do
+        n=$((n + 1))
+        { echo 'set -o pipefail'; cat "$REPO_ROOT/$file"; printf '\n%s\n' 'some_command | grep -q planted'; } > "$dir/$n.sh"
+        wc -l < "$dir/$n.sh" | tr -d ' ' | sed "s|\$|:$dir/$n.sh:QUIET|" >> "$dir/want"
+    done < <(git -C "$REPO_ROOT" ls-files -- 'agents/*.sh' 'docs/*.sh' 'scripts/*.sh')
+    [ "$n" -gt 200 ]
+    scan_early_close "$dir"/*.sh | sort > "$dir/got"
+    # A script without pipefail may have pipes of its own; what counts is that none is missing.
+    sort "$dir/want" | comm -23 - "$dir/got" > "$dir/missing"
+    cat "$dir/missing"
+    [ ! -s "$dir/missing" ]
+    run grep LOST "$dir/got"
+    [ "$status" -eq 1 ]
 }
 
 @test "rules 6 and 12: default run reads every script outside the fixtures, also without shellcheck" {

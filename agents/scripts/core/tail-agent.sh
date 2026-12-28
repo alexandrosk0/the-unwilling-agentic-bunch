@@ -87,7 +87,7 @@ snapshot_worktree() {
 
     # Commits ahead of develop.
     local ahead
-    ahead="$(git rev-list --count "$head_sha"..."origin/develop" 2>/dev/null | head -1 || echo "?")"
+    ahead="$(git rev-list --count "$head_sha"..."origin/develop" 2>/dev/null || echo "?")"
     local commits_ahead
     commits_ahead="$(git rev-list --count "origin/develop"..."$head_sha" 2>/dev/null || echo "0")"
     echo "  $commits_ahead commits ahead of origin/develop"

@@ -200,7 +200,7 @@ if [ -n "$(some_command | grep x)" ]; then
 
 `grep x >/dev/null` is not a way out: GNU grep stops at the first match there too. A here-string of an empty variable is one empty line, not no input: with `-v`, or a pattern that matches an empty line, use the `[ -n "$(…)" ]` form.
 
-The same goes for `| head` anywhere in a pipeline (rule 6, `SHELL_LINT_PIPEFAIL_HEAD`): end it with `|| true`. `SHELL_LINT_UNREAD` means the lint could not follow a quote or heredoc to its end and did not read what comes after; write that spot in a simpler form.
+The same goes for `| head` anywhere in a pipeline (rule 6, `SHELL_LINT_PIPEFAIL_HEAD`): end it with `|| true`, not with `|| exit 1`, `|| x=""` or `|| echo none`: those also run when the pipeline did its work. `SHELL_LINT_UNREAD` means the lint could not follow a quote, heredoc, `case` or `[[` to its end and did not read what comes after; write that spot in a simpler form.
 
 ---
 
