@@ -3,6 +3,20 @@
 
 Schema: see docs/guides/agent-token-tracking.md § Layer B.
 
+Accounting (row version 2):
+  - Reads `agent_transcript_path`, the finished subagent's own transcript.
+    `transcript_path` is the PARENT session and is never read: without the
+    subagent path the row is all zeros with a `note`.
+  - A transcript repeats one assistant message across several lines, so usage is
+    counted once per `message.id` (largest output wins) and a tool call once per
+    block id.
+  - The model comes from the counted messages, the agent name from `agent_type`.
+  - Rows without `"v": 2` were inflated; readers skip them and the first run
+    moves a log that starts with one to `.agent-tokens.legacy.jsonl`. If that
+    move fails (Windows: a reader holds the log open), rows written before it
+    succeeds leave with the old ones.
+  - Row fields: token-tracking/README.md § Row format.
+
 Output:
   - $CLAUDE_PROJECT_DIR/.claude/.agent-tokens.jsonl (gitignored).
   - $CLAUDE_PROJECT_DIR/.session-context.md (gitignored) — appended when the
@@ -28,6 +42,13 @@ def _warn(msg: str) -> None:
     sys.stderr.write(f"agent-token-log: {msg}\n")
 
 
+ROW_VERSION = 2
+
+# Prompt size (input + cache write + cache read) above which some models charge
+# a higher rate per request. The report needs the tokens of those requests apart.
+LONG_PROMPT_TOKENS = 100_000
+
+
 # ---------------------------------------------------------------------------
 # State file — tracks how many JSONL lines of each transcript have been
 # processed so each SubagentStop only accounts for the *delta* since the
@@ -48,8 +69,12 @@ def _load_state(state_file: Path) -> dict:
 
 
 def _save_state(state_file: Path, state: dict) -> None:
+    # Replace, never truncate in place: a reader that saw a half-written file
+    # would take it as empty and count a whole transcript again.
+    tmp = state_file.with_name(f"{state_file.name}.{os.getpid()}.tmp")
     try:
-        state_file.write_text(json.dumps(state), encoding="utf-8")
+        tmp.write_text(json.dumps(state), encoding="utf-8")
+        os.replace(tmp, state_file)
     except OSError as exc:
         _warn(f"state write failed: {exc}")
 
@@ -124,9 +149,9 @@ def _file_lock(lock_path: Path, timeout: float = 5.0):
 
 
 def _model_family(model: str) -> str:
-    """opus / sonnet / haiku from a full Claude model id."""
+    """fable / mythos / opus / sonnet / haiku from a full Claude model id."""
     lo = model.lower()
-    for fam in ("opus", "sonnet", "haiku"):
+    for fam in ("fable", "mythos", "opus", "sonnet", "haiku"):
         if fam in lo:
             return fam
     return model or "unknown"
@@ -141,21 +166,6 @@ def _read_stdin_json() -> dict:
     except json.JSONDecodeError as exc:
         _warn(f"hook stdin not valid JSON: {exc}")
         return {}
-
-
-def _extract_agent_name(stdin_obj: dict) -> str:
-    # Try the most plausible Claude Code field names in priority order.
-    for key in ("subagent_type", "subagent_name", "agent", "agent_name",
-                "agent_type", "type"):
-        val = stdin_obj.get(key)
-        if val and str(val) not in ("unknown", "SubagentStop", "subagent_stop"):
-            return str(val)
-    tool_input = stdin_obj.get("tool_input") or {}
-    val = tool_input.get("subagent_type") or tool_input.get("agent_type")
-    if val:
-        return str(val)
-    # Agent name not in hook event — will be resolved from transcript delta below.
-    return ""
 
 
 def _agent_version(agent_name: str, project_dir: Path) -> int:
@@ -231,38 +241,17 @@ def _assistant_msg(obj: dict) -> dict | None:
     return msg
 
 
-def _extract_agent_name_from_new_lines(
-    transcript_path: Path, start_line: int
-) -> str:
-    """Scan new transcript lines (>= start_line) for an Agent tool_use block.
-
-    The Agent tool_use block is emitted by the orchestrator just before the
-    subagent runs. Its `input.subagent_type` field names the agent type. We
-    return the last match found in the delta window (most-recent agent call)
-    so parallel dispatch resolves to the latest pending agent; falls back to
-    "unknown".
-    """
-    found = ""
-    for idx, obj in _walk_transcript(transcript_path):
-        if idx < start_line:
-            continue
-        msg = _assistant_msg(obj)
-        if not msg:
-            continue
-        content = msg.get("content")
-        if not isinstance(content, list):
-            continue
-        for block in content:
-            if (
-                isinstance(block, dict)
-                and block.get("type") == "tool_use"
-                and block.get("name") == "Agent"
-            ):
-                inp = block.get("input") or {}
-                subagent_type = inp.get("subagent_type") or ""
-                if subagent_type:
-                    found = str(subagent_type)
-    return found or "unknown"
+def _usage_counts(usage: dict) -> dict:
+    """The token fields of one API response, under the row's key names."""
+    split = usage.get("cache_creation")
+    split = split if isinstance(split, dict) else {}
+    return {
+        "in": int(usage.get("input_tokens") or 0),
+        "out": int(usage.get("output_tokens") or 0),
+        "cache_create": int(usage.get("cache_creation_input_tokens") or 0),
+        "cache_read": int(usage.get("cache_read_input_tokens") or 0),
+        "cache_create_1h": int(split.get("ephemeral_1h_input_tokens") or 0),
+    }
 
 
 def _sum_usage_and_tools(
@@ -270,49 +259,67 @@ def _sum_usage_and_tools(
 ) -> tuple[dict, str, dict, list[dict], int]:
     """Return (usage_dict, model_full, tool_counts, assistant_msgs, total_line_count).
 
-    Only assistant messages at line index >= start_line are counted — this
-    gives the per-subagent delta rather than the cumulative session total.
-    total_line_count is the number of non-empty JSONL lines seen (for state).
-    assistant_msgs is the ordered list of assistant message dicts from the
-    delta window; the caller uses the last one to infer outcome.
+    Covers assistant messages at line index >= start_line, so a resumed subagent
+    is charged only for what it added. Usage is taken once per `message.id` (the
+    entry with the most output) and tool calls once per block id. A message that
+    already had lines before start_line adds only its output growth.
+    total_line_count is the number of parsed JSONL lines (for state).
     """
-    sums = {"in": 0, "out": 0, "cache_create": 0, "cache_read": 0}
-    model_full = ""
-    tools: dict[str, int] = {}
+    earlier_out: dict[str, int] = {}          # message id -> output already counted
+    earlier_tools: set[str] = set()
+    counted: dict[str, tuple[dict, str]] = {}  # message key -> (counts, model)
+    tool_names: dict[str, str] = {}            # block key -> tool name
     assistant_msgs: list[dict] = []
     total_lines = 0
 
     for idx, obj in _walk_transcript(transcript_path):
         total_lines = idx + 1
-        if idx < start_line:
-            # Still need model_full from early lines for robustness.
-            if not model_full:
-                msg = _assistant_msg(obj)
-                if msg:
-                    candidate = msg.get("model") or obj.get("model")
-                    if candidate:
-                        model_full = str(candidate)
-            continue
         msg = _assistant_msg(obj)
         if not msg:
             continue
-        assistant_msgs.append(msg)
-        if not model_full:
-            candidate = msg.get("model") or obj.get("model")
-            if candidate:
-                model_full = str(candidate)
+        msg_id = str(msg.get("id") or "")
         usage = msg.get("usage")
-        if isinstance(usage, dict):
-            sums["in"] += int(usage.get("input_tokens") or 0)
-            sums["out"] += int(usage.get("output_tokens") or 0)
-            sums["cache_create"] += int(usage.get("cache_creation_input_tokens") or 0)
-            sums["cache_read"] += int(usage.get("cache_read_input_tokens") or 0)
+        counts = _usage_counts(usage) if isinstance(usage, dict) else None
         content = msg.get("content")
-        if isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict) and block.get("type") == "tool_use":
-                    name = str(block.get("name") or "unknown")
-                    tools[name] = tools.get(name, 0) + 1
+        blocks = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_use"] \
+            if isinstance(content, list) else []
+        if idx < start_line:
+            if msg_id and counts:
+                earlier_out[msg_id] = max(earlier_out.get(msg_id, 0), counts["out"])
+            earlier_tools.update(str(b["id"]) for b in blocks if b.get("id"))
+            continue
+        assistant_msgs.append(msg)
+        if counts:
+            key = msg_id or f"line:{idx}"
+            if key not in counted or counts["out"] >= counted[key][0]["out"]:
+                counted[key] = (counts, str(msg.get("model") or obj.get("model") or ""))
+        for pos, block in enumerate(blocks):
+            block_key = str(block.get("id") or f"line:{idx}:{pos}")
+            if block_key not in earlier_tools:
+                tool_names[block_key] = str(block.get("name") or "unknown")
+
+    sums = {"in": 0, "out": 0, "cache_create": 0, "cache_read": 0, "cache_create_1h": 0}
+    long_sums = dict(sums)
+    by_model: dict[str, int] = {}
+    for key, (counts, model) in counted.items():
+        # Judged on the whole request, before an already-counted part is removed.
+        is_long = counts["in"] + counts["cache_create"] + counts["cache_read"] > LONG_PROMPT_TOKENS
+        if key in earlier_out:
+            counts = dict.fromkeys(counts, 0) | {"out": max(0, counts["out"] - earlier_out[key])}
+        for field, value in counts.items():
+            sums[field] += value
+            if is_long:
+                long_sums[field] += value
+        if model and model != "<synthetic>":
+            by_model[model] = by_model.get(model, 0) + sum(counts.values())
+    if any(long_sums.values()):
+        sums["long"] = long_sums
+    # A subagent runs on one model; after a mid-run fallback the larger share names the row.
+    model_full = max(by_model, key=by_model.__getitem__) if by_model else ""
+
+    tools: dict[str, int] = {}
+    for name in tool_names.values():
+        tools[name] = tools.get(name, 0) + 1
     return sums, model_full, tools, assistant_msgs, total_lines
 
 
@@ -339,22 +346,40 @@ _SCRATCHPAD_SECTION = re.compile(
 )
 
 
-def _final_text(assistant_msgs: list[dict]) -> str:
+def _final_text(assistant_msgs: list[dict], last_message: str = "") -> str:
+    """The subagent's report.
+
+    A `SubagentHandback` call carries the report when the agent used one (the
+    payload's `last_assistant_message` then holds only closing text); else the
+    payload field; else the text of the last message in the transcript.
+    """
+    for msg in reversed(assistant_msgs):
+        content = msg.get("content")
+        for block in content if isinstance(content, list) else []:
+            if (
+                isinstance(block, dict)
+                and block.get("type") == "tool_use"
+                and block.get("name") == "SubagentHandback"
+            ):
+                inp = block.get("input")
+                report = inp.get("message") if isinstance(inp, dict) else None
+                if isinstance(report, str) and report:
+                    return report
+    if last_message:
+        return last_message
     if not assistant_msgs:
         return ""
-    msg = assistant_msgs[-1]
-    content = msg.get("content")
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for block in content:
-            if isinstance(block, dict) and block.get("type") == "text":
-                text = block.get("text")
-                if isinstance(text, str):
-                    parts.append(text)
-        return "\n".join(parts)
-    return ""
+    last_id = assistant_msgs[-1].get("id")
+    tail = [m for m in assistant_msgs if last_id and m.get("id") == last_id] or assistant_msgs[-1:]
+    parts: list[str] = []
+    for msg in tail:
+        content = msg.get("content")
+        if isinstance(content, str):
+            parts.append(content)
+        for block in content if isinstance(content, list) else []:
+            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                parts.append(block["text"])
+    return "\n".join(parts)
 
 
 def _infer_outcome(final_text: str) -> tuple[str, str | None]:
@@ -409,36 +434,6 @@ def _format_tools(tools: dict) -> str:
     return ", ".join(parts)
 
 
-def _delegation_chain(stdin_obj: dict, project_dir: Path, session_id: str) -> list[str]:
-    """Best-effort scan of the session's prior agent rows to reconstruct chain.
-
-    Returns [<oldest-ancestor>, ..., <parent>]. Empty list when no priors found
-    (this is the first subagent in the session and the orchestrator is implicit).
-    """
-    log_path = project_dir / ".claude" / ".agent-tokens.jsonl"
-    if not log_path.is_file():
-        return []
-    chain: list[str] = []
-    try:
-        with log_path.open("r", encoding="utf-8") as handle:
-            for line in handle:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    row = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if row.get("session") != session_id:
-                    continue
-                agent = row.get("agent")
-                if agent:
-                    chain.append(str(agent))
-    except OSError:
-        return []
-    return chain
-
-
 def _append_scratchpad(project_dir: Path, agent_name: str, outcome: str, body: str) -> None:
     if not body:
         return
@@ -453,7 +448,37 @@ def _append_scratchpad(project_dir: Path, agent_name: str, outcome: str, body: s
         _warn(f"scratchpad append failed at {scratchpad}: {exc}")
 
 
+def _rotate_legacy_log(log_path: Path) -> None:
+    """Move a log that starts with a pre-v2 (inflated) row aside, once."""
+    legacy = log_path.with_name(".agent-tokens.legacy.jsonl")
+    if legacy.exists():
+        return  # already rotated; readers skip any later pre-v2 row.
+    try:
+        with log_path.open("r", encoding="utf-8", errors="replace") as handle:
+            first = handle.readline().strip()
+        if not first:
+            return
+        try:
+            row = json.loads(first)
+        except json.JSONDecodeError:
+            row = None
+        if not (isinstance(row, dict) and row.get("v") == ROW_VERSION):
+            os.replace(log_path, legacy)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        _warn(f"legacy log rotation failed: {exc}")
+
+
 def main() -> int:
+    try:
+        return _log_stop()
+    except Exception as exc:  # noqa: BLE001 — a hook must never fail the user's turn.
+        _warn(f"unexpected error, no row written: {exc!r}")
+        return 0
+
+
+def _log_stop() -> int:
     stdin_obj = _read_stdin_json()
 
     project_dir_str = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
@@ -462,95 +487,82 @@ def main() -> int:
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
     session_id = str(stdin_obj.get("session_id") or "unknown")
-    # _extract_agent_name returns "" when the hook event has no name field.
-    agent_name = _extract_agent_name(stdin_obj)
-    transcript_raw = stdin_obj.get("transcript_path") or ""
+    agent_name = str(stdin_obj.get("agent_type") or "unknown")
+    transcript_raw = str(stdin_obj.get("agent_transcript_path") or "")
+    last_message = stdin_obj.get("last_assistant_message")
+    last_message = last_message if isinstance(last_message, str) else ""
     transcript_path = Path(transcript_raw) if transcript_raw else None
 
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
-    # Load transcript-position state for delta tracking.
-    state_file = _state_path(project_dir)
-    state = _load_state(state_file)
-    transcript_key = str(transcript_path) if transcript_path else ""
-    start_line = int(state.get(transcript_key, 0)) if transcript_key else 0
-
-    row: dict = {
-        "ts": ts,
-        "session": session_id,
-        "agent": agent_name or "unknown",
-        "model": "unknown",
-        "model_full": "",
-        "in": 0,
-        "out": 0,
-        "cache_create": 0,
-        "cache_read": 0,
-        "duration_ms": None,
-        # Default to "partial", NOT "applied": a row with no transcript / no
-        # explicit `## Outcome:` tag has zero evidence of success, so green-washing
-        # it as applied is wrong (matches the missing-tag inference rule in
-        # docs/plans/shipped/agent-contract-alignment.md). _infer_outcome overwrites
-        # this when a transcript is present.
-        "outcome": "partial",
-        "halt_reason": None,
-        "agent_version": 1,
-        "delegation_chain": [],
-        "tools_used": {},
-        "tool_trace": "",
-    }
-
-    advance_to: int | None = None  # new transcript position to persist (under lock).
-    if transcript_path and transcript_path.is_file():
-        usage, model_full, tools, assistant_msgs, total_lines = \
-            _sum_usage_and_tools(transcript_path, start_line)
-        row.update(usage)
-        row["model_full"] = model_full
-        row["model"] = _model_family(model_full)
-        row["tools_used"] = tools
-        row["tool_trace"] = _format_tools(tools)
-
-        # Resolve agent name from new transcript lines when the hook event
-        # didn't supply it (current Claude Code behaviour).
-        if not agent_name:
-            agent_name = _extract_agent_name_from_new_lines(
-                transcript_path, start_line
-            )
-            row["agent"] = agent_name or "unknown"
-
-        row["agent_version"] = _agent_version(agent_name, project_dir)
-
-        final_text = _final_text(assistant_msgs)
-        outcome, halt_reason = _infer_outcome(final_text)
-        row["outcome"] = outcome
-        row["halt_reason"] = halt_reason
-
-        # Reconstruct chain BEFORE appending today's row.
-        row["delegation_chain"] = _delegation_chain(stdin_obj, project_dir, session_id)
-
-        # Append scratchpad ONLY when the report explicitly carries the section.
-        _append_scratchpad(project_dir, agent_name or "unknown", outcome,
-                           _extract_scratchpad_block(final_text))
-
-        # Defer the transcript-position save to the locked critical section below
-        # (re-read there so we never clobber a sibling hook's key).
-        if transcript_key and total_lines > start_line:
-            advance_to = total_lines
-    else:
-        if transcript_raw:
-            _warn(f"transcript_path '{transcript_raw}' missing; logging zero-row")
-        row["note"] = "no-transcript"
-
-    # Single critical section: serialise the state read-modify-write + the JSONL
-    # append against concurrent SubagentStop hooks (parallel subagent dispatch).
-    # Re-read state under the lock so we only add our own transcript key and never
-    # drop a sibling's (the double-count fix); the lock also stops two appends
-    # interleaving into one garbled line.
+    # One critical section: state read, transcript sum, state write and JSONL
+    # append, so parallel SubagentStop hooks neither lose each other's state keys
+    # nor interleave two appends into one garbled line.
     lock_path = log_path.parent / ".agent-tokens.lock"
     with _file_lock(lock_path):
+        # Load transcript-position state for delta tracking.
+        state_file = _state_path(project_dir)
+        state = _load_state(state_file)
+        transcript_key = str(transcript_path) if transcript_path else ""
+        start_line = int(state.get(transcript_key, 0)) if transcript_key else 0
+
+        row: dict = {
+            "v": ROW_VERSION,
+            "ts": ts,
+            "session": session_id,
+            "agent": agent_name,
+            "agent_id": str(stdin_obj.get("agent_id") or ""),
+            "model": "unknown",
+            "model_full": "",
+            "in": 0,
+            "out": 0,
+            "cache_create": 0,
+            "cache_read": 0,
+            "duration_ms": None,
+            # Default to "partial", NOT "applied": a row with no transcript / no
+            # explicit `## Outcome:` tag has zero evidence of success, so green-washing
+            # it as applied is wrong (matches the missing-tag inference rule in
+            # docs/plans/shipped/agent-contract-alignment.md). _infer_outcome overwrites
+            # this when a transcript is present.
+            "outcome": "partial",
+            "halt_reason": None,
+            "agent_version": _agent_version(agent_name, project_dir),
+            "tools_used": {},
+            "tool_trace": "",
+        }
+
+        advance_to: int | None = None  # new transcript position to persist (under lock).
+        if transcript_path and transcript_path.is_file():
+            usage, model_full, tools, assistant_msgs, total_lines = \
+                _sum_usage_and_tools(transcript_path, start_line)
+            row.update(usage)
+            row["model_full"] = model_full
+            row["model"] = _model_family(model_full)
+            row["tools_used"] = tools
+            row["tool_trace"] = _format_tools(tools)
+
+            final_text = _final_text(assistant_msgs, last_message)
+            outcome, halt_reason = _infer_outcome(final_text)
+            row["outcome"] = outcome
+            row["halt_reason"] = halt_reason
+
+            # Append scratchpad ONLY when the report explicitly carries the section.
+            _append_scratchpad(project_dir, agent_name, outcome,
+                               _extract_scratchpad_block(final_text))
+
+            if transcript_key and total_lines > start_line:
+                advance_to = total_lines
+        else:
+            if transcript_raw:
+                _warn(f"agent_transcript_path '{transcript_raw}' missing; logging zero-row")
+                row["note"] = "agent-transcript-missing"
+            else:
+                row["note"] = "no-agent_transcript_path"
+
         if advance_to is not None:
-            state = _load_state(state_file)
             state[transcript_key] = advance_to
             _save_state(state_file, state)
+        _rotate_legacy_log(log_path)
         try:
             with log_path.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(row, separators=(",", ":")) + "\n")

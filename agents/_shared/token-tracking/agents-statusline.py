@@ -23,9 +23,9 @@ this on every interaction.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -37,17 +37,6 @@ try:
 except (AttributeError, OSError):
     pass
 
-# Keep this pricing resolver in sync with agents/scripts/core/agent-tokens-report.py.
-# USD per 1M tokens. Source: Anthropic public pricing, 2026-05.
-PRICING = {
-    "opus":        {"in": 5.00,  "cache_create": 6.25,  "cache_read": 0.50, "out": 25.00},
-    "sonnet":      {"in": 3.00,  "cache_create": 3.75,  "cache_read": 0.30, "out": 15.00},
-    "haiku":       {"in": 1.00,  "cache_create": 1.25,  "cache_read": 0.10, "out": 5.00},
-    "opus_legacy": {"in": 15.00, "cache_create": 18.75, "cache_read": 1.50, "out": 75.00},
-    "haiku_3_5":   {"in": 0.80,  "cache_create": 1.00,  "cache_read": 0.08, "out": 4.00},
-    "haiku_3":     {"in": 0.25,  "cache_create": 0.30,  "cache_read": 0.03, "out": 1.25},
-}
-
 MAX_TAIL_LINES = 200  # cap statusline scan; older rows just don't count for this session
 TOP_N_AGENTS = 3      # show top N agents by token spend in the session
 
@@ -58,45 +47,17 @@ def _fmt_k(n: int) -> str:
     return str(n)
 
 
-def _normalized_model_name(row: dict) -> str:
-    raw = str(row.get("model_full") or row.get("model") or "unknown").lower()
-    return re.sub(r"[^a-z0-9]+", "-", raw).strip("-")
-
-
-def _pricing_key(row: dict) -> str:
-    name = _normalized_model_name(row)
-    family = str(row.get("model") or "").lower()
-
-    if "opus" in name or family == "opus":
-        if (
-            re.search(r"opus-4-1(?:-|$)", name)
-            or re.search(r"opus-4-2025", name)
-            or re.search(r"opus-4$", name)
-            or re.search(r"(?:opus-3|3-opus)(?:-|$)", name)
-        ):
-            return "opus_legacy"
-        return "opus"
-    if "sonnet" in name or family == "sonnet":
-        return "sonnet"
-    if "haiku" in name or family == "haiku":
-        if re.search(r"(?:haiku-3-5|3-5-haiku)(?:-|$)", name):
-            return "haiku_3_5"
-        if re.search(r"(?:haiku-3|3-haiku)(?:-|$)", name):
-            return "haiku_3"
-        return "haiku"
-    return family or "unknown"
-
-
-def _row_cost(row: dict) -> float:
-    p = PRICING.get(_pricing_key(row))
-    if not p:
-        return 0.0
-    return (
-        row.get("in", 0)            * p["in"]           / 1_000_000
-        + row.get("cache_create", 0)* p["cache_create"] / 1_000_000
-        + row.get("cache_read", 0)  * p["cache_read"]   / 1_000_000
-        + row.get("out", 0)         * p["out"]          / 1_000_000
-    )
+def _report_module(project_dir: Path):
+    """agent-tokens-report.py, which owns the price table and the row version."""
+    for root in (project_dir / "agent-layer", project_dir):
+        path = root / "agents" / "scripts" / "core" / "agent-tokens-report.py"
+        if not path.is_file():
+            continue
+        spec = importlib.util.spec_from_file_location("agent_tokens_report", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    return None
 
 
 def _caveman_badge() -> str:
@@ -135,6 +96,10 @@ def _agents_badge() -> str:
     if not log_path.exists():
         return ""
 
+    report = _report_module(Path(project_dir))
+    if report is None:
+        return ""
+
     lines = _tail_lines(log_path, MAX_TAIL_LINES)
 
     rows: list[dict] = []
@@ -146,6 +111,7 @@ def _agents_badge() -> str:
             rows.append(json.loads(line))
         except json.JSONDecodeError:
             continue
+    rows = [r for r in rows if r.get("v") == report.ROW_VERSION]
     if not rows:
         return ""
 
@@ -164,7 +130,7 @@ def _agents_badge() -> str:
             int(r.get("in", 0)) + int(r.get("out", 0))
             + int(r.get("cache_create", 0)) + int(r.get("cache_read", 0))
         )
-        b["cost"] += _row_cost(r)
+        b["cost"] += report._row_cost(r)
 
     if not by_agent:
         return ""

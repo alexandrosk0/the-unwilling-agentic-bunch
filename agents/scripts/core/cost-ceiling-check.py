@@ -14,7 +14,8 @@ blocks a session — the WARN-first calibration ramp every Smatchet gate starts 
 `--blocking` (exit 1 on hit) exists for a future graduation decision.
 
 Config: `project.config.json` § governance.session_token_ceiling — integer tokens
-(input+output per JSONL row; cache tokens excluded); 0 disables the check.
+(the row's `in` + `out`; cache tokens excluded); 0 disables the check. Rows
+without `"v": 2` were inflated by the old hook and are not summed.
 
 Usage:
   cost-ceiling-check.py [--session <sid>] [--jsonl <path>] [--config <path>] [--blocking]
@@ -32,6 +33,10 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+
+ROW_VERSION = 2  # agent-token-log.py
+HOOK = Path(__file__).resolve().parents[2] / "_shared" / "token-tracking" / "agent-token-log.py"
 
 
 def _project_dir() -> Path:
@@ -78,10 +83,12 @@ def sum_tokens(jsonl_path: Path, session_id: str) -> int:
                     continue
                 if not isinstance(row, dict):
                     continue  # non-object row (array/scalar): skip, keep fail-open
-                if session_id and row.get("session_id") not in (session_id, None):
+                if row.get("v") != ROW_VERSION:
                     continue
-                total += int(row.get("input_tokens", 0) or 0)
-                total += int(row.get("output_tokens", 0) or 0)
+                if session_id and row.get("session") != session_id:
+                    continue
+                total += int(row.get("in", 0) or 0)
+                total += int(row.get("out", 0) or 0)
     except OSError:
         return 0  # no token log yet — nothing spent
     return total
@@ -114,17 +121,30 @@ def run_selftest() -> int:
 
     with tempfile.TemporaryDirectory() as td:
         tdp = Path(td)
-        jsonl = tdp / "tokens.jsonl"
-        rows = [
-            {"session_id": "s1", "input_tokens": 600, "output_tokens": 400},
-            {"session_id": "s1", "input_tokens": 300, "output_tokens": 200,
-             "cache_read_input_tokens": 999999},  # cache fields must not count
-            {"session_id": "s2", "input_tokens": 5000, "output_tokens": 5000},
-        ]
-        # Include non-object JSONL rows (array + scalar) — must be skipped, not crash.
-        jsonl.write_text(
-            "\n".join(json.dumps(r) for r in rows) + "\nnot-json\n[1,2,3]\n42\n", encoding="utf-8"
-        )
+        # Rows come from the hook itself, so a renamed key reds here.
+        def run_hook(session, msg_id, tokens_in, tokens_out):
+            transcript = tdp / f"agent-{msg_id}.jsonl"
+            line = json.dumps({"message": {
+                "role": "assistant", "id": msg_id, "model": "claude-opus-5-6",
+                "usage": {"input_tokens": tokens_in, "output_tokens": tokens_out,
+                          "cache_read_input_tokens": 999999},  # cache fields must not count
+                "content": [{"type": "text", "text": "done"}]}})
+            transcript.write_text(line + "\n" + line + "\n", encoding="utf-8")
+            subprocess.run(
+                [sys.executable, str(HOOK)],
+                input=json.dumps({"session_id": session, "agent_type": "Explore",
+                                  "agent_transcript_path": str(transcript)}),
+                env=dict(os.environ, CLAUDE_PROJECT_DIR=td),
+                encoding="utf-8", check=True, timeout=60,
+            )
+
+        run_hook("s1", "m1", 600, 400)
+        run_hook("s1", "m2", 300, 200)
+        run_hook("s2", "m3", 5000, 5000)
+        jsonl = tdp / ".claude" / ".agent-tokens.jsonl"
+        # Non-object rows (array + scalar) and a pre-v2 row: skipped, not crashed on.
+        with jsonl.open("a", encoding="utf-8") as fh:
+            fh.write('not-json\n[1,2,3]\n42\n{"session":"s1","in":7000,"out":7000}\n')
 
         expect("sum all sessions", sum_tokens(jsonl, ""), 11500)
         expect("sum one session", sum_tokens(jsonl, "s1"), 1500)

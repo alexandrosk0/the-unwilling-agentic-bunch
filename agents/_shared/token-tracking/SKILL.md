@@ -32,14 +32,14 @@ A fixed-width table:
 ```
 Session <id> (<N> agent calls)
 
-Agent                Model     Calls        In       Out     Cache   Est. USD
-------------------------------------------------------------------------------
-architect            opus          2     20.0k      3.5k     34.0k  $ 0.6825
-code-review          sonnet        1      4.0k       600      8.0k  $ 0.0234
-------------------------------------------------------------------------------
-Total                              3     24.0k      4.1k     42.0k  $ 0.7059
+Agent                Model             Calls        In       Out     Cache   Est. USD
+--------------------------------------------------------------------------------------
+architect            opus-5-6              2     20.0k      3.5k     34.0k  $ <cost>
+code-review          opus-5-6              1      4.0k       600      8.0k  $ <cost>
+--------------------------------------------------------------------------------------
+Total                                      3     24.0k      4.1k     42.0k  $ <cost>
 
-Pricing cutoff: 2026-05 (update in agents/scripts/core/agent-tokens-report.py).
+Pricing cutoff: <date> (update in agents/scripts/core/agent-tokens-report.py).
 
 Lifetime: <N> calls across <K> sessions, $<Z>.
 ```
@@ -48,6 +48,7 @@ Lifetime: <N> calls across <K> sessions, $<Z>.
 
 - Data source: `$CLAUDE_PROJECT_DIR/.claude/.agent-tokens.jsonl`, written by the `SubagentStop` hook at `.claude/hooks/agent-token-log.py`.
 - The JSONL is gitignored; reports are per-machine.
+- Only `"v": 2` rows count. Older rows were inflated; the hook moves a log that starts with them to `.claude/.agent-tokens.legacy.jsonl`.
 - Pricing table lives at the top of `agents/scripts/core/agent-tokens-report.py`. Review quarterly; banner prints the cutoff so stale prices are visible.
 - If the JSONL is missing or empty, the script prints a friendly hint instead of an error.
 
