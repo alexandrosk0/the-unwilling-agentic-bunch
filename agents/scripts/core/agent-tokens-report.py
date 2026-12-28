@@ -11,9 +11,10 @@ Filtering rules:
   - --all:   every row.
   - --since N{h|d|w}: rows with ts >= now - N.
 
-Pricing table (per million tokens, USD; cutoff 2026-05) is hardcoded
-at the top of the script — review quarterly. Output prints the cutoff
-in the report banner so stale prices are visible.
+Pricing table (USD per million tokens) is hardcoded at the top of the script —
+review quarterly. Output prints the cutoff in the report banner so stale prices
+are visible. Rows without `"v": 2` were inflated by the old hook and are left
+out. Not modelled: fast mode, batch, US-only inference.
 """
 
 from __future__ import annotations
@@ -26,19 +27,51 @@ import re
 import sys
 from pathlib import Path
 
+ROW_VERSION = 2  # agent-token-log.py
+
 # --- Pricing -------------------------------------------------------------
-# USD per 1M tokens. Source: Anthropic public pricing, 2026-05. Update here.
-PRICING_CUTOFF = "2026-05"
+# USD per 1M tokens. Source: platform.claude.com/docs/en/about-claude/pricing,
+# read on PRICING_CUTOFF. Update here; agents-statusline.py imports this table.
+PRICING_CUTOFF = "2026-12-28"
+
+
+def _rates(base_in: float, write_5m: float, write_1h: float, read: float, out: float) -> dict:
+    return {"in": base_in, "cache_create": write_5m, "cache_create_1h": write_1h,
+            "cache_read": read, "out": out}
+
+
+_FABLE_5_2 = _rates(8, 10, 16, 0.20, 40)
+_FABLE_5_1 = _rates(10, 12.50, 20, 0.25, 50)
+_FABLE_5 = _rates(10, 12.50, 20, 1.00, 50)
+_OPUS_5_5 = _rates(4, 5, 8, 0.20, 20)
+_OPUS_4_5 = _rates(5, 6.25, 10, 0.50, 25)
+_OPUS_4 = _rates(15, 18.75, 30, 1.50, 75)
+_SONNET_5_5 = _rates(2, 2.50, 4, 0.10, 10)
+_SONNET_4 = _rates(3, 3.75, 6, 0.30, 15)
+
 PRICING = {
-    # Current first-party Claude API rates.
-    "opus":        {"in": 5.00,  "cache_create": 6.25,  "cache_read": 0.50,  "out": 25.00},
-    "sonnet":      {"in": 3.00,  "cache_create": 3.75,  "cache_read": 0.30,  "out": 15.00},
-    "haiku":       {"in": 1.00,  "cache_create": 1.25,  "cache_read": 0.10,  "out": 5.00},
-    # Older models whose rates differ from the current family defaults.
-    "opus_legacy": {"in": 15.00, "cache_create": 18.75, "cache_read": 1.50,  "out": 75.00},
-    "haiku_3_5":   {"in": 0.80,  "cache_create": 1.00,  "cache_read": 0.08,  "out": 4.00},
-    "haiku_3":     {"in": 0.25,  "cache_create": 0.30,  "cache_read": 0.03,  "out": 1.25},
+    "fable-5-2": _FABLE_5_2, "mythos-5-2": _FABLE_5_2,
+    "fable-5-1": _FABLE_5_1, "mythos-5-1": _FABLE_5_1,
+    "fable-5": _FABLE_5, "mythos-5": _FABLE_5,
+    "opus-5-6": _OPUS_5_5, "opus-5-5": _OPUS_5_5,
+    "opus-5": _OPUS_4_5, "opus-4-8": _OPUS_4_5, "opus-4-7": _OPUS_4_5,
+    "opus-4-6": _OPUS_4_5, "opus-4-5": _OPUS_4_5,
+    "opus-4-1": _OPUS_4, "opus-4": _OPUS_4,
+    "sonnet-5-6": _SONNET_5_5, "sonnet-5-5": _SONNET_5_5,
+    "sonnet-5": _rates(2, 2.50, 4, 0.20, 10),
+    "sonnet-4-6": _SONNET_4, "sonnet-4-5": _SONNET_4, "sonnet-4": _SONNET_4,
+    "haiku-5-5": _rates(0.10, 0.125, 0.20, 0.01, 0.50),
+    "haiku-4-5": _rates(1, 1.25, 2, 0.10, 5),
+    # No longer on the pricing page; kept from the 2026-05 table for old transcripts.
+    "opus-3": _OPUS_4,
+    "haiku-3-5": _rates(0.80, 1.00, 1.60, 0.08, 4),
+    "haiku-3": _rates(0.25, 0.30, 0.50, 0.03, 1.25),
 }
+# Requests with a prompt over 100k tokens (the row's `long` sub-totals).
+LONG_PRICING = {"haiku-5-5": _rates(0.50, 0.625, 1.00, 0.05, 2.50)}
+# A version the table does not know takes the newest rate of its family.
+FAMILY_DEFAULT = {"fable": "fable-5-2", "mythos": "mythos-5-2", "opus": "opus-5-6",
+                  "sonnet": "sonnet-5-6", "haiku": "haiku-5-5"}
 
 
 def _parse_since(spec: str) -> _dt.timedelta:
@@ -73,44 +106,46 @@ def _normalized_model_name(row: dict) -> str:
 
 
 def _pricing_key(row: dict) -> str:
+    """Version-specific table key first, then the family default."""
     name = _normalized_model_name(row)
-    family = str(row.get("model") or "").lower()
+    families = "|".join(FAMILY_DEFAULT)
+    m = re.search(rf"({families})-(\d{{1,2}})(?:-(\d{{1,2}})(?![0-9a-z]))?(?![0-9])", name)
+    if m:
+        family, major, minor = m.groups()
+    else:
+        old = re.search(rf"(?<!\d)(\d)(?:-(\d))?-({families})", name)  # claude-3-5-haiku
+        major, minor, family = old.groups() if old else (None, None, None)
+    if family:
+        key = "-".join(part for part in (family, major, minor) if part)
+        if key in PRICING:
+            return key
+    for fam, default in FAMILY_DEFAULT.items():
+        if fam in name:
+            return default
+    return name or "unknown"
 
-    if "opus" in name or family == "opus":
-        # Opus 4.5+ uses the current Opus rate. Opus 4.1 / 4 / 3 keep the
-        # older rate, so prefer the full model id when the transcript has it.
-        if (
-            re.search(r"opus-4-1(?:-|$)", name)
-            or re.search(r"opus-4-2025", name)
-            or re.search(r"opus-4$", name)
-            or re.search(r"(?:opus-3|3-opus)(?:-|$)", name)
-        ):
-            return "opus_legacy"
-        return "opus"
 
-    if "sonnet" in name or family == "sonnet":
-        return "sonnet"
-
-    if "haiku" in name or family == "haiku":
-        if re.search(r"(?:haiku-3-5|3-5-haiku)(?:-|$)", name):
-            return "haiku_3_5"
-        if re.search(r"(?:haiku-3|3-haiku)(?:-|$)", name):
-            return "haiku_3"
-        return "haiku"
-
-    return family or "unknown"
+def _tokens_cost(tokens: dict, rates: dict) -> float:
+    write_1h = tokens.get("cache_create_1h", 0)
+    return (
+        tokens.get("in", 0) * rates["in"]
+        + (tokens.get("cache_create", 0) - write_1h) * rates["cache_create"]
+        + write_1h * rates["cache_create_1h"]
+        + tokens.get("cache_read", 0) * rates["cache_read"]
+        + tokens.get("out", 0) * rates["out"]
+    ) / 1_000_000
 
 
 def _row_cost(row: dict) -> float:
-    pricing = PRICING.get(_pricing_key(row))
-    if not pricing:
+    key = _pricing_key(row)
+    rates = PRICING.get(key)
+    if not rates:
         return 0.0
-    return (
-        row.get("in", 0)            * pricing["in"]           / 1_000_000
-        + row.get("cache_create", 0)* pricing["cache_create"] / 1_000_000
-        + row.get("cache_read", 0)  * pricing["cache_read"]   / 1_000_000
-        + row.get("out", 0)         * pricing["out"]          / 1_000_000
-    )
+    cost = _tokens_cost(row, rates)
+    long = row.get("long")
+    if isinstance(long, dict) and key in LONG_PRICING:
+        cost += _tokens_cost(long, LONG_PRICING[key]) - _tokens_cost(long, rates)
+    return cost
 
 
 def _fmt_k(n: int) -> str:
@@ -147,7 +182,8 @@ def _aggregate(rows: list[dict]) -> dict[tuple[str, str], dict]:
     """Group by (agent, model). Sum tokens + call count + cost."""
     buckets: dict[tuple[str, str], dict] = {}
     for r in rows:
-        key = (r.get("agent", "unknown"), r.get("model", "unknown"))
+        model = str(r.get("model_full") or r.get("model") or "unknown").removeprefix("claude-")
+        key = (r.get("agent", "unknown"), model)
         b = buckets.setdefault(key, {
             "calls": 0, "in": 0, "out": 0, "cache_create": 0, "cache_read": 0, "cost": 0.0,
         })
@@ -164,21 +200,21 @@ def _render(rows: list[dict], header: str) -> str:
     buckets = _aggregate(rows)
     lines: list[str] = [header, ""]
     # Header row
-    lines.append(f"{'Agent':<20} {'Model':<8} {'Calls':>6}  {'In':>8}  {'Out':>8}  {'Cache':>8}  {'Est. USD':>9}")
-    lines.append("-" * 78)
+    lines.append(f"{'Agent':<20} {'Model':<16} {'Calls':>6}  {'In':>8}  {'Out':>8}  {'Cache':>8}  {'Est. USD':>9}")
+    lines.append("-" * 86)
     total = {"calls": 0, "in": 0, "out": 0, "cache_create": 0, "cache_read": 0, "cost": 0.0}
     # Sort by descending cost
     for (agent, model), b in sorted(buckets.items(), key=lambda kv: -kv[1]["cost"]):
         cache = b["cache_create"] + b["cache_read"]
         lines.append(
-            f"{agent:<20.20} {model:<8.8} {b['calls']:>6}  {_fmt_k(b['in']):>8}  {_fmt_k(b['out']):>8}  {_fmt_k(cache):>8}  ${b['cost']:>7.4f}"
+            f"{agent:<20.20} {model:<16.16} {b['calls']:>6}  {_fmt_k(b['in']):>8}  {_fmt_k(b['out']):>8}  {_fmt_k(cache):>8}  ${b['cost']:>7.4f}"
         )
         for k in ("calls", "in", "out", "cache_create", "cache_read", "cost"):
             total[k] += b[k]
-    lines.append("-" * 78)
+    lines.append("-" * 86)
     total_cache = total["cache_create"] + total["cache_read"]
     lines.append(
-        f"{'Total':<20} {'':<8} {total['calls']:>6}  {_fmt_k(total['in']):>8}  {_fmt_k(total['out']):>8}  {_fmt_k(total_cache):>8}  ${total['cost']:>7.4f}"
+        f"{'Total':<20} {'':<16} {total['calls']:>6}  {_fmt_k(total['in']):>8}  {_fmt_k(total['out']):>8}  {_fmt_k(total_cache):>8}  ${total['cost']:>7.4f}"
     )
     lines.append("")
 
@@ -189,7 +225,6 @@ def _render(rows: list[dict], header: str) -> str:
     outcomes: dict[str, int] = {}
     halt_reasons: dict[str, int] = {}
     versions: dict[str, set[int]] = {}
-    chain_depths: list[int] = []
     for r in rows:
         outcome = str(r.get("outcome") or "applied")
         outcomes[outcome] = outcomes.get(outcome, 0) + 1
@@ -200,9 +235,6 @@ def _render(rows: list[dict], header: str) -> str:
         if ver is not None:
             agent = r.get("agent", "unknown")
             versions.setdefault(agent, set()).add(int(ver))
-        chain = r.get("delegation_chain") or []
-        if isinstance(chain, list):
-            chain_depths.append(len(chain))
 
     if outcomes:
         lines.append("Outcomes:")
@@ -221,13 +253,6 @@ def _render(rows: list[dict], header: str) -> str:
             short = reason if len(reason) <= 70 else reason[:67] + "..."
             lines.append(f"  ({count}) {short}")
         lines.append("")
-
-    if chain_depths:
-        max_depth = max(chain_depths)
-        if max_depth > 0:
-            avg = sum(chain_depths) / len(chain_depths)
-            lines.append(f"Delegation depth — max {max_depth}, avg {avg:.1f} (length of prior-agents chain).")
-            lines.append("")
 
     # Surface prompt-version drift — same agent running on two versions in one window.
     drift = {a: sorted(vs) for a, vs in versions.items() if len(vs) > 1}
@@ -251,6 +276,11 @@ def main() -> int:
     project_dir = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
     log_path = Path(project_dir) / ".claude" / ".agent-tokens.jsonl"
     rows = _load_rows(log_path)
+
+    legacy = sum(1 for r in rows if r.get("v") != ROW_VERSION)
+    rows = [r for r in rows if r.get("v") == ROW_VERSION]
+    if legacy:
+        sys.stdout.write(f"Skipped {legacy} pre-v2 rows (inflated by the old hook).\n")
 
     if not rows:
         sys.stdout.write(
