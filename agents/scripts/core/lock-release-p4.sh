@@ -40,7 +40,7 @@ usage() {
 [ "$#" -eq 1 ] || usage
 slug="$1"
 
-if ! printf '%s' "$slug" | grep -qE '^[a-z0-9][a-z0-9-]{0,63}$'; then
+if ! grep -qE '^[a-z0-9][a-z0-9-]{0,63}$' <<<"$slug"; then
     echo "lock-release-p4: invalid slug '$slug'" >&2; exit 2
 fi
 

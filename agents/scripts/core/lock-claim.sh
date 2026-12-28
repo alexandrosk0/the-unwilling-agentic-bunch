@@ -57,7 +57,7 @@ slug="$1"
 write_set_file="$2"
 
 # Validate slug.
-if ! printf '%s' "$slug" | grep -qE '^[a-z0-9][a-z0-9-]{0,63}$'; then
+if ! grep -qE '^[a-z0-9][a-z0-9-]{0,63}$' <<<"$slug"; then
     echo "lock-claim: invalid slug '$slug' — must match [a-z0-9][a-z0-9-]{0,63}" >&2
     exit 2
 fi

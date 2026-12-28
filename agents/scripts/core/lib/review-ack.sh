@@ -383,7 +383,7 @@ ra_read_marker() {
                 ;;
         esac
         # Legacy pre-library marker: a bare 64-hex sha means the branch fingerprint.
-        if [ "$mode" = "branch" ] && printf '%s' "$line" | grep -qE '^[0-9a-f]{64}$'; then
+        if [ "$mode" = "branch" ] && grep -qE '^[0-9a-f]{64}$' <<<"$line"; then
             printf '%s\n' "$line"
             return 0
         fi
@@ -407,7 +407,7 @@ ra_write_marker() {
             case "$line" in "$mode"[[:space:]]*) continue ;; esac
             # A legacy bare sha is this file's `branch` record — drop it when
             # rewriting branch, otherwise migrate it to the tagged form.
-            if printf '%s' "$line" | grep -qE '^[0-9a-f]{64}$'; then
+            if grep -qE '^[0-9a-f]{64}$' <<<"$line"; then
                 [ "$mode" = "branch" ] && continue
                 kept+=("$(printf 'branch\t%s' "$line")")
                 continue

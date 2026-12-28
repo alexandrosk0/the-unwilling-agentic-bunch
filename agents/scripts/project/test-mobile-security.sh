@@ -125,12 +125,12 @@ check_manifest() {
         echo "test-mobile-security: awk comment-strip failed on $f" >&2
         return 2
     }
-    if printf '%s\n' "$body" | grep -Eq "$BACKUP_BAD_RE"; then
+    if grep -Eq "$BACKUP_BAD_RE" <<<"$body"; then
         echo "FAIL (#1067): a live android:allowBackup=\"true\" in $f — backups copy the private files dir (CA bundle / creds) off-device." >&2
         echo "             Restore android:allowBackup=\"false\"." >&2
         rc=1
     fi
-    if ! printf '%s\n' "$body" | grep -Eq "$BACKUP_GOOD_RE"; then
+    if ! grep -Eq "$BACKUP_GOOD_RE" <<<"$body"; then
         echo "FAIL (#1067): no live android:allowBackup=\"false\" in $f (a literal inside an XML comment does not count) — the explicit opt-out must stay present." >&2
         rc=1
     fi

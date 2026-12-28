@@ -118,12 +118,12 @@ EOF
         printf '%s\n' "$out" >&2
         return 1
     }
-    if ! printf '%s\n' "$out" | grep -q 'PlantedDeadExport'; then
+    if ! grep -q 'PlantedDeadExport' <<<"$out"; then
         echo "test-dead-export-audit --selftest: FAIL — the planted UNCALLED export was NOT flagged." >&2
         printf '  detector output: %s\n' "$out" >&2
         rc=1
     fi
-    if printf '%s\n' "$out" | grep -q 'PlantedLiveExport'; then
+    if grep -q 'PlantedLiveExport' <<<"$out"; then
         echo "test-dead-export-audit --selftest: FAIL — a CALLED export was flagged (false positive)." >&2
         printf '  detector output: %s\n' "$out" >&2
         rc=1

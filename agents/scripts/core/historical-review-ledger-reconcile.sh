@@ -86,7 +86,7 @@ open_findings() {
 newest_section_date() {
     grep -E '^## ' "$1" 2>/dev/null \
         | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}' \
-        | sort -r | head -1
+        | sort -r | head -1 || true
 }
 
 # days_between <older-iso> <newer-iso> — integer day delta (newer-older), via
@@ -103,7 +103,7 @@ days_between() {
 # --- reconcile ---------------------------------------------------------------
 run_reconcile() {
     [ -f "$LEDGER" ] || { echo "historical-review-ledger-reconcile: ledger not found: $LEDGER" >&2; return 2; }
-    local prs pr verdict superseded=0 total=0
+    local prs pr verdict survivors superseded=0 total=0
     prs="$(open_findings "$LEDGER")"
     if [ -z "$prs" ]; then
         echo "historical-review-ledger-reconcile: no STILL-OPEN findings parsed — nothing to reconcile."
@@ -121,8 +121,8 @@ run_reconcile() {
         # file:line cannot still hold the original bug. This is the high-confidence
         # drop signal (git-blame attribution, no heuristic). A NOTHING TO ASSESS banner
         # (the PR added no reviewable lines) deliberately does not match: it stays OPEN.
-        if bash "$CORE_DIR/historical-review-survivors.sh" --pr "$pr" 2>/dev/null \
-             | grep -q 'FULLY SUPERSEDED'; then
+        if survivors="$(bash "$CORE_DIR/historical-review-survivors.sh" --pr "$pr" 2>/dev/null)" \
+            && grep -q 'FULLY SUPERSEDED' <<<"$survivors"; then
             verdict="LIKELY-SUPERSEDED (fully superseded at develop)"
         fi
         # SECONDARY (advisory tag only — deliberately NOT the verdict): the dedup

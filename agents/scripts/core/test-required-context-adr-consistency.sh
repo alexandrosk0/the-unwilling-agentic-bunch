@@ -77,7 +77,7 @@ check_added() {
                 [ -n "$ln" ] || continue
                 start=$((ln > 2 ? ln - 2 : 1)); end=$((ln + 2))
                 window="$(sed -n "${start},${end}p" "$f")"
-                if printf '%s' "$window" | grep -qiE "$REJECT_RE"; then
+                if grep -qiE "$REJECT_RE" <<<"$window"; then
                     echo "  - '$name' — rejected at $f:$ln (add a superseding ADR note or drop the promotion)" >&2
                     rc=1
                 fi

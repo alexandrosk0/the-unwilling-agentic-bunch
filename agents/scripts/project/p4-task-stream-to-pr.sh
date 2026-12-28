@@ -124,7 +124,7 @@ while [ "$#" -gt 0 ]; do
             mode="promote"; shift
             [ "$#" -ge 1 ] || { echo "p4-task-stream-to-pr: --promote-reviewed-cl requires a CL number" >&2; usage; }
             promote_cl="$1"; shift
-            if ! printf '%s' "$promote_cl" | grep -qE '^[0-9]+$'; then
+            if ! grep -qE '^[0-9]+$' <<<"$promote_cl"; then
                 echo "p4-task-stream-to-pr: --promote-reviewed-cl CL must be a positive integer ('$promote_cl')" >&2
                 exit 2
             fi
@@ -140,7 +140,7 @@ done
 agent_id="${positional[0]}"
 pr_title="${positional[1]}"
 
-if ! printf '%s' "$agent_id" | grep -qE '^[a-z0-9][a-z0-9-]{0,63}$'; then
+if ! grep -qE '^[a-z0-9][a-z0-9-]{0,63}$' <<<"$agent_id"; then
     echo "p4-task-stream-to-pr: invalid agent-id '$agent_id' — must match [a-z0-9][a-z0-9-]{0,63}" >&2
     exit 2
 fi
@@ -181,7 +181,7 @@ fi
 # in the interim. Skip the check for promote-mode so stranded-CL recovery
 # works even after the task stream is gone.
 if [ "$mode" != "promote" ]; then
-    if ! "$p4" streams "$stream" 2>/dev/null | grep -q "Stream ${stream}"; then
+    if ! grep -q "Stream ${stream}" <<<"$("$p4" streams "$stream" 2>/dev/null)"; then
         echo "p4-task-stream-to-pr: task stream ${stream} not found (allocate with p4-task-stream.sh first)" >&2
         exit 2
     fi
@@ -264,16 +264,16 @@ integrate_task_stream() {
     copy_out=$(P4CLIENT="$main_client" "$p4" copy --from "$stream_name" 2>&1 || true)
     echo "$copy_out" >&2
 
-    if echo "$copy_out" | grep -qiE "needs 'merge' not 'copy'"; then
+    if grep -qiE "needs 'merge' not 'copy'" <<<"$copy_out"; then
         echo "p4-task-stream-to-pr: copy refused (mainline moved) — retrying as merge" >&2
         local merge_out
         merge_out=$(P4CLIENT="$main_client" "$p4" merge --from "$stream_name" 2>&1 || true)
         echo "$merge_out" >&2
-        if echo "$merge_out" | grep -qiE 'all revision\(s\) already integrated|no files to merge|no such file'; then
+        if grep -qiE 'all revision\(s\) already integrated|no files to merge|no such file' <<<"$merge_out"; then
             echo "p4-task-stream-to-pr: nothing to merge (empty task stream)" >&2
             exit 1
         fi
-    elif echo "$copy_out" | grep -qiE 'all revision\(s\) already integrated|no permission|no such file|no files to copy'; then
+    elif grep -qiE 'all revision\(s\) already integrated|no permission|no such file|no files to copy' <<<"$copy_out"; then
         echo "p4-task-stream-to-pr: nothing to copy (already up-to-date or empty task stream)" >&2
         exit 1
     fi
@@ -287,7 +287,7 @@ integrate_task_stream() {
 
     local resolve_check
     resolve_check=$(P4CLIENT="$main_client" "$p4" resolve -n 2>&1 || true)
-    if printf '%s\n' "$resolve_check" | grep -qiE '^no file\(s\) to resolve|^file\(s\) up-to-date'; then
+    if grep -qiE '^no file\(s\) to resolve|^file\(s\) up-to-date' <<<"$resolve_check"; then
         return 0
     fi
     local unresolved_count
@@ -344,7 +344,7 @@ See [docs/plans/shipped/git-to-perforce-migration.md](docs/plans/shipped/git-to-
     echo "p4-task-stream-to-pr: opening draft PR via gh" >&2
     local pr_url
     pr_url=$("$gh" pr create --draft --base "$base_branch" --title "$pr_title" --body "$pr_body" 2>&1 || true)
-    if ! printf '%s' "$pr_url" | grep -qE '^https://github.com/.*pull/[0-9]+'; then
+    if ! grep -qE '^https://github.com/.*pull/[0-9]+' <<<"$pr_url"; then
         echo "p4-task-stream-to-pr: gh pr create did not return a PR URL; check auth (gh auth status)" >&2
         echo "$pr_url" >&2
         echo "branch ${branch} is pushed; create PR manually" >&2
@@ -376,7 +376,7 @@ case "$mode" in
         echo "p4-task-stream-to-pr: submitting integrated CL to ${parent}" >&2
         submit_out=$(P4CLIENT="$main_client" "$p4" submit -d "$submit_desc" 2>&1 || true)
         echo "$submit_out" >&2
-        if ! echo "$submit_out" | grep -qE 'Change [0-9]+ submitted'; then
+        if ! grep -qE 'Change [0-9]+ submitted' <<<"$submit_out"; then
             echo "p4-task-stream-to-pr: p4 submit appears to have failed (no 'Change N submitted' line)" >&2
             exit 1
         fi
@@ -466,7 +466,7 @@ case "$mode" in
         echo "p4-task-stream-to-pr: shelving CL ${new_cl}" >&2
         shelve_out=$(P4CLIENT="$main_client" "$p4" shelve -c "$new_cl" 2>&1 || true)
         echo "$shelve_out" >&2
-        if ! printf '%s\n' "$shelve_out" | grep -qE 'Change [0-9]+ files? shelved|shelved'; then
+        if ! grep -qE 'Change [0-9]+ files? shelved|shelved' <<<"$shelve_out"; then
             echo "p4-task-stream-to-pr: p4 shelve produced no recognisable 'shelved' line; verify manually" >&2
         fi
 
@@ -495,7 +495,7 @@ case "$mode" in
             exit 5
         fi
 
-        if ! printf '%s\n' "$cl_spec" | grep -qF "$task_tag"; then
+        if ! grep -qF "$task_tag" <<<"$cl_spec"; then
             echo "p4-task-stream-to-pr: CL ${promote_cl} description missing tag '${task_tag}' — refusing to promote" >&2
             echo "p4-task-stream-to-pr: if this CL is stranded from a different agent-id, clean up manually with:" >&2
             echo "    p4 shelve -d -c ${promote_cl} && p4 revert -c ${promote_cl} ${parent}/... && p4 change -d ${promote_cl}" >&2
@@ -510,7 +510,7 @@ case "$mode" in
         echo "p4-task-stream-to-pr: submitting reviewed CL ${promote_cl}" >&2
         submit_out=$(P4CLIENT="$main_client" "$p4" submit -c "$promote_cl" 2>&1 || true)
         echo "$submit_out" >&2
-        if ! printf '%s\n' "$submit_out" | grep -qE 'Change [0-9]+ submitted|renamed change [0-9]+ and submitted'; then
+        if ! grep -qE 'Change [0-9]+ submitted|renamed change [0-9]+ and submitted' <<<"$submit_out"; then
             echo "p4-task-stream-to-pr: p4 submit -c ${promote_cl} appears to have failed (no submitted line)" >&2
             exit 1
         fi

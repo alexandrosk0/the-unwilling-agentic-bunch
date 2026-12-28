@@ -405,7 +405,7 @@ wrappers_for_suite() {
         [ -d "$root" ] || continue
         while IFS= read -r cand; do
             [ -n "$cand" ] || continue
-            if grep -F "tests/bats/$base" "$cand" | grep -qvE '^[[:space:]]*#'; then
+            if [ -n "$(grep -F "tests/bats/$base" "$cand" | grep -vE '^[[:space:]]*#')" ]; then
                 printf '%s\n' "$cand"
             fi
         done < <(grep -rlF "tests/bats/$base" "$root" --include='test-*.sh' 2>/dev/null)
@@ -712,7 +712,7 @@ phase4_scaffold() {
     image="$(scaffold_image_files)" || die 1 "no scaffold image at $SOURCE_SHA"
     local missing=0 asset
     for asset in "${SCAFFOLD_ROW10[@]}" "${SCAFFOLD_ROW9[@]}" docs/seed-paths.txt docs/seed-audit.md; do
-        printf '%s\n' "$image" | grep -qxF -- "$asset" \
+        grep -qxF -- "$asset" <<<"$image" \
             || { fail "required scaffold file missing at $SOURCE_SHA: $asset"; missing=1; }
     done
     if [ "$missing" -ne 0 ]; then

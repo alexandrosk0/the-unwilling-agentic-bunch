@@ -474,11 +474,11 @@ while IFS=$'\t' read -r tag callbuf; do
     [ "$tag" = CALL ] || continue
     [ -z "$callbuf" ] && continue
     snip="${callbuf:0:70}"
-    if printf '%s' "$callbuf" | grep -qiE "$broad_re" \
-       && ! printf '%s' "$callbuf" | grep -qiE "$windowed_re"; then
+    if grep -qiE "$broad_re" <<<"$callbuf" \
+       && ! grep -qiE "$windowed_re" <<<"$callbuf"; then
         warn "agent() names a broad scope with no windowed-read directive — the agent may Read files whole and auto-compact (§ Per-agent scoping): ${snip}"
     fi
-    if printf '%s' "$callbuf" | grep -qE "$basename_re"; then
+    if grep -qE "$basename_re" <<<"$callbuf"; then
         warn "agent() prompt references a bare source basename (no path) — likely File-not-found + a wasted turn (§ Semantic-search exceptions): ${snip}"
     fi
 done <<< "$calls_out"

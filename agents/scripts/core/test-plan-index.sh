@@ -143,8 +143,8 @@ if [ "$MODE" = "selftest" ]; then
   if [ "$_st_neg_rc" -eq 0 ]; then
     echo "test-plan-index --selftest: FAIL — a missing archive dir did NOT fail (silent NO-OP)" >&2
     fail=1
-  elif ! printf '%s' "$_st_neg" | grep -q "archive dir .* not found"; then
-    echo "test-plan-index --selftest: FAIL — a missing archive dir failed for the WRONG reason (wanted the archive-dir refusal, got: $(printf '%s' "$_st_neg" | head -1))" >&2
+  elif ! grep -q "archive dir .* not found" <<<"$_st_neg"; then
+    echo "test-plan-index --selftest: FAIL — a missing archive dir failed for the WRONG reason (wanted the archive-dir refusal, got: $(printf '%s' "$_st_neg" | head -1 || true))" >&2
     fail=1
   fi
   # (4) plan-date marker (plan-index-date-derived-from-mutable-git-history).

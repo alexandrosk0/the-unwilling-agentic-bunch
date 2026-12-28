@@ -270,7 +270,7 @@ if [ -n "$PREP_CL" ] && [ "$prep_is_cl" = "1" ]; then
     cl_status=$(printf '%s\n' "$cl_spec" | awk '/^Status:/ { print $2; exit }')
     assert_eq "prepared CL status is pending" "pending" "$cl_status"
 
-    if printf '%s\n' "$cl_spec" | grep -qF "task-stream-id: ${PROBE_AGENT_PREP}"; then
+    if grep -qF "task-stream-id: ${PROBE_AGENT_PREP}" <<<"$cl_spec"; then
         tag_ok=ok
     else
         tag_ok=missing
@@ -282,7 +282,7 @@ if [ -n "$PREP_CL" ] && [ "$prep_is_cl" = "1" ]; then
     # "Shelved Files" (varies by version) plus the depot paths under it.
     # Use case-insensitive grep on "shelved" to cover both spellings.
     describe_out=$("$P4_BIN" describe -S "$PREP_CL" 2>&1 || true)
-    if printf '%s\n' "$describe_out" | grep -qi 'shelved'; then
+    if grep -qi 'shelved' <<<"$describe_out"; then
         shelf_ok=ok
     else
         shelf_ok=missing
@@ -327,13 +327,13 @@ if [ -n "$STRANDED_CL" ]; then
     fi
 
     assert_eq "promote refuses stranded CL with exit 5" "5" "$promote_exit"
-    if printf '%s\n' "$promote_out" | grep -qF "missing tag 'task-stream-id: ${PROBE_PROMOTE_AGENT}'"; then
+    if grep -qF "missing tag 'task-stream-id: ${PROBE_PROMOTE_AGENT}'" <<<"$promote_out"; then
         refusal_ok=ok
     else
-        refusal_ok="missing — got: $(printf '%s' "$promote_out" | head -3)"
+        refusal_ok="missing — got: $(printf '%s' "$promote_out" | head -3 || true)"
     fi
     assert_eq "promote refusal surfaces missing-tag message" "ok" "$refusal_ok"
-    if printf '%s\n' "$promote_out" | grep -qF "p4 shelve -d -c ${STRANDED_CL}"; then
+    if grep -qF "p4 shelve -d -c ${STRANDED_CL}" <<<"$promote_out"; then
         cleanup_hint_ok=ok
     else
         cleanup_hint_ok=missing

@@ -69,7 +69,7 @@ if cl.exe /? >/dev/null 2>&1; then
     CONFIGURE_EXTRA="-DSMATCHET_WITH_WHISPER=OFF"
     BUILD_DIR="$REPO_ROOT/build/$PRESET"
     echo "MSVC detected — using preset: $PRESET"
-elif g++ -print-file-name=libasan.dll.a 2>/dev/null | grep -q "/"; then
+elif [[ "$(g++ -print-file-name=libasan.dll.a 2>/dev/null)" == */* ]]; then
     PRESET="ninja-msvc-asan"
     CONFIGURE_EXTRA=""
     BUILD_DIR="$REPO_ROOT/build/$PRESET"
@@ -131,7 +131,7 @@ echo "$CTEST_OUTPUT" | tail -20
 check "ctest exited non-zero (ASAN caught the canary)" test "$CTEST_RC" -ne 0
 
 check "ctest output contains AddressSanitizer" \
-    echo "$CTEST_OUTPUT" | grep -qi "addresssanitizer\|heap-use-after-free"
+    grep -qi "addresssanitizer\|heap-use-after-free" <<<"$CTEST_OUTPUT"
 
 # ---------- Phase 5: Validate merge-watcher pattern matching ----------
 

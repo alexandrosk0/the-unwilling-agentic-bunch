@@ -133,12 +133,12 @@ sr_session_pid() {
 # live even while its ts is still inside the freshness window.
 sr_entry_is_live() { # $1 = entry file, $2 = now (epoch s) ; 0 = live
   local f="$1" now="$2" fts fpid
-  fpid="$(sed -n 's/^ppid=//p' "$f" 2>/dev/null | head -n1)"
+  fpid="$(sed -n 's/^ppid=//p' "$f" 2>/dev/null | head -n1 || true)"
   if sr_pid_authoritative "$fpid"; then
     sr_pid_alive "$fpid"
     return $?
   fi
-  fts="$(sed -n 's/^ts=//p' "$f" 2>/dev/null | head -n1)"
+  fts="$(sed -n 's/^ts=//p' "$f" 2>/dev/null | head -n1 || true)"
   case "$fts" in ''|*[!0-9]*) return 1 ;; esac
   [ $((now - fts)) -lt "${SMATCHET_REGISTRY_FRESH_SECS:-1800}" ]
 }
@@ -169,11 +169,11 @@ sr_prune_dead_stale() { # $1 = regdir, $2 = own sid, $3 = now
     [ -f "$f" ] || continue
     base="$(basename "$f")"
     [ -n "$own" ] && [ "$base" = "$own" ] && continue
-    fpid="$(sed -n 's/^ppid=//p' "$f" 2>/dev/null | head -n1)"
+    fpid="$(sed -n 's/^ppid=//p' "$f" 2>/dev/null | head -n1 || true)"
     sr_pid_authoritative "$fpid" || continue          # can't prove dead -> keep
     dead=0; sr_pid_alive "$fpid" || dead=1
     [ "$dead" = 1 ] || continue                       # alive -> keep
-    fts="$(sed -n 's/^ts=//p' "$f" 2>/dev/null | head -n1)"
+    fts="$(sed -n 's/^ts=//p' "$f" 2>/dev/null | head -n1 || true)"
     stale=0
     case "$fts" in
       ''|*[!0-9]*) : ;;

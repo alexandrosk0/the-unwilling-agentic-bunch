@@ -59,7 +59,7 @@ assert_exit() {
     local expected="$2"
     local got_output="$3"
     local actual
-    actual=$(echo "$got_output" | grep -oE 'EXIT=[0-9]+' | head -1 | cut -d= -f2)
+    actual=$(echo "$got_output" | grep -oE 'EXIT=[0-9]+' | head -1 | cut -d= -f2 || true)
     if [ "$actual" = "$expected" ]; then
         echo "PASS: $label (exit=$actual)"
         PASS=$((PASS + 1))
@@ -76,7 +76,7 @@ assert_contains() {
     local label="$1"
     local needle="$2"
     local hay="$3"
-    if echo "$hay" | grep -qF "$needle"; then
+    if grep -qF "$needle" <<<"$hay"; then
         echo "PASS: $label (contains \"$needle\")"
         PASS=$((PASS + 1))
     else

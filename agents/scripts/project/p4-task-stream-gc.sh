@@ -63,7 +63,7 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-if ! printf '%s' "$older_than_days" | grep -qE '^[0-9]+$'; then
+if ! grep -qE '^[0-9]+$' <<<"$older_than_days"; then
     echo "p4-task-stream-gc: --older-than-days must be a non-negative integer" >&2
     exit 2
 fi

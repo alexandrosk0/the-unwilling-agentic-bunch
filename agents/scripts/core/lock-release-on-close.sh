@@ -90,7 +90,7 @@ while [ "$#" -gt 0 ]; do
 done
 if [ -z "$mode" ] || [ -z "$target" ]; then usage; fi
 
-if [ "$mode" = "slug" ] && ! printf '%s' "$target" | grep -qE "$SLUG_RE"; then
+if [ "$mode" = "slug" ] && ! grep -qE "$SLUG_RE" <<<"$target"; then
     echo "lock-release-on-close: invalid slug '$target' — must match [a-z0-9][a-z0-9-]{0,63}" >&2
     exit 2
 fi

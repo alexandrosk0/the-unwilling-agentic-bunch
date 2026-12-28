@@ -448,86 +448,86 @@ run_selftest() {
     # Shape F — unanchored suppression probe (both sub-forms).
     local ff="$tmp/fixture-f.sh"
     printf '%s\n' 'printf %s "$name" | grep -qiF "$lane" && matched=1' > "$ff"
-    if ! scan_one_file "$ff" full | grep -q '^F-'; then
+    if ! grep -q '^F-' <<<"$(scan_one_file "$ff" full)"; then
         echo "selftest: FAIL — shape F (grep -qiF substring probe) not flagged" >&2; rc=1; fi
     local ff2="$tmp/fixture-f2.sh"
     printf '%s\n' '[[ "$script" =~ $CI_SKIP_RE ]] && skip=1' > "$ff2"
-    if ! scan_one_file "$ff2" full | grep -q '^F-'; then
+    if ! grep -q '^F-' <<<"$(scan_one_file "$ff2" full)"; then
         echo "selftest: FAIL — shape F (=~ \$SKIP_RE unanchored deny) not flagged" >&2; rc=1; fi
     local ff3="$tmp/fixture-f3.sh"
     printf '%s\n' '[[ "$script" =~ $CI_SKIP_RE ]] && skip=1 # fail-open-ok: tokens are anchored basenames' > "$ff3"
-    if scan_one_file "$ff3" full | grep -q '^F-'; then
+    if grep -q '^F-' <<<"$(scan_one_file "$ff3" full)"; then
         echo "selftest: FAIL — shape F escape marker did not clear the finding" >&2; rc=1; fi
     # An anchored, case-sensitive whole-name equality must NOT be flagged.
     local ff4="$tmp/fixture-f4.sh"
     printf '%s\n' '[ "$name" = "$lane" ] && matched=1' > "$ff4"
-    if scan_one_file "$ff4" full | grep -q '^F-'; then
+    if grep -q '^F-' <<<"$(scan_one_file "$ff4" full)"; then
         echo "selftest: FAIL — shape F false-positive on an anchored whole-name equality" >&2; rc=1; fi
 
     # Shape G — bats cleanup tail masking the assertions (bats mode only).
     local fg="$tmp/fixture-g.bats"
     printf '%s\n' '@test "x" {' '    [[ "$output" == *"hit"* ]]' '    rm -rf "$tmp"' '}' > "$fg"
-    if ! scan_one_file "$fg" bats | grep -q '^G-'; then
+    if ! grep -q '^G-' <<<"$(scan_one_file "$fg" bats)"; then
         echo "selftest: FAIL — shape G (bats rm-cleanup tail) not flagged" >&2; rc=1; fi
     local fg2="$tmp/fixture-g2.bats"
     printf '%s\n' '@test "x" {' '    [[ "$output" == *"hit"* ]]' '    rm -rf "$tmp" # fail-open-ok: no assertions above' '}' > "$fg2"
-    if scan_one_file "$fg2" bats | grep -q '^G-'; then
+    if grep -q '^G-' <<<"$(scan_one_file "$fg2" bats)"; then
         echo "selftest: FAIL — shape G escape marker did not clear the finding" >&2; rc=1; fi
     # Assertion-last (cleanup in teardown) must NOT be flagged.
     local fg3="$tmp/fixture-g3.bats"
     printf '%s\n' '@test "x" {' '    rm -rf "$tmp/stale"' '    [[ "$output" == *"hit"* ]]' '}' > "$fg3"
-    if scan_one_file "$fg3" bats | grep -q '^G-'; then
+    if grep -q '^G-' <<<"$(scan_one_file "$fg3" bats)"; then
         echo "selftest: FAIL — shape G false-positive on an assertion-last test" >&2; rc=1; fi
 
     # Shape H — errexit-aborts-graceful-path in a workflow (wf mode only).
     local fh="$tmp/fixture-h.yml"
     printf '%s\n' '          childlog="$(sed -n 1p "$out" | grep -a "child stdout" | tail -1)"' > "$fh"
-    if ! scan_one_file "$fh" wf | grep -q '^H-'; then
+    if ! grep -q '^H-' <<<"$(scan_one_file "$fh" wf)"; then
         echo "selftest: FAIL — shape H (unguarded piped assignment in workflow) not flagged" >&2; rc=1; fi
     local fh2="$tmp/fixture-h2.yml"
     printf '%s\n' '          childlog="$(sed -n 1p "$out" | grep -a "child stdout" | tail -1 || true)"' > "$fh2"
-    if scan_one_file "$fh2" wf | grep -q '^H-'; then
+    if grep -q '^H-' <<<"$(scan_one_file "$fh2" wf)"; then
         echo "selftest: FAIL — shape H false-positive on a ||-guarded piped assignment" >&2; rc=1; fi
     local fh3="$tmp/fixture-h3.yml"
     printf '%s\n' '          # fail-open-ok: step is continue-on-error' '          childlog="$(cat "$out" | grep -a "child stdout" | tail -1)"' > "$fh3"
-    if scan_one_file "$fh3" wf | grep -q '^H-'; then
+    if grep -q '^H-' <<<"$(scan_one_file "$fh3" wf)"; then
         echo "selftest: FAIL — shape H escape marker did not clear the finding" >&2; rc=1; fi
 
     # Shape I — explicit zero-tally green.
     local fi_="$tmp/fixture-i.sh"
     printf '%s\n' 'echo "gate: no scorable mutants ran — nothing to gate."' '[ "$bad" -gt 0 ] && exit 1 || exit 0' > "$fi_"
-    if ! scan_one_file "$fi_" full | grep -q '^I-'; then
+    if ! grep -q '^I-' <<<"$(scan_one_file "$fi_" full)"; then
         echo "selftest: FAIL — shape I (explicit zero-tally green) not flagged" >&2; rc=1; fi
     local fi2="$tmp/fixture-i2.sh"
     printf '%s\n' 'echo "gate: no scorable mutants ran — nothing to gate." # fail-open-ok: advisory lane' '[ "$bad" -gt 0 ] && exit 1 || exit 0' > "$fi2"
-    if scan_one_file "$fi2" full | grep -q '^I-'; then
+    if grep -q '^I-' <<<"$(scan_one_file "$fi2" full)"; then
         echo "selftest: FAIL — shape I escape marker did not clear the finding" >&2; rc=1; fi
     # A zero-tally that fails closed must NOT be flagged.
     local fi3="$tmp/fixture-i3.sh"
     printf '%s\n' 'echo "gate: no scorable mutants ran — nothing to gate."' 'exit 1' > "$fi3"
-    if scan_one_file "$fi3" full | grep -q '^I-'; then
+    if grep -q '^I-' <<<"$(scan_one_file "$fi3" full)"; then
         echo "selftest: FAIL — shape I false-positive on a fail-closed zero-tally" >&2; rc=1; fi
     # A zero-run guard that fails closed INLINE, followed by the normal success exit,
     # must NOT be flagged (the compliant-driver shape).
     local fi4="$tmp/fixture-i4.sh"
     printf '%s\n' 'if [ "$PASSED" -eq 0 ]; then echo "FAIL: 0 tests ran"; exit 1; fi' 'exit 0' > "$fi4"
-    if scan_one_file "$fi4" full | grep -q '^I-'; then
+    if grep -q '^I-' <<<"$(scan_one_file "$fi4" full)"; then
         echo "selftest: FAIL — shape I false-positive on an inline fail-closed zero-run guard" >&2; rc=1; fi
 
     # Shape Z — FAILED-only driver with no PASSED floor (file-level).
     local fz="$tmp/fixture-z.sh"
     printf '%s\n' 'echo "Passed: $PASSED  Failed: $FAILED"' 'if [ "$FAILED" != "0" ]; then exit 1; fi' 'exit 0' > "$fz"
-    if ! scan_one_file "$fz" full | grep -q '^Z-'; then
+    if ! grep -q '^Z-' <<<"$(scan_one_file "$fz" full)"; then
         echo "selftest: FAIL — shape Z (FAILED-only driver, no PASSED floor) not flagged" >&2; rc=1; fi
     # A driver WITH a zero-run floor must NOT be flagged.
     local fz2="$tmp/fixture-z2.sh"
     printf '%s\n' 'if [ "$FAILED" != "0" ]; then exit 1; fi' 'if [ "$PASSED" -eq 0 ]; then echo "FAIL: 0 tests ran"; exit 1; fi' 'exit 0' > "$fz2"
-    if scan_one_file "$fz2" full | grep -q '^Z-'; then
+    if grep -q '^Z-' <<<"$(scan_one_file "$fz2" full)"; then
         echo "selftest: FAIL — shape Z false-positive on a driver with a PASSED floor" >&2; rc=1; fi
     # Escape marker on the FAILED-gate line clears it.
     local fz3="$tmp/fixture-z3.sh"
     printf '%s\n' 'if [ "$FAILED" != "0" ]; then exit 1; fi # fail-open-ok: aggregate wrapper, floor lives in test-all.sh' 'exit 0' > "$fz3"
-    if scan_one_file "$fz3" full | grep -q '^Z-'; then
+    if grep -q '^Z-' <<<"$(scan_one_file "$fz3" full)"; then
         echo "selftest: FAIL — shape Z escape marker did not clear the finding" >&2; rc=1; fi
 
     if [ "$rc" -eq 0 ]; then echo "test-fail-open-authoring --selftest: PASS"; fi

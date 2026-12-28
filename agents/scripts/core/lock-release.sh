@@ -42,7 +42,7 @@ usage() {
 [ "$#" -eq 1 ] || usage
 slug="$1"
 
-if ! printf '%s' "$slug" | grep -qE '^[a-z0-9][a-z0-9-]{0,63}$'; then
+if ! grep -qE '^[a-z0-9][a-z0-9-]{0,63}$' <<<"$slug"; then
     echo "lock-release: invalid slug '$slug'" >&2
     exit 2
 fi
@@ -78,7 +78,7 @@ max_attempts=$((10#$max_attempts))
 expect="${LOCK_EXPECT_SHA:-}"
 lease=()
 if [ -n "$expect" ]; then
-    printf '%s' "$expect" | grep -qE '^[0-9a-f]{40}([0-9a-f]{24})?$' ||
+    grep -qE '^[0-9a-f]{40}([0-9a-f]{24})?$' <<<"$expect" ||
         { echo "lock-release: LOCK_EXPECT_SHA must be a full hex commit sha, got '$expect'" >&2; exit 2; }
     lease=("--force-with-lease=${ref}:${expect}")
 fi

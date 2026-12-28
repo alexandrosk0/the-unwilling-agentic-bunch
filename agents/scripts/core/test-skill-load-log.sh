@@ -113,17 +113,17 @@ note "Test 4 — plugin-namespaced skill: skill_md_path=null, approx_tokens=0"
 rm -f "$LOG"
 echo "$PAYLOAD" | "$PY" "$HOOK"
 RECORD="$(cat "$LOG")"
-if echo "$RECORD" | grep -q '"skill": "caveman:caveman-help"'; then
+if grep -q '"skill": "caveman:caveman-help"' <<<"$RECORD"; then
     ok "plugin skill name preserved"
 else
     nope "plugin skill name missing from log"
 fi
-if echo "$RECORD" | grep -q '"skill_md_path": null'; then
+if grep -q '"skill_md_path": null' <<<"$RECORD"; then
     ok "plugin skill skill_md_path is null"
 else
     nope "plugin skill skill_md_path is not null"
 fi
-if echo "$RECORD" | grep -q '"approx_tokens": 0'; then
+if grep -q '"approx_tokens": 0' <<<"$RECORD"; then
     ok "plugin skill approx_tokens is 0"
 else
     nope "plugin skill approx_tokens is not 0"

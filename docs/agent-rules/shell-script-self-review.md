@@ -1,6 +1,6 @@
 # Shell-script self-review checklist
 
-The rules every `scripts/dev/*.sh` ships through. The five below and rules 10 and 11 are the ones to keep in mind while writing; the script header documents all eleven. Enforced by `agents/scripts/core/test-shell-lint.sh` (auto-runs via `scripts/dev/test-all.sh` at the pre-push gate). Rules 1 to 5 each close a real CodeRabbit finding class from session 2026-05-28. Plan: [`../plans/shipped/shell-script-self-review-lint.md`](../plans/shipped/shell-script-self-review-lint.md).
+The rules every `scripts/dev/*.sh` ships through. The five below and rules 10 to 12 are the ones to keep in mind while writing; the script header documents all twelve. Enforced by `agents/scripts/core/test-shell-lint.sh` (auto-runs via `scripts/dev/test-all.sh` at the pre-push gate). Rules 1 to 5 each close a real CodeRabbit finding class from session 2026-05-28. Plan: [`../plans/shipped/shell-script-self-review-lint.md`](../plans/shipped/shell-script-self-review-lint.md).
 
 Bypass: `SMATCHET_SKIP_SHELL_LINT=1` (logged; emergency-only).
 
@@ -179,6 +179,28 @@ teardown() { [ -z "$WORK" ] || rm -rf "$WORK"; }
 ```
 
 The rule reads every `*.bats` of the tree and runs without shellcheck too. `setup` also stops on any failing command, so a value set there counts only if nothing before it can fail: `WORK="$(mktemp -d)"` as its first command is fine. A variable from `setup_file` is the exception: bats reads the file again for each test, and `X=""` would wipe it, so set it first in `setup_file` instead. The rule does not see a delete inside a helper function, or a false test inside a final `if … fi`.
+
+---
+
+## 12. No `| grep -q` under pipefail (rule id `SHELL_LINT_PIPEFAIL_GREP_Q`)
+
+`grep -q` (and `-m`) exits at its first match. If the command before the pipe is still writing, it gets SIGPIPE, and under `set -o pipefail` the pipeline reports that 141: a real match reads as "no match". It happens at random and never in msys bash, so it passes locally and turns a CI check red, or a gate wrong, some of the time.
+
+**Bad**:
+```bash
+if echo "$hay" | grep -qF "$needle"; then
+if some_command | grep -q x; then
+```
+
+**Good**:
+```bash
+if grep -qF -- "$needle" <<<"$hay"; then
+if [ -n "$(some_command | grep x)" ]; then
+```
+
+`grep x >/dev/null` is not a way out: GNU grep stops at the first match there too. A here-string of an empty variable is one empty line, not no input: with `-v`, or a pattern that matches an empty line, use the `[ -n "$(…)" ]` form.
+
+The same goes for `| head` anywhere in a pipeline (rule 6, `SHELL_LINT_PIPEFAIL_HEAD`): end it with `|| true`, not with `|| exit 1`, `|| x=""` or `|| echo none`: those also run when the pipeline did its work. `SHELL_LINT_UNREAD` means the lint could not follow a quote, heredoc, `case` or `[[` to its end and did not read what comes after; write that spot in a simpler form.
 
 ---
 

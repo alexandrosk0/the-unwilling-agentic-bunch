@@ -97,8 +97,8 @@ update_out=$(
         bash "$SCRIPTS/lock-claim-update.sh" missing-slice "$WS_A" 2>&1
 )
 update_rc=$?
-if [ "$update_rc" -eq 1 ] && printf '%s' "$update_out" | grep -q 'does not exist'; then
-    if printf '%s' "$update_out" | grep -q 'does not look like'; then
+if [ "$update_rc" -eq 1 ] && grep -q 'does not exist' <<<"$update_out"; then
+    if grep -q 'does not look like' <<<"$update_out"; then
         fail "lock-claim-update rejected a remote matching project.config: $update_out"
     else
         pass "lock-claim-update passed repo check for ExampleRepo remote"
@@ -139,8 +139,8 @@ fi
 # ---- Case 3: locks-show.sh lists the held slug ----
 echo "case 3 — locks-show.sh reports the held slug"
 show_out=$(run_in "$CLONE_A" bash "$SCRIPTS/locks-show.sh" 2>&1) || true
-if printf '%s' "$show_out" | grep -q 'example-slice'; then
-    if printf '%s' "$show_out" | grep -q 'agent-a'; then
+if grep -q 'example-slice' <<<"$show_out"; then
+    if grep -q 'agent-a' <<<"$show_out"; then
         pass "locks-show.sh lists example-slice owned by agent-a"
     else
         fail "locks-show.sh did not include owner 'agent-a' in output: $show_out"

@@ -442,15 +442,15 @@ core_scoped_only_trigger() {
 # True when the merged PR changed at least one Source/Core/src/*.cpp file (the only
 # surface the Core-scoped gates above act on). Only the rare flagged PR pays this query.
 pr_touches_core_cpp() {
-    gh pr view "$1" --repo "$REPO" --json files --jq '.files[].path' 2>/dev/null \
-        | grep -qE '^Source/Core/src/.*\.cpp$'
+    [ -n "$(gh pr view "$1" --repo "$REPO" --json files --jq '.files[].path' 2>/dev/null \
+        | grep -E '^Source/Core/src/.*\.cpp$')" ]
 }
 
 # True when the merged PR added/modified at least one *.test.cpp (the test-delta
 # the `tests-out-of-band` override stands in for). Used by the moot-override check.
 pr_touches_test_files() {
-    gh pr view "$1" --repo "$REPO" --json files --jq '.files[].path' 2>/dev/null \
-        | grep -qE '\.test\.cpp$'
+    [ -n "$(gh pr view "$1" --repo "$REPO" --json files --jq '.files[].path' 2>/dev/null \
+        | grep -E '\.test\.cpp$')" ]
 }
 
 # Collapsed conclusion across EVERY rollup context whose name/context matches the
@@ -1560,7 +1560,7 @@ dp_seen=0
 while IFS=$'\t' read -r sha subject; do
     [ -z "$sha" ] && continue
     # Normal squash-merge subjects end with "(#N)" → not a direct push.
-    printf '%s' "$subject" | grep -qE '\(#[0-9]+\)' && continue
+    grep -qE '\(#[0-9]+\)' <<<"$subject" && continue
     # Already flagged this run (e.g. a direct-pushed revert caught by trigger 3)?
     case " ${owed[*]-} " in *" commit $sha "*) continue ;; esac
     has_sha_entry "$sha" && continue

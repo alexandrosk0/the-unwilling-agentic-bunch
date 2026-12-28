@@ -144,7 +144,7 @@ while IFS=$'\t' read -r verdict prio area title bodyfile; do
     # Dedup-FIRST (the #734 lesson — never re-create a bug an open Issue already covers). Derive a
     # distinctive search term: the first `backtick`'d symbol in the title, else its first 4 words.
     # shellcheck disable=SC2016  # the single-quoted backtick regex is literal, not a subshell
-    term="$(printf '%s' "$title" | grep -oE '`[^`]+`' | head -1 | tr -d '`')"
+    term="$(printf '%s' "$title" | grep -oE '`[^`]+`' | head -1 | tr -d '`' || true)"
     [ -n "$term" ] || term="$(printf '%s' "$title" | tr -cs 'A-Za-z0-9 ' ' ' | awk '{print $1, $2, $3, $4}')"
     if [ -n "$term" ] && [ -n "$(gh issue list --repo "$REPO" --state open --search "$term" --json number --jq '.[0].number' 2>/dev/null)" ]; then
         existing="$(gh issue list --repo "$REPO" --state open --search "$term" --json number --jq '.[0].number')"

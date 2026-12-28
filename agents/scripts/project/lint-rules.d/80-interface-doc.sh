@@ -25,7 +25,7 @@ interface_doc_emit() {
     while IFS= read -r pin; do
         [ -n "$pin" ] || continue
         method="${pin##*::}"
-        if printf '%s\n' "$hunk" | grep -qE "\\b${method}\\b"; then
+        if grep -qE "\\b${method}\\b" <<<"$hunk"; then
             echo "[interface-doc] WARN: ${doc} documents \`${pin}\` but the interface diff changed \`${method}\` without touching ${doc} — confirm the documented contract still matches (advisory; not blocking; suppress by updating the doc or removing the stale symbol ref)." >&2
         fi
     done <<< "$pins"
@@ -44,7 +44,7 @@ interface_doc_warn() {
         hdr_re="${entry%%|||*}"; doc="${entry##*|||}"
         chdrs="$(printf '%s\n' "$changed" | grep -E "^${hdr_re}$" || true)"
         [ -n "$chdrs" ] || continue
-        doc_changed=0; printf '%s\n' "$changed" | grep -qxF "$doc" && doc_changed=1
+        doc_changed=0; grep -qxF "$doc" <<<"$changed" && doc_changed=1
         [ "$doc_changed" = "1" ] && continue
         [ -f "$doc" ] || continue
         # `Type::method` tokens the doc pins (dedup). No backtick/param requirement — a bare

@@ -82,9 +82,7 @@ _label_is_implemented() {
         [ -n "$f" ] && [ -r "$f" ] || continue
         # grep lines containing the label, then drop pure-comment lines
         # (first non-space char == '#'). A surviving line = a real read.
-        if grep -nF "$label" "$f" 2>/dev/null \
-            | sed 's/^[0-9]*://' \
-            | grep -vqE '^[[:space:]]*#' ; then
+        if [ -n "$(grep -F "$label" "$f" 2>/dev/null | grep -vE '^[[:space:]]*#')" ]; then
             return 0
         fi
     done < <(_impl_files "$root")

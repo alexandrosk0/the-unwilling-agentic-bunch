@@ -203,7 +203,7 @@ check_hook_paths() {
     while IFS= read -r p; do
         [ -n "$p" ] || continue
         [ -e "$layer_root/$p" ] && continue
-        if printf '%s\n' "$shipped" | grep -Fqx -- "$p"; then
+        if grep -Fqx -- "$p" <<<"$shipped"; then
             incomplete="$incomplete $p"
         else
             stale="$stale layer:$p"

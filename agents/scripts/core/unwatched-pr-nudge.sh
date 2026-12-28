@@ -155,7 +155,7 @@ run_selftest() {
     # selftest: asserts-failure — a quiet agent PR is the whole point.
     printf '2028\tclaude/backlog-review-w9h2n7\t2026-08-16T00:30:00Z\tfalse\n' > "$tmp"
     out="$(detect "$tmp")"
-    if ! printf '%s' "$out" | grep -q '^2028\b'; then
+    if ! grep -q '^2028\b' <<<"$out"; then
         echo "unwatched-pr-nudge --selftest: FAIL — an 11.5h-quiet agent PR was not reported" >&2; rc=1
     fi
 

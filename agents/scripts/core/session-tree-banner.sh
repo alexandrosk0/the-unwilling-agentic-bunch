@@ -49,7 +49,7 @@ if [ ! -t 0 ]; then
   RAW="$(cat || true)"
   if [ -n "$RAW" ]; then
     EXTRACTED="$(printf '%s' "$RAW" \
-      | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
+      | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || true)"
     [ -n "$EXTRACTED" ] && SESSION_ID="$EXTRACTED"
   fi
 fi
@@ -70,7 +70,7 @@ if [ -d "$REGDIR" ]; then
   for f in "$REGDIR"/*; do
     [ -f "$f" ] || continue
     [ "$(basename "$f")" = "$SESSION_ID" ] && continue
-    fts="$(sed -n 's/^ts=//p' "$f" | head -n1)"
+    fts="$(sed -n 's/^ts=//p' "$f" | head -n1 || true)"
     case "$fts" in ''|*[!0-9]*) continue ;; esac
     [ $((NOW - fts)) -gt 604800 ] && rm -f "$f" 2>/dev/null || true
   done

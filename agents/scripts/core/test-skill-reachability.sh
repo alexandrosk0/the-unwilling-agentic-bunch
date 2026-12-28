@@ -83,7 +83,7 @@ run_selftest() {
 
     out="$(bash "$SCRIPT_PATH" --root "$tmp" 2>&1)"
     rc=$?
-    if [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -q 'Passed: 2  Failed: 0'; then
+    if [ "$rc" -eq 0 ] && grep -q 'Passed: 2  Failed: 0' <<<"$out"; then
         echo "  ok   selftest: a hop-0 row and a hop-1 doc link both pass"
     else
         echo "  FAIL selftest: linked fixture should pass (rc=$rc)"
@@ -99,8 +99,8 @@ run_selftest() {
     printf 'Use the gamma skill (`agents/_shared/skills/gamma/SKILL.md`).\n' >>"$tmp/docs/rules.md"
     out="$(bash "$SCRIPT_PATH" --root "$tmp" 2>&1)"
     rc=$?
-    if [ "$rc" -eq 1 ] && printf '%s\n' "$out" | grep -q 'FAIL gamma' \
-        && printf '%s\n' "$out" | grep -q 'Passed: 2  Failed: 1'; then
+    if [ "$rc" -eq 1 ] && grep -q 'FAIL gamma' <<<"$out" \
+        && grep -q 'Passed: 2  Failed: 1' <<<"$out"; then
         echo "  ok   selftest: a prose-only skill fails"
     else
         echo "  FAIL selftest: prose-only fixture should fail with exit 1 (rc=$rc)"
