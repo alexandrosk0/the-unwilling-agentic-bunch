@@ -572,8 +572,15 @@ some_command | /usr/bin/grep -q x
 some_command | { grep -q x; }
 some_command | env grep -q x
 some_command | grep 2>&1 -q x
+some_command | env LC_ALL=C grep -q x
+some_command | \grep -q x
+some_command | sudo grep -q x
+case "$1" in -a) if some_command | grep -q x; then ok; fi ;; esac
+case "$1" in (a|b) some_command | grep -q x ;; esac
+x="$(case "$1" in a|b) some_command | grep -q x ;; esac)"
+[[ $(some_command $(other) | grep -m1 x) == x ]]
 LINES
-    [ "$n" -eq 15 ]
+    [ "$n" -eq 22 ]
 }
 
 @test "rule 12 (grep -q): reads a continued command and names its first line" {
@@ -609,7 +616,8 @@ LINES
         "printf '%s\\n' 'a | grep -q x' > stub" \
         'echo "write a | grep -q x"' \
         'cat > stub <<EOF' 'a | grep -q x' 'EOF' "cat > stub <<'END-OF'" 'a | grep -q x' 'END-OF' \
-        'case "$1" in cat|head) ok ;; tail|head|sort) ok ;; esac' 'if [[ $x =~ ^(tail|head)$ ]]; then ok; fi' \
+        'case "$1" in cat|head) ok ;; tail|head|sort) ok ;; (cat|head) ok ;; esac' \
+        'if [[ $x =~ ^[[:space:]]*(tail|head)$ ]]; then ok; fi' 'x="$(case "$1" in cat|head) ok ;; esac)"' 'for x in case esac in; do ok; done' \
         'some_command | grep -c -- -q'
     run bash "$LINT" --target "$f"
     echo "$output"
@@ -644,12 +652,35 @@ LINES
 x=$(some_command | head -1); [ -n "$x" ] || exit 1
 x=$(some_command | head -1) && ok || bad
 if x=$(some_command | head -1); then ok; else bad || worse; fi
+x=$(some_command | head -1) || exit 1
+x=$(some_command | head -1) || { echo none; exit 3; }
+x=$(some_command | head -1 || die none)
+case "$1" in -a) x="$(some_command | head -1)" ;; esac
+x=$(case q in q) some_command ;; esac | head -1)
+  local x=$(some_command | sort | head -n 1)
+export X=$(some_command | head -c 10)
+x=$(a "$(b)" | head)
 LINES
-    [ "$n" -eq 3 ]
-    suite "$f" 'set -euo pipefail' 'x="$(some_command | head -1)" || true' 'some_command | head -1 | sort 2>&1 || true'
+    [ "$n" -eq 11 ]
+    suite "$f" 'set -euo pipefail' 'x="$(some_command | head -1)" || true' 'some_command | head -1 | sort 2>&1 || true' \
+        'x="$(some_command | head -1)" || x=""' 'some_command | head -1 &>/dev/null || :'
     run bash "$LINT" --target "$f"
     echo "$output"
     [ "$status" -eq 0 ]
+}
+
+@test "rules 6 and 12: reads the arms of a case and a substitution spread over lines" {
+    local f="$BATS_TEST_TMPDIR/arms.sh"
+    suite "$f" 'set -euo pipefail' 'case "$1" in' '    a|head)' '        some_command | grep -q x ;;' '    -b|\' '    head) x="$(some_command | head -1)" ;;' \
+        '    @(c|head)|"d") ok ;;' 'esac' 'y="$(' '    some_command | head -1' ')"' 'z="$(some_command \' '    | sort' '  other | head -1)"' \
+        'some_command | {' '    grep -q x' '}'
+    run bash "$LINT" --target "$f"
+    echo "$output"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"arms.sh:4: SHELL_LINT_PIPEFAIL_GREP_Q"* && "$output" == *"arms.sh:15: SHELL_LINT_PIPEFAIL_GREP_Q"* ]]
+    [[ "$output" == *"arms.sh:5: SHELL_LINT_PIPEFAIL_HEAD"* && "$output" == *"arms.sh:10: SHELL_LINT_PIPEFAIL_HEAD"* ]]
+    [[ "$output" == *"arms.sh:14: SHELL_LINT_PIPEFAIL_HEAD"* ]]
+    [ "$(grep -c SHELL_LINT_ <<<"$output")" -eq 5 ]
 }
 
 @test "rules 6 and 12: reads the line after a heredoc start that a backslash continues" {
@@ -694,6 +725,10 @@ LINES
     echo "$output"
     [ "$status" -eq 1 ]
     [[ "$output" == *"lost.sh:2: SHELL_LINT_UNREAD"* ]]
+    suite "$f" 'set -euo pipefail' 'case x in' 'a) ok ;;'
+    run bash "$LINT" --target "$f"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"SHELL_LINT_UNREAD"* ]]
 }
 
 @test "rules 6 and 12: default run reads every script outside the fixtures, also without shellcheck" {
@@ -705,6 +740,9 @@ LINES
     for file in tools/deep/b.sh scripts/git-hooks/pre-push tests/fixtures/planted.sh; do
         suite "$tree/$file" 'set -euo pipefail' '. "$here/shared.sh"' 'some_command | grep -q x'
     done
+    suite "$tree/scripts/git-hooks/commit-msg" 'set -euo pipefail' '# shellcheck source=tools/by-name.sh' '. "$LIB"'
+    suite "$tree/tools/by-name.sh" '. "$here/nested.sh"' 'ok'
+    suite "$tree/tools/nested.sh" 'some_command | grep -q x'
     # Neither sets pipefail; only the first one is sourced by a script that does.
     suite "$tree/tools/shared.sh" 'some_command | grep -q x'
     suite "$tree/tools/alone.sh" 'some_command | grep -q x'
@@ -714,6 +752,7 @@ LINES
     [[ "$output" == *"tools/deep/b.sh:3: SHELL_LINT_PIPEFAIL_GREP_Q"* ]]
     [[ "$output" == *"scripts/git-hooks/pre-push:3: SHELL_LINT_PIPEFAIL_GREP_Q"* ]]
     [[ "$output" == *"tools/shared.sh:1: SHELL_LINT_PIPEFAIL_GREP_Q"* ]]
+    [[ "$output" == *"tools/nested.sh:1: SHELL_LINT_PIPEFAIL_GREP_Q"* ]]
     [[ "$output" != *"planted.sh"* && "$output" != *"alone.sh"* ]]
 }
 

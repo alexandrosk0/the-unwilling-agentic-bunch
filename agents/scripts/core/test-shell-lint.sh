@@ -13,7 +13,7 @@
 #   4. sha256 verify within 10 lines after `curl -o <path>` / `--output <path>`.
 #   5. --key=value ↔ --key value parity when the flag takes a value.
 #   6. pipefail and `head` — in a script using `set -o pipefail`, a pipeline with a
-#      `| head` stage and no `||` after it. head closes the pipe early, the producer
+#      `| head` stage whose status is not replaced (`|| true`, `|| x=…`, `|| echo …`). head closes the pipe early, the producer
 #      gets SIGPIPE (141), and under pipefail that is the status of the whole pipeline,
 #      wherever head stands in it: with `set -e` an assignment aborts the script. CI
 #      only, msys bash ignores SIGPIPE. Demand `|| true`, or no pipe.
@@ -332,45 +332,66 @@ scan_teardown() {
 }
 
 # Rules 6 and 12 — a pipeline stage that stops reading early. Prints "<line>:<file>:HEAD"
-# for a head whose status no `||` reads and "<line>:<file>:QUIET" for a grep -q or -m. Reads
+# for a head and "<line>:<file>:QUIET" for a grep -q or -m whose status may count. Reads
 # commands, not lines: quoted text, comments and heredoc bodies are left out, code in a
-# "$(…)" is kept, and a command continued over several lines is one command. Prints
-# "<line>:<file>:LOST" when a quote or heredoc never ends, as nothing after it was read.
+# "$(…)" is kept, a bar in a case pattern or in [[ ]] is no pipe, and a command continued
+# over several lines is one command. Prints "<line>:<file>:LOST" when a quote, heredoc or
+# case never ends, as what comes after it was not read, or not read right.
 # Only a file that sets pipefail counts: without it a pipeline reports its last command.
 # A library runs under the options of its caller: a file in lib/ or lint-rules.d/, or one
-# that a script with pipefail sources by name. bats sets no pipefail itself,
-# and one inside a test is mostly text of a stub, so there only file level counts.
+# that a script with pipefail names in a source command or a "shellcheck source=" line.
+# bats sets no pipefail itself, and one inside a test is mostly text of a stub, so there
+# only file level counts.
 scan_early_close() {
     awk '
-        function push(kind) { stack[++depth] = kind }
-        # cat|head) in a case, or (tail|head) in [[ ]]: words between bars, not a pipeline.
-        function is_pattern(ahead, behind,    i, c, open_parens) {
-            if (ahead ~ /\[\[[^]]*$/ && ahead !~ /\[\[[^]]*[$][(][^)]*$/) return 1
-            open_parens = gsub(/[(]/, "(", ahead) - gsub(/[)]/, ")", ahead)
-            if (open_parens > 0) return 0
-            for (i = 1; i <= length(behind); i++) {
-                c = substr(behind, i, 1)
-                if (c ~ /[;&]/) return 0
-                if (c == "(") open_parens++
-                if (c == ")" && --open_parens < 0) return 1
-            }
-            return 0
+        # Per nesting level: open case commands, whether a case pattern is being read and
+        # how deep its own ( ) are, [[ ]], the word being read and what came before it.
+        function clear_level() {
+            cases[depth] = want_in[depth] = pattern[depth] = nested[depth] = 0
+            word[depth] = last[depth] = ""
         }
-        function judge(text, line,    at, off, stage, ahead, behind) {
-            at = 1
-            while (match(substr(text, at), /[|]&?[ \t({]*([A-Za-z_][A-Za-z0-9_]*=[^ \t|;&]*[ \t]+)*((command|env)[ \t]+)?([^ \t|;&()]*\/)?([ef]?grep|head)([ \t]([^|;&)`]|>&)*|[)`;&|]|$)/)) {
-                off = at + RSTART - 1
-                stage = substr(text, off, RLENGTH)
-                ahead = substr(text, 1, off - 1)
-                behind = substr(text, off + RLENGTH)
-                at = off + 1
-                if (ahead ~ /[|]$/ || is_pattern(ahead, substr(text, at))) continue
+        function push(kind,    inside) {
+            inside = kind == "paren" && in_test[depth]
+            stack[++depth] = kind
+            clear_level()
+            in_test[depth] = inside
+        }
+        function end_word(    w) {
+            w = word[depth]
+            if (w == "") return
+            word[depth] = ""
+            if (w == "esac" && cases[depth] && (pattern[depth] || last[depth] ~ /^[;]?$/)) { cases[depth]--; pattern[depth] = 0 }
+            else if (!pattern[depth]) {
+                if (w == "case" && last[depth] ~ /^([;&|({!]?|then|do|else|if|elif|while|until|time)$/) { cases[depth]++; want_in[depth] = 1 }
+                else if (w == "in" && want_in[depth]) { want_in[depth] = 0; pattern[depth] = 1; nested[depth] = 0 }
+            }
+            last[depth] = w
+        }
+        # Adds one character of code and follows the words it makes.
+        function add(c) {
+            if (c ~ /[A-Za-z0-9_]/) { word[depth] = word[depth] c; command = command c; return }
+            end_word()
+            if (c == ";" && last[depth] == ";" && cases[depth]) { pattern[depth] = 1; nested[depth] = 0 }
+            if (c == "|" && (pattern[depth] || (in_test[depth] && !double_bar))) c = "/"
+            if (c !~ /[ \t]/) last[depth] = c
+            command = command c
+        }
+        function report(line, kind) { found[file] = found[file] line ":" file ":" kind "\n" }
+        function judge(text, line,    rest, stage, ahead, behind) {
+            rest = text
+            while (match(rest, /[|]&?[ \t({]*([A-Za-z_][A-Za-z0-9_]*=[^ \t|;&]*[ \t]+)*((command|env|sudo)[ \t]+([A-Za-z_][A-Za-z0-9_]*=[^ \t|;&]*[ \t]+)*)?([^ \t|;&()]*\/)?([ef]?grep|head)([ \t]([^|;&)`]|>&|&>)*|[)`;&|]|$)/)) {
+                stage = substr(rest, RSTART, RLENGTH)
+                behind = substr(rest, RSTART + RLENGTH)
+                ahead = RSTART > 1 ? substr(rest, RSTART - 1, 1) : ""
+                rest = substr(rest, RSTART + 1)
+                if (ahead == "|") continue
                 sub(/[ \t]--[ \t].*/, "", stage)
-                # A || counts when it reads the status of this pipeline or of its $( ).
+                # Only a || that replaces the status of this pipeline, or of its $( ), helps:
+                # with "|| exit 1" a pipeline that did its work still ends the script.
                 if (stage !~ /grep/) {
-                    if (behind !~ /^([^;)&]|>&)*[)]?([^;)&]|>&)*[|][|]/) found[file] = found[file] line ":" file ":HEAD\n"
+                    if (behind !~ /^([^;)&|]|>&|&>|[|]&?[^|;)&])*[)]?([^;)&|]|>&|&>)*[|][|][ \t]*(true|:|echo|printf|[A-Za-z_][A-Za-z0-9_]*=)([^A-Za-z0-9]|$)/) report(line, "HEAD")
                 } else if (stage ~ /[ \t](-[A-Za-z]*[qm]|--quiet|--silent|--max-count)/ &&
-                           behind !~ /^[ \t]*[|][|][ \t]*(true|:)([ \t;)}]|$)/) found[file] = found[file] line ":" file ":QUIET\n"
+                           behind !~ /^[ \t]*[|][|][ \t]*(true|:)([ \t;)}]|$)/) report(line, "QUIET")
             }
         }
         function end_command() {
@@ -382,61 +403,81 @@ scan_early_close() {
         function end_file() {
             if (file == "") return
             end_command()
-            if (waits) found[file] = found[file] opened ":" file ":LOST\n"
-            else if (depth && stack[depth] ~ /single|ansi|double|brace/) found[file] = found[file] first ":" file ":LOST\n"
+            if (waits) report(opened, "LOST")
+            else if (cases[0] || (depth && stack[depth] ~ /single|ansi|double|brace/)) report(first, "LOST")
         }
         # Remembers the names of the *.sh files a line sources.
         function note_sourced(text,    name) {
-            if (!match(text, /(^|[;&|{( \t])([.]|source)[ \t]+[^ \t].*[.]sh/)) return
+            if (!match(text, /(^|[;&|{( \t])([.]|source)[ \t]+[^ \t].*[.]sh/) &&
+                !match(text, /shellcheck source=[^ \t]*[.]sh/)) return
             name = substr(text, RSTART, RLENGTH)
             sub(/^.*[^A-Za-z0-9_.-]/, "", name)
             sources[++source_count] = file SUBSEP name
         }
+        function is_strict(path,    name) {
+            name = path
+            sub(/^.*\//, "", name)
+            return (path in strict) || (path ~ /[.]sh$/ && (name in library))
+        }
         # Adds the code of one line to command; 1 when a backslash continues the line.
-        function read_line(text,    i, n, c, two, top, word) {
+        function read_line(text,    i, n, c, two, top, tag) {
             n = length(text)
             for (i = 1; i <= n; i++) {
                 c = substr(text, i, 1)
                 two = substr(text, i, 2)
                 top = depth ? stack[depth] : ""
+                double_bar = two == "||" || (c == "|" && i > 1 && substr(text, i - 1, 1) == "|")
                 if (top == "single") { if (c == "\047") depth--; continue }
                 if (top == "ansi") { if (c == "\\") i++; else if (c == "\047") depth--; continue }
                 if (c == "\\") {
-                    if (i == n) { command = command " "; return 1 }
+                    if (i == n) { if (top !~ /double|brace/) add(" "); return 1 }
                     i++
-                    if (top != "double") command = command "_"
-                } else if (top == "double" && c == "\"") { depth--; command = command "_" }
+                    if (top != "double" && top != "brace") add(two ~ /[A-Za-z]$/ ? substr(two, 2) : "_")
+                } else if (top == "double" && c == "\"") { depth--; add("_") }
                 else if (two == "${") { push("brace"); i++ }
-                else if (two == "$(" && (top == "double" || top == "brace")) { push("subst"); command = command two; i++ }
+                else if (two == "$(" && (top == "double" || top == "brace")) { command = command two; push("subst"); i++ }
                 else if (top == "double") continue
                 else if (c == "\"") push("double")
                 else if (top == "brace") {
-                    if (c == "}") { depth--; command = command "_" }
+                    if (c == "}") { depth--; if (!depth || stack[depth] != "double") add("_") }
                     else if (c == "\047" && (depth < 2 || stack[depth - 1] != "double")) push("single")
-                } else if (two == "$\047") { push("ansi"); command = command "_"; i++ }
-                else if (c == "\047") { push("single"); command = command "_" }
+                } else if (two == "$\047") { add("_"); push("ansi"); i++ }
+                else if (c == "\047") { add("_"); push("single") }
                 else if (c == "#" && (i == 1 || substr(text, i - 1, 1) ~ /[ \t;(]/)) return 0
-                else if (substr(text, i, 3) == "<<<") { command = command "<<<"; i += 2 }
+                else if (substr(text, i, 3) == "<<<") { add("<"); add("<"); add("<"); i += 2 }
                 else if (two == "<<" && !(depth > 1 && stack[depth] == "paren" && stack[depth - 1] ~ /paren|subst/) &&
                          match(substr(text, i), /^<<-?[ \t]*("[^"]+"|\047[^\047]+\047|\\?[A-Za-z_][A-Za-z0-9_.-]*)/)) {
-                    word = substr(text, i, RLENGTH)
+                    tag = substr(text, i, RLENGTH)
                     i += RLENGTH - 1
-                    sub(/^<<-?[ \t]*/, "", word)
-                    gsub(/["\047\\]/, "", word)
-                    waiting[++waits] = word
+                    sub(/^<<-?[ \t]*/, "", tag)
+                    gsub(/["\047\\]/, "", tag)
+                    waiting[++waits] = tag
                     opened = FNR
-                } else {
-                    if (c == "(") push("paren")
-                    else if (c == ")" && (top == "paren" || top == "subst")) depth--
-                    command = command c
-                }
+                } else if (two == "[[" && substr(text, i + 2, 1) ~ /^[ \t]?$/ && !pattern[depth]) { add("_"); in_test[depth] = 1; i++ }
+                else if (two == "]]" && in_test[depth] && (i == 1 || substr(text, i - 1, 1) ~ /[ \t]/)) { add("_"); in_test[depth] = 0; i++ }
+                else if (c == "(" || c == ")") {
+                    end_word()
+                    if (pattern[depth]) {
+                        # The ( before a pattern is optional; one inside it is an extglob.
+                        if (c == "(") { if (last[depth] !~ /^(in|;|&)?$/) nested[depth]++ }
+                        else if (nested[depth]) nested[depth]--
+                        else { pattern[depth] = 0; add(";"); last[depth] = "" }
+                    } else if (c == "(") { command = command c; push(substr(text, i - 1, 2) == "$(" ? "subst" : "paren") }
+                    else {
+                        if (top == "paren" || top == "subst") { if (cases[depth]) report(first, "LOST"); depth-- }
+                        command = command c
+                        last[depth] = "_"
+                    }
+                } else add(c)
             }
             return 0
         }
         FNR == 1 {
             end_file()
-            file = FILENAME
+            file = names[++files] = FILENAME
             depth = waits = ended = more = 0
+            clear_level()
+            in_test[0] = 0
             if (file ~ /(^|\/)(lib|lint-rules[.]d)\/[^\/]*[.]sh$/ || $0 ~ /^#!.*pipefail/) strict[file] = 1
         }
         { sub(/\r$/, "") }
@@ -450,20 +491,23 @@ scan_early_close() {
             if ($0 ~ /[.]sh/) note_sourced($0)
             more = read_line($0)
             if (more) next
-            if (depth && stack[depth] ~ /single|double|brace/) { command = command " "; next }
-            if (command !~ /[|][ \t]*$/) end_command()
+            if (depth && stack[depth] ~ /single|ansi|double|brace/) { command = command " "; next }
+            end_word()
+            if (command ~ /[|][ \t]*([({][ \t]*)?$/) next
+            if (!pattern[depth]) last[depth] = ""
+            else if (last[depth] == "_" || last[depth] == "/") last[depth] = ";"
+            end_command()
         }
         END {
             end_file()
-            for (i = 1; i <= source_count; i++) {
-                split(sources[i], pair, SUBSEP)
-                if (pair[1] in strict) library[pair[2]] = 1
-            }
-            for (file in found) {
-                name = file
-                sub(/^.*\//, "", name)
-                if (file in strict || (file ~ /[.]sh$/ && name in library)) printf "%s", found[file]
-            }
+            do {
+                grown = 0
+                for (i = 1; i <= source_count; i++) {
+                    split(sources[i], pair, SUBSEP)
+                    if (is_strict(pair[1]) && !(pair[2] in library)) grown = library[pair[2]] = 1
+                }
+            } while (grown)
+            for (i = 1; i <= files; i++) if (is_strict(names[i])) printf "%s", found[names[i]]
         }
     ' "$@"
 }
@@ -524,7 +568,7 @@ while IFS=: read -r lno file finding; do
             ;;
         LOST)
             emit_wide "$file" "$lno" "SHELL_LINT_UNREAD" \
-                "the quote or heredoc that starts here never ends for rules 6 and 12, so the rest of the file was not checked; write it in a simpler form"
+                "a quote, heredoc or case that starts here never ends for rules 6 and 12, so what follows was not checked; write it in a simpler form"
             ;;
     esac
 done <<<"$early_hits"
