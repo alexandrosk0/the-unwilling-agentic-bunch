@@ -37,7 +37,7 @@ case "$input" in
 esac
 
 # `gh pr create` prints the new PR URL (…/pull/<N>); grep the hook payload for it.
-pr="$(printf '%s' "$input" | grep -oE 'pull/[0-9]+' | grep -oE '[0-9]+' | head -1)"
+pr="$(printf '%s' "$input" | grep -oE 'pull/[0-9]+' | grep -oE '[0-9]+' | head -1 || true)"
 [ -n "$pr" ] || exit 0
 
 proj="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || true)}"
@@ -58,6 +58,6 @@ out="$("$py" "$cli" register "$pr" 2>&1 || true)"
 # Sanitize for embedding in a JSON string: backslashes (Windows clone paths like
 # C:\…) and double-quotes would otherwise produce invalid JSON. Map \ -> / and
 # drop " and CR, then clip. (CR #509.)
-msg="$(printf '%s' "$out" | head -1 | tr '\\' '/' | tr -d '\r"' | cut -c1-80)"
+msg="$(printf '%s' "$out" | head -1 | tr '\\' '/' | tr -d '\r"' | cut -c1-80 || true)"
 printf '{"systemMessage": "merge-watcher: auto-registered PR #%s WATCH-ONLY (not authorized to merge; `merge-watch authorize %s` to grant) — %s"}\n' "$pr" "$pr" "$msg"
 exit 0

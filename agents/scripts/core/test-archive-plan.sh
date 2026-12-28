@@ -212,7 +212,7 @@ if [ "$rc2" -eq 1 ]; then
 else
     bad "archive: SUT exit=$rc2 (expected 1 — should refuse on dangling hyperlink)"
 fi
-if printf '%s\n' "$out2" | grep -qiE 'BROKEN_LINK|by hand|context-dependent'; then
+if grep -qiE 'BROKEN_LINK|by hand|context-dependent' <<<"$out2"; then
     ok "archive: dangling hyperlink detected + reported"
 else
     bad "archive: dangling hyperlink NOT reported (output: $(printf '%s' "$out2" | tr '\n' ' ' | tail -c 200))"
@@ -261,8 +261,8 @@ fi
 # dropped, reintroducing the CI failures the helper prevents.
 staged3="$(cd "$t3" && git diff --cached --name-only)"
 unstaged3="$(cd "$t3" && git diff --name-only)"
-if printf '%s\n' "$staged3" | grep -q 'notes.md' \
-   && ! printf '%s\n' "$unstaged3" | grep -q 'notes.md'; then
+if grep -q 'notes.md' <<<"$staged3" \
+   && ! grep -q 'notes.md' <<<"$unstaged3"; then
     ok "happy path: ref rewrite staged (clean git commit captures it)"
 else
     bad "happy path: rewrite left UNSTAGED (staged=[$(printf '%s' "$staged3" | tr '\n' ',')] unstaged=[$(printf '%s' "$unstaged3" | tr '\n' ',')])"

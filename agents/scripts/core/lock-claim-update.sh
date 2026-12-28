@@ -77,7 +77,7 @@ usage() {
 slug="$1"
 write_set_file="$2"
 
-if ! printf '%s' "$slug" | grep -qE '^[a-z0-9][a-z0-9-]{0,63}$'; then
+if ! grep -qE '^[a-z0-9][a-z0-9-]{0,63}$' <<<"$slug"; then
     echo "lock-claim-update: invalid slug '$slug'" >&2
     exit 2
 fi
@@ -131,7 +131,7 @@ esac
 max_retries=$((10#$max_retries))
 [ "$max_retries" -ge 1 ] || { echo "lock-claim-update: LOCK_RETRY_MAX must be at least 1" >&2; exit 2; }
 expect_sha="${LOCK_EXPECT_SHA:-}"
-if [ -n "$expect_sha" ] && ! printf '%s' "$expect_sha" | grep -qE '^([0-9a-f]{40}|[0-9a-f]{64})$'; then
+if [ -n "$expect_sha" ] && ! grep -qE '^([0-9a-f]{40}|[0-9a-f]{64})$' <<<"$expect_sha"; then
     echo "lock-claim-update: LOCK_EXPECT_SHA must be a full lowercase commit sha, got '$expect_sha'" >&2
     exit 2
 fi

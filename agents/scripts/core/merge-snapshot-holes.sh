@@ -173,7 +173,7 @@ BASE="${BASE:-develop}"
 # ledger lacks, and "?||<ledger file>" for a file with a line that neither parses nor
 # stands on origin/$BASE as it is. rc 1 when origin/$BASE's ledger is unreadable.
 stranded_rows() {
-    local base_raw base_rows wt only="${1:-}"
+    local base_raw base_rows bad wt only="${1:-}"
     local key='select(.pr != null) | "\(.pr)|\(.mergeCommit // "")"'
     base_raw="$(git show "origin/$BASE:$LEDGER_REL" 2>/dev/null | tr -d '\r')" || return 1
     base_raw+=$'\n'"$(git show "$ROLLING_REF:$LEDGER_REL" 2>/dev/null | tr -d '\r')"
@@ -185,8 +185,9 @@ stranded_rows() {
         jq -rR "fromjson? | $key" "$wt/$LEDGER_REL" 2>/dev/null | tr -d '\r' | sort -u \
             | { grep -vxF -f <(printf '%s\n' "${base_rows:-none}") || true; } \
             | while IFS= read -r row; do printf '%s|%s\n' "$row" "$wt/$LEDGER_REL"; done
-        if tr -d '\r' < "$wt/$LEDGER_REL" | jq -rR 'select(test("\\S")) | . as $l | try (fromjson | empty) catch $l' \
-            | tr -d '\r' | grep -qvxF -f <(printf '%s\n' "${base_raw:-none}"); then
+        if bad="$(tr -d '\r' < "$wt/$LEDGER_REL" | jq -rR 'select(test("\\S")) | . as $l | try (fromjson | empty) catch $l' \
+            | tr -d '\r')" && [ -n "$bad" ] \
+            && grep -qvxF -f <(printf '%s\n' "${base_raw:-none}") <<<"$bad"; then
             printf '?||%s\n' "$wt/$LEDGER_REL"
         fi
     done < <(if [ -n "$only" ]; then printf '%s\n' "$only"; else

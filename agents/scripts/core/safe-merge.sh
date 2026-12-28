@@ -175,7 +175,7 @@ diff_touches_trust_boundary() {
     local paths="$1" p
     while IFS= read -r p; do
         [ -n "$p" ] || continue
-        if printf '%s' "$p" | grep -qE "$SAFE_MERGE_TRUST_BOUNDARY_RE"; then
+        if grep -qE "$SAFE_MERGE_TRUST_BOUNDARY_RE" <<<"$p"; then
             return 0
         fi
     done <<<"$paths"
@@ -215,10 +215,10 @@ loadbearing_oob_labels() {
 
     # A label is load-bearing only if the snapshot names a check it downgraded.
     # tests-out-of-band → "Test-delta gate"; perf-out-of-band → "Perf PR-fast*".
-    if [ "$has_tests" = true ] && printf '%s' "$downgraded" | grep -q 'Test-delta gate'; then
+    if [ "$has_tests" = true ] && grep -q 'Test-delta gate' <<<"$downgraded"; then
         echo "tests-out-of-band"
     fi
-    if [ "$has_perf" = true ] && printf '%s' "$downgraded" | grep -qi 'Perf PR-fast'; then
+    if [ "$has_perf" = true ] && grep -qi 'Perf PR-fast' <<<"$downgraded"; then
         echo "perf-out-of-band"
     fi
 }
@@ -310,7 +310,7 @@ maybe_file_obligations() {
     trust_paths=""
     while IFS= read -r p; do
         [ -n "$p" ] || continue
-        if printf '%s' "$p" | grep -qE "$SAFE_MERGE_TRUST_BOUNDARY_RE"; then
+        if grep -qE "$SAFE_MERGE_TRUST_BOUNDARY_RE" <<<"$p"; then
             trust_paths+="$p"$'\n'
         fi
     done <<<"$diff_paths"
@@ -436,7 +436,7 @@ print_snapshot_paste() {
 # ----------------------------------------------------------------------------
 gate_verdict() {
     if [ "${SKIP_MERGE_GATES:-}" = "true" ] \
-        || printf '%s\n' "$1" | grep -q '^GATES_SKIPPED'; then
+        || grep -q '^GATES_SKIPPED' <<<"$1"; then
         printf 'GATES_SKIPPED'
     else
         printf 'GATES_PASSED'

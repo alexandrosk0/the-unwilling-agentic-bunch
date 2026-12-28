@@ -343,7 +343,7 @@ if line:
     try: e=calendar.timegm(time.strptime(ts,"%Y-%m-%dT%H:%M:%SZ"))
     except Exception: e=0
     if m and e: print("cooldown\t%d" % (e + int(m.group(1))*60))
-' 2>/dev/null
+' 2>/dev/null || true
 }
 
 # The CR review nodes that are reviews (REST /pulls/N/reviews shape, one id per line).

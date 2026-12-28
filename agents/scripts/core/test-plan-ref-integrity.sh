@@ -326,7 +326,7 @@ is_archive_self_ref() {
       *) return 1 ;;                            # occurs in another file -> real ref
     esac
     # The matching text on that line must be the Archive git-mv self-move.
-    printf '%s\n' "$line" | grep -qE "git mv[[:space:]]+docs/plans/active/${base_re}[[:space:]]+docs/plans/shipped/${base_re}" || return 1
+    grep -qE "git mv[[:space:]]+docs/plans/active/${base_re}[[:space:]]+docs/plans/shipped/${base_re}" <<<"$line" || return 1
   done <<EOF
 $occ
 EOF
@@ -336,7 +336,7 @@ EOF
 missing=()
 for r in "${refs[@]}"; do
   resolves "$r" && continue
-  printf '%s\n' "$r" | grep -qE "$ALLOW_RE" && continue   # known pre-existing — skip
+  grep -qE "$ALLOW_RE" <<<"$r" && continue   # known pre-existing — skip
   is_archive_self_ref "$r" && continue                    # plan's own Archive self-move — not a real ref
   missing+=("$r")
 done

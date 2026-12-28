@@ -488,7 +488,7 @@ outcome() {
         *)         re="" ;;
     esac
     if [ -n "$re" ]; then
-        if printf '%s\n' "$out" | grep -qE -- "$re"; then hit=match; else hit=nomatch; fi
+        if grep -qE -- "$re" <<<"$out"; then hit=match; else hit=nomatch; fi
     fi
     printf '%s|%s|%s\n' "$rc" "$hit" "$line"
 }
@@ -536,7 +536,7 @@ main() {
             case "$expect" in
                 pending:*)
                     re="${expect#pending:}"; re="${re#*:}"
-                    if ! printf '%s\n' "$out" | grep -qE -- "$re"; then
+                    if ! grep -qE -- "$re" <<<"$out"; then
                         verdict="FAIL ($mode output lacks /$re/)"; break
                     fi
                     if [ "$rc" != "$t_rc" ]; then
@@ -554,7 +554,7 @@ main() {
                         verdict="FAIL ($mode last line differs)"; break
                     fi ;;
                 match:*)
-                    if ! printf '%s\n' "$out" | grep -qE -- "${expect#match:}"; then
+                    if ! grep -qE -- "${expect#match:}" <<<"$out"; then
                         verdict="FAIL ($mode output lacks /${expect#match:}/)"; break
                     fi ;;
                 *) die 2 "probe $name: unknown expectation '$expect'" ;;

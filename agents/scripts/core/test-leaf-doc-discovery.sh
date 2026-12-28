@@ -90,7 +90,7 @@ live_probe() {
         exit 1
     }
     printf 'probe answer: %s\n' "$out"
-    if printf '%s' "$out" | grep -q 'Source/Core/src/Tracker/AGENTS\.md'; then
+    if grep -q 'Source/Core/src/Tracker/AGENTS\.md' <<<"$out"; then
         echo "  ok   leaf AGENTS.md cited as the rule source"
         PASS=$((PASS + 1))
     else

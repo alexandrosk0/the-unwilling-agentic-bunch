@@ -47,7 +47,7 @@ usage() {
 slug="$1"
 write_set_file="$2"
 
-if ! printf '%s' "$slug" | grep -qE '^[a-z0-9][a-z0-9-]{0,63}$'; then
+if ! grep -qE '^[a-z0-9][a-z0-9-]{0,63}$' <<<"$slug"; then
     echo "lock-claim-p4: invalid slug '$slug'" >&2; exit 2
 fi
 [ -f "$write_set_file" ] || { echo "lock-claim-p4: write-set file not found: $write_set_file" >&2; exit 2; }
@@ -131,7 +131,7 @@ while :; do
         exit 0
     fi
 
-    if echo "$cas_err" | grep -qE 'Current value is unset'; then
+    if grep -qE 'Current value is unset' <<<"$cas_err"; then
         if [ "$bootstrapped" = 1 ]; then
             # Already bootstrapped once in this run — something else is wrong.
             echo "lock-claim-p4: persistent 'unset' after bootstrap; aborting" >&2
@@ -142,7 +142,7 @@ while :; do
         continue   # retry the CAS now that counter exists at 0
     fi
 
-    if echo "$cas_err" | grep -qE 'Current value is'; then
+    if grep -qE 'Current value is' <<<"$cas_err"; then
         existing_meta=$("$p4" counter "$meta_counter" 2>/dev/null || true)
         echo "lock-claim-p4: ${state_counter} already held" >&2
         if [ -n "$existing_meta" ] && [ "$existing_meta" != "0" ]; then

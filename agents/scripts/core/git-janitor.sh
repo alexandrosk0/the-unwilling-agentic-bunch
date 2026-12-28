@@ -150,7 +150,7 @@ else
     # Degraded fallbacks: fresh-ts-only liveness; prune is a no-op (never delete
     # an entry we cannot prove dead via the authoritative-pid rule).
     sr_entry_is_live() {
-        local fts; fts="$(sed -n 's/^ts=//p' "$1" 2>/dev/null | head -n1)"
+        local fts; fts="$(sed -n 's/^ts=//p' "$1" 2>/dev/null | head -n1 || true)"
         case "$fts" in ''|*[!0-9]*) return 1 ;; esac
         [ $(($2 - fts)) -lt "${SMATCHET_REGISTRY_FRESH_SECS:-1800}" ]
     }

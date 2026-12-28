@@ -196,7 +196,7 @@ EOF
         echo "  negatives — the test-plan-index escape). Re-invoke via bash \"\$path\":" >&2
         for f in "${selfexec[@]}"; do
             echo "    ${f#"$root"/}:" >&2
-            _selfexec_hits "$f" | head -3 | sed 's/^/      /' >&2
+            _selfexec_hits "$f" | head -3 | sed 's/^/      /' >&2 || true
         done
         rc=1
     fi

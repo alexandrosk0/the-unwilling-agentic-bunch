@@ -66,7 +66,7 @@ _scan_root() {
         after="${content#*\"}"
         title="${after%%\"*}"
         # Offending iff the TITLE has a non-ASCII byte.
-        if printf '%s' "$title" | LC_ALL=C grep -qP '[^\x00-\x7F]'; then
+        if LC_ALL=C grep -qP '[^\x00-\x7F]' <<<"$title"; then
             echo "  - $f:$lineno: non-ASCII @test title -> $content" >&2
             rc=1
         fi

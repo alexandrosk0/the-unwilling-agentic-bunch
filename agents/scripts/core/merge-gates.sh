@@ -378,7 +378,7 @@ _mg_planlock_red_cause() {
         if [[ "$line" == "$MERGE_GATES_PLANLOCK_SLUGS_PREFIX"* ]] \
             || [[ "$line" == *"overlaps the write set of plan-lock"* ]]; then
             cause=collision
-        elif printf '%s\n' "$line" | grep -qiE "$infra_re"; then
+        elif grep -qiE "$infra_re" <<<"$line"; then
             echo infra
             return 0
         fi
@@ -1095,12 +1095,12 @@ poll_merge_gates() {
         yaml_err=$(gh api "repos/$owner/$repo/contents/.coderabbit.yaml" 2>&1 >/dev/null) || yaml_rc=$?
         if [ "$yaml_rc" -eq 0 ]; then
             cr_installed=true
-        elif echo "$yaml_err" | grep -q "HTTP 404"; then
+        elif grep -q "HTTP 404" <<<"$yaml_err"; then
             # .yaml confirmed 404; try .yml
             yml_err=$(gh api "repos/$owner/$repo/contents/.coderabbit.yml" 2>&1 >/dev/null) || yml_rc=$?
             if [ "$yml_rc" -eq 0 ]; then
                 cr_installed=true
-            elif echo "$yml_err" | grep -q "HTTP 404"; then
+            elif grep -q "HTTP 404" <<<"$yml_err"; then
                 cr_installed=false  # both files confirmed 404 — truly absent
             else
                 echo "WARN: gh api .coderabbit.yml probe failed with non-404 error; assuming CR installed (fail safe)" >&2

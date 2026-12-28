@@ -195,7 +195,7 @@ assert_contains() {
     local label="$1"
     local needle="$2"
     local hay="$3"
-    if echo "$hay" | grep -qF "$needle"; then
+    if grep -qF "$needle" <<<"$hay"; then
         echo "PASS: $label (contains \"$needle\")"
         PASS=$((PASS + 1))
     else
@@ -259,7 +259,7 @@ SHA="2222222222222222222222222222222222222222"
 # just-merged checkout by design and carries no commits.
 out=$(run_hook MERGED feature-xyz "" "(delete) $ZERO refs/locks/some-slug $SHA")
 assert_exit "10a. MERGED PR + refs/locks delete allowed" 0 "$out"
-if echo "$out" | grep -qF "REFUSING push"; then
+if grep -qF "REFUSING push" <<<"$out"; then
     echo "FAIL: 10b. lock delete printed the merged-PR refusal banner"
     echo "--- output ---"; echo "$out"; echo "--- end ---"
     FAIL=$((FAIL + 1))

@@ -237,7 +237,7 @@ else
     # finding on the untracked fixture is not delta-filtered away.
     drain_rc=0
     DRAIN_OUT="$(LINT_DELTA_BASE="__no_such_ref_pr6__" bash "$HOOKS_DIR/lint-cpp-drain.sh" 2>&1)" || drain_rc=$?
-    if printf '%s' "$DRAIN_OUT" | grep -qiE 'arrayIndexOutOfBounds|uninitvar|cppcheck:'; then
+    if grep -qiE 'arrayIndexOutOfBounds|uninitvar|cppcheck:' <<<"$DRAIN_OUT"; then
         ok "drain surfaced the injected cppcheck violation (rc=$drain_rc)"
     else
         nope "drain did not surface the injected violation (rc=$drain_rc): $DRAIN_OUT"

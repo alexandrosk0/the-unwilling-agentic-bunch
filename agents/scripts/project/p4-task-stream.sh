@@ -55,7 +55,7 @@ usage() {
 [ "$#" -eq 1 ] || usage
 agent_id="$1"
 
-if ! printf '%s' "$agent_id" | grep -qE '^[a-z0-9][a-z0-9-]{0,63}$'; then
+if ! grep -qE '^[a-z0-9][a-z0-9-]{0,63}$' <<<"$agent_id"; then
     echo "p4-task-stream: invalid agent-id '$agent_id' — must match [a-z0-9][a-z0-9-]{0,63}" >&2
     exit 2
 fi
@@ -100,7 +100,7 @@ fi
 
 # --- create / verify the task stream --------------------------------------
 stream_was_created=0
-if "$p4" streams "${stream}" 2>/dev/null | grep -q "Stream ${stream}"; then
+if grep -q "Stream ${stream}" <<<"$("$p4" streams "${stream}" 2>/dev/null)"; then
     echo "p4-task-stream: stream ${stream} already exists, reusing" >&2
 else
     echo "p4-task-stream: creating task stream ${stream} parented to ${parent}" >&2
@@ -120,7 +120,7 @@ EOF
 fi
 
 # --- create / verify the client workspace ---------------------------------
-if "$p4" clients -u "$P4USER" 2>/dev/null | grep -q "Client ${client} "; then
+if grep -q "Client ${client} " <<<"$("$p4" clients -u "$P4USER" 2>/dev/null)"; then
     echo "p4-task-stream: client ${client} already exists, reusing" >&2
 else
     echo "p4-task-stream: creating client ${client} rooted at ${ws_dir_native}" >&2

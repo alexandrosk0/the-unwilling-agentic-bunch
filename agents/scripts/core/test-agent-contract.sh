@@ -393,8 +393,8 @@ check_fail() { FAIL=$((FAIL+1)); FAILED_CHECKS+=("$1"); printf '  FAIL  %s\n' "$
 agent_path() {
   local f
   f="$(find agents -path 'agents/_shared' -prune -o -path 'agents/project' -prune \
-         -o -name "$1.md" -print 2>/dev/null | head -1)"
-  [[ -n "$f" ]] || f="$(find "$PROJECT_AGENTS_DIR" -maxdepth 1 -name "$1.md" -print 2>/dev/null | head -1)"
+         -o -name "$1.md" -print 2>/dev/null | head -1 || true)"
+  [[ -n "$f" ]] || f="$(find "$PROJECT_AGENTS_DIR" -maxdepth 1 -name "$1.md" -print 2>/dev/null | head -1 || true)"
   printf '%s\n' "$f"
 }
 # All agent prompt files (both tiers, excluding _shared + any README), one per

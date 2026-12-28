@@ -691,8 +691,8 @@ run_selftest() {
       {"__typename":"StatusContext","context":"Windows + MSVC","state":"SUCCESS"}]}'
     local blockers
     blockers=$(evaluate_rollup "$red_rollup" "Windows + MSVC")
-    if [ -n "$blockers" ] && printf '%s' "$blockers" | grep -q 'Coverage' \
-       && printf '%s' "$blockers" | grep -q 'Bucket-C'; then
+    if [ -n "$blockers" ] && grep -q 'Coverage' <<<"$blockers" \
+       && grep -q 'Bucket-C' <<<"$blockers"; then
         echo "selftest CASE1 PASS — refuses on RED Coverage AND RED Bucket-C (block-on-any-red)"
     else
         echo "selftest CASE1 FAIL — Coverage AND Bucket-C must both block (got: '$blockers')" >&2
@@ -721,7 +721,7 @@ run_selftest() {
     pending_rollup='{"state":"OPEN","labels":[],"statusCheckRollup":[
       {"__typename":"CheckRun","name":"Sanitizer","status":"IN_PROGRESS","conclusion":null}]}'
     blockers=$(evaluate_rollup "$pending_rollup" "")
-    if printf '%s' "$blockers" | grep -q 'Sanitizer'; then
+    if grep -q 'Sanitizer' <<<"$blockers"; then
         echo "selftest CASE3 PASS — pending Sanitizer blocks"
     else
         echo "selftest CASE3 FAIL — pending Sanitizer should block (got: '$blockers')" >&2
@@ -737,7 +737,7 @@ run_selftest() {
     oob_rollup='{"state":"OPEN","labels":[{"name":"perf-out-of-band"}],"statusCheckRollup":[
       {"__typename":"CheckRun","name":"Perf PR-fast (windows-2022)","status":"COMPLETED","conclusion":"FAILURE"}]}'
     blockers=$(evaluate_rollup "$oob_rollup" "")
-    if printf '%s' "$blockers" | grep -q 'Perf PR-fast'; then
+    if grep -q 'Perf PR-fast' <<<"$blockers"; then
         echo "selftest CASE4 PASS — perf-out-of-band no longer waives a RED Perf PR-fast (label-reactive; guard is timestamp-blind)"
     else
         echo "selftest CASE4 FAIL — red Perf PR-fast should block despite perf-out-of-band (got: '$blockers')" >&2
@@ -775,7 +775,7 @@ run_selftest() {
     planlock_bare_rollup='{"state":"OPEN","labels":[{"name":"plan-lock-out-of-band"}],"statusCheckRollup":[
       {"__typename":"CheckRun","name":"Plan-lock gate","status":"COMPLETED","conclusion":"FAILURE"}]}'
     blockers=$(evaluate_rollup "$planlock_bare_rollup" "")
-    if printf '%s' "$blockers" | grep -q 'Plan-lock gate'; then
+    if grep -q 'Plan-lock gate' <<<"$blockers"; then
         echo "selftest CASE4c2 PASS — bare plan-lock-out-of-band does not downgrade (disposition required)"
     else
         echo "selftest CASE4c2 FAIL — bare plan-lock-out-of-band must still block (got: '$blockers')" >&2
@@ -786,7 +786,7 @@ run_selftest() {
     planlock_placeholder_rollup='{"state":"OPEN","body":"plan-lock-disposition:<reason>\n","labels":[{"name":"plan-lock-out-of-band"}],"statusCheckRollup":[
       {"__typename":"CheckRun","name":"Plan-lock gate","status":"COMPLETED","conclusion":"FAILURE"}]}'
     blockers=$(evaluate_rollup "$planlock_placeholder_rollup" "")
-    if printf '%s' "$blockers" | grep -q 'Plan-lock gate'; then
+    if grep -q 'Plan-lock gate' <<<"$blockers"; then
         echo "selftest CASE4c3 PASS — a <reason> placeholder is not a plan-lock disposition"
     else
         echo "selftest CASE4c3 FAIL — placeholder disposition must not downgrade (got: '$blockers')" >&2
@@ -835,7 +835,7 @@ run_selftest() {
     absent_rollup='{"state":"OPEN","labels":[],"statusCheckRollup":[
       {"__typename":"StatusContext","context":"Linux + Clang","state":"SUCCESS"}]}'
     blockers=$(evaluate_rollup "$absent_rollup" "Windows + MSVC")
-    if printf '%s' "$blockers" | grep -q 'Windows + MSVC'; then
+    if grep -q 'Windows + MSVC' <<<"$blockers"; then
         echo "selftest CASE5 PASS — absent required context blocks (no silent green)"
     else
         echo "selftest CASE5 FAIL — absent required 'Windows + MSVC' should block (got: '$blockers')" >&2
@@ -1010,7 +1010,7 @@ run_selftest() {
       {"__typename":"CheckRun","name":"Coverage","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-06-20T11:00:00Z","completedAt":"2026-06-20T11:05:00Z"},
       {"__typename":"StatusContext","context":"Windows + MSVC","state":"SUCCESS"}]}'
     blockers=$(evaluate_rollup "$dedup_red_rollup" "Windows + MSVC")
-    if printf '%s' "$blockers" | grep -q 'Coverage'; then
+    if grep -q 'Coverage' <<<"$blockers"; then
         echo "selftest CASE16b PASS — latest FAILURE still blocks (dedup keeps the newest run)"
     else
         echo "selftest CASE16b FAIL — latest FAILURE Coverage should block (got: '$blockers')" >&2
@@ -1031,7 +1031,7 @@ run_selftest() {
       {"__typename":"CheckRun","name":"Coverage","status":"IN_PROGRESS","conclusion":null,"startedAt":"2026-06-20T11:00:00Z","completedAt":null},
       {"__typename":"StatusContext","context":"Windows + MSVC","state":"SUCCESS"}]}'
     blockers=$(evaluate_rollup "$inprog_rollup" "Windows + MSVC")
-    if printf '%s' "$blockers" | grep -q 'Coverage'; then
+    if grep -q 'Coverage' <<<"$blockers"; then
         echo "selftest CASE16c PASS — null-completedAt in-progress re-run sorts newest; pending Coverage blocks"
     else
         echo "selftest CASE16c FAIL — live re-running Coverage should block over older SUCCESS (got: '$blockers')" >&2

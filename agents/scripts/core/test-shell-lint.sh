@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# test-shell-lint.sh — eleven-rule self-review lint for shell scripts.
+# test-shell-lint.sh — twelve-rule self-review lint for shell scripts.
 #
 # Closes docs/self-improvement/categories/process.md 2026-05-28 P1 entry
 # "Implementer-side self-review didn't catch real shell-script bugs".
@@ -12,15 +12,11 @@
 #   3. curl -f / --fail on every curl invocation.
 #   4. sha256 verify within 10 lines after `curl -o <path>` / `--output <path>`.
 #   5. --key=value ↔ --key value parity when the flag takes a value.
-#   6. pipefail SIGPIPE/truncation guard — in a script using `set -o pipefail`,
-#      a top-level command-substitution assignment `var=$(... | head ...)` whose
-#      pipeline ENDS in a truncating consumer (head / head -n / head -c). head
-#      closes the pipe early → the producer gets SIGPIPE (141) → under pipefail
-#      the `$(...)` RC is non-zero → with `set -e` the assignment aborts the
-#      script (CI-only: msys bash ignores SIGPIPE, so it passes locally). Demand
-#      an explicit mitigation (`|| true`, restructure). Closes the
-#      `pipefail-masked-pipe-exit-needs-class-guard` backlog entry (the dormant
-#      class behind the two #995 inline fixes — deps-rule + flag-parity pipes).
+#   6. pipefail and `head` — in a script using `set -o pipefail`, a pipeline with a
+#      `| head` stage and no `||` after it. head closes the pipe early, the producer
+#      gets SIGPIPE (141), and under pipefail that is the status of the whole pipeline,
+#      wherever head stands in it: with `set -e` an assignment aborts the script. CI
+#      only, msys bash ignores SIGPIPE. Demand `|| true`, or no pipe.
 #   7. NUL-byte guard — fail any tracked first-party *.sh containing a NUL byte
 #      (\x00). bash truncates a string at a NUL, so an embedded NUL silently
 #      drops the rest of the script at execution while the file looks intact in
@@ -60,8 +56,16 @@
 #      deletes whatever path the environment gave that name. Not covered: a delete
 #      inside a helper function.
 #      Runs over every *.bats, without shellcheck too.
+#  12. pipefail and `grep -q` (also -m) reading from a pipe: grep exits at its first
+#      match, the producer gets SIGPIPE and the pipeline reports 141, so a real match
+#      reads as "no match", at random. Use a here-string (`grep -q x <<<"$text"`) or
+#      `[ -n "$(producer | grep x)" ]`; `grep x >/dev/null` is no way out, GNU grep
+#      stops early there as well. Silent before `|| true`. No exemption.
+#      Rules 6 and 12 run over every *.sh, *.bash, git hook and sourced library, and
+#      over a *.bats only if it sets pipefail at file level, without shellcheck too.
+#      Not covered: other commands that stop reading early (`sed q`, `awk … exit`).
 #
-# Targets of rules 1-9: scripts/dev/*.sh + agents/scripts/{core,project}/*.sh (post-#609
+# Targets of rules 1-5 and 7-9: scripts/dev/*.sh + agents/scripts/{core,project}/*.sh (post-#609
 # layout; maxdepth 1, so scripts/dev/local/ is excluded) + scripts/mobile/**
 # (recursive — build helpers nest under openssl/) + docs/harness/<h>/hooks/*.sh
 # (the PreToolUse/SessionStart guard scripts). Lints itself.
@@ -70,7 +74,7 @@
 #
 # Exit codes:
 #   0 — all-pass (Passed: N  Failed: 0), or shellcheck not on PATH and rules
-#       10-11 clean (warn-only fallback matches the cppcheck/clang-tidy missing-toolchain
+#       6 and 10-12 clean (warn-only fallback matches the cppcheck/clang-tidy missing-toolchain
 #       pattern)
 #   1 — at least one violation (Passed: N  Failed: M)
 
@@ -103,10 +107,10 @@ fi
 # and agents/scripts/project/lint-rules.d (sourced libraries / rule modules —
 # live one level down). Per-harness guards: docs/harness/<harness>/hooks/*.sh.
 TARGETS=()
-ALL_SHELL=()  # the wider set of rules 10 and 11
+ALL_SHELL=()  # the wider set of rules 6 and 10-12
 if [ "${1:-}" = "--target" ] && [ -n "${2:-}" ]; then
     ALL_SHELL=("$2")
-    # Rules 1-9 read plain shell; a bats suite is not that.
+    # Rules 1-5 and 7-9 read plain shell; a bats suite is not that.
     case "$2" in *.bats) ;; *) TARGETS=("$2") ;; esac
 else
     while IFS= read -r f; do TARGETS+=("$f"); done < <(
@@ -326,7 +330,105 @@ scan_teardown() {
     ' "$@"
 }
 
-# Files with a rule 10 or 11 finding, each counted once.
+# Rules 6 and 12 — a pipeline stage that stops reading early. Prints "<line>:<file>:HEAD"
+# for a head without `||` after it and "<line>:<file>:QUIET" for a grep -q or -m. Reads
+# commands, not lines: quoted text, comments and heredoc bodies are left out, code in a
+# "$(…)" is kept, and a command continued over several lines is one command. Prints
+# "<line>:<file>:LOST" when a quote or heredoc never ends, as nothing after it was read.
+# Only a file that sets pipefail counts: without it a pipeline reports its last command.
+# A sourced library runs under the options of its caller. bats sets no pipefail itself,
+# and one inside a test is mostly text of a stub, so there only file level counts.
+scan_early_close() {
+    awk '
+        function push(kind) { stack[++depth] = kind }
+        function judge(text, line, file,    off, stage, before, after) {
+            while (match(text, /[|]&?[ \t]*([A-Za-z_][A-Za-z0-9_]*=[^ \t|;&]*[ \t]+)*(command[ \t]+)?([ef]?grep|head)([ \t][^|;&)`]*|[)`;&|]|$)/)) {
+                off = RSTART
+                stage = substr(text, off, RLENGTH)
+                before = off > 1 ? substr(text, off - 1, 1) : ""
+                after = substr(text, off + RLENGTH)
+                text = substr(text, off + 1)
+                if (before == "|") continue
+                if (stage !~ /grep/) { if (after !~ /[|][|]/) found = found line ":" file ":HEAD\n" }
+                else if (stage ~ /[ \t](-[A-Za-z]*[qm]|--quiet|--silent|--max-count)/ &&
+                         after !~ /^[ \t]*[|][|][ \t]*(true|:)([ \t;)}]|$)/) found = found line ":" file ":QUIET\n"
+            }
+        }
+        function end_command() {
+            if (command ~ /(^|[ \t;(&{])set[ \t]([^;]*[ \t])?[-][a-z]*o[ \t]+pipefail/ &&
+                (file !~ /[.]bats$/ || command ~ /^set/)) pipefail = 1
+            judge(command, first, file)
+            command = ""
+        }
+        function end_file() {
+            if (file == "") return
+            end_command()
+            if (waits) found = found opened ":" file ":LOST\n"
+            else if (depth && stack[depth] ~ /single|double|brace/) found = found first ":" file ":LOST\n"
+            if (pipefail) printf "%s", found
+        }
+        # Adds the code of one line to command; 1 when a backslash continues the line.
+        function read_line(text,    i, n, c, two, top, word) {
+            n = length(text)
+            for (i = 1; i <= n; i++) {
+                c = substr(text, i, 1)
+                two = substr(text, i, 2)
+                top = depth ? stack[depth] : ""
+                if (top == "single") { if (c == "\047") depth--; continue }
+                if (c == "\\") {
+                    if (i == n) { command = command " "; return 1 }
+                    i++
+                    if (top != "double") command = command "_"
+                } else if (top == "double" && c == "\"") { depth--; command = command "_" }
+                else if (two == "${") { push("brace"); i++ }
+                else if (two == "$(" && (top == "double" || top == "brace")) { push("subst"); command = command two; i++ }
+                else if (top == "double") continue
+                else if (c == "\"") push("double")
+                else if (top == "brace") {
+                    if (c == "}") { depth--; command = command "_" }
+                    else if (c == "\047" && (depth < 2 || stack[depth - 1] != "double")) push("single")
+                } else if (c == "\047") { push("single"); command = command "_" }
+                else if (c == "#" && (i == 1 || substr(text, i - 1, 1) ~ /[ \t;(]/)) return 0
+                else if (substr(text, i, 3) == "<<<") { command = command "<<<"; i += 2 }
+                else if (two == "<<" && !(depth > 1 && stack[depth] == "paren" && stack[depth - 1] ~ /paren|subst/) &&
+                         match(substr(text, i), /^<<-?[ \t]*["\047\\]?[A-Za-z_][A-Za-z0-9_]*["\047]?/)) {
+                    word = substr(text, i, RLENGTH)
+                    i += RLENGTH - 1
+                    gsub(/[^A-Za-z0-9_]/, "", word)
+                    waiting[++waits] = word
+                    opened = FNR
+                } else {
+                    if (c == "(") push("paren")
+                    else if (c == ")" && (top == "paren" || top == "subst")) depth--
+                    command = command c
+                }
+            }
+            return 0
+        }
+        FNR == 1 {
+            end_file()
+            file = FILENAME
+            depth = waits = ended = 0
+            found = ""
+            pipefail = file ~ /(^|\/)(lib|lint-rules[.]d)\/[^\/]*[.]sh$/
+        }
+        { sub(/\r$/, "") }
+        waits {
+            sub(/^[ \t]+/, "")
+            if ($0 == waiting[ended + 1] && ++ended == waits) waits = ended = 0
+            next
+        }
+        {
+            if (command == "") first = FNR
+            if (read_line($0)) next
+            if (depth && stack[depth] ~ /single|double|brace/) { command = command " "; next }
+            if (command !~ /[|][ \t]*$/) end_command()
+        }
+        END { end_file() }
+    ' "$@"
+}
+
+# Files with a rule 6, 10, 11 or 12 finding, each counted once.
 WIDE_FILES=$'\n'
 WIDE_COUNT=0
 emit_wide() {
@@ -362,6 +464,30 @@ while IFS=: read -r lno file finding; do
             ;;
     esac
 done <<<"$teardown_hits"
+
+EARLY_SHELL=()
+for script in "${ALL_SHELL[@]}"; do
+    # The planted findings of this gate's own suite are read by --target only.
+    case "$script" in tests/fixtures/*) ;; *) EARLY_SHELL+=("$script") ;; esac
+done
+early_hits=""
+if [ "${#EARLY_SHELL[@]}" -gt 0 ]; then early_hits="$(scan_early_close "${EARLY_SHELL[@]}")"; fi
+while IFS=: read -r lno file finding; do
+    case "$finding" in
+        HEAD)
+            emit_wide "$file" "$lno" "SHELL_LINT_PIPEFAIL_HEAD" \
+                "| head under pipefail: head can SIGPIPE the producer (141), which fails the pipeline and aborts an assignment; add '|| true' or restructure"
+            ;;
+        QUIET)
+            emit_wide "$file" "$lno" "SHELL_LINT_PIPEFAIL_GREP_Q" \
+                "| grep -q under pipefail: grep exits at the first match, the producer gets SIGPIPE and a real match reads as none; use grep -q … <<<\"\$text\" or [ -n \"\$(producer | grep …)\" ]"
+            ;;
+        LOST)
+            emit_wide "$file" "$lno" "SHELL_LINT_UNREAD" \
+                "the quote or heredoc that starts here never ends for rules 6 and 12, so the rest of the file was not checked; write it in a simpler form"
+            ;;
+    esac
+done <<<"$early_hits"
 
 if ! command -v shellcheck >/dev/null 2>&1; then
     echo "test-shell-lint: WARN: shellcheck not on PATH; install via scoop (scoop install shellcheck), brew (brew install shellcheck), or apt (apt-get install shellcheck) — see https://github.com/koalaman/shellcheck#installing" >&2
@@ -486,13 +612,13 @@ check_curl_fail() {
         esac
         # Only fire when curl is the command (preceded by whitespace / start-of-
         # line / `&&` / `||` / `|` / `;`, followed by whitespace).
-        if ! echo "$content" | grep -qE '(^|[[:space:]]|&&|\|\||\||;)curl([[:space:]]|$)'; then
+        if ! grep -qE '(^|[[:space:]]|&&|\|\||\||;)curl([[:space:]]|$)' <<<"$content"; then
             continue
         fi
         # Look on the curl line + next 2 lines (curl is often line-continued).
         local window
         window=$(sed -n "${lno},$((lno+2))p" "$script")
-        if echo "$window" | grep -qE -- '(-[a-zA-Z]*f[a-zA-Z]*|--fail)\b'; then continue; fi
+        if grep -qE -- '(-[a-zA-Z]*f[a-zA-Z]*|--fail)\b' <<<"$window"; then continue; fi
         emit "$script" "$lno" "SHELL_LINT_CURL_FAIL" "curl invocation missing -f / --fail"
     done < <(non_comment "$script" | grep -nE '\bcurl\b' || true)
 }
@@ -510,7 +636,7 @@ check_sha256() {
         if [[ "$content" =~ /dev/null ]]; then continue; fi
         local window
         window=$(sed -n "$((lno+1)),$((lno+10))p" "$script")
-        if echo "$window" | grep -qE '(sha256sum[[:space:]]+-c|--checksum|\$\([[:space:]]*sha256sum|`[[:space:]]*sha256sum)'; then continue; fi
+        if grep -qE '(sha256sum[[:space:]]+-c|--checksum|\$\([[:space:]]*sha256sum|`[[:space:]]*sha256sum)' <<<"$window"; then continue; fi
         emit "$script" "$lno" "SHELL_LINT_SHA256" "curl writes to file without sha256 verify within 10 lines"
     done < <(non_comment "$script" | grep -nE 'curl.*([[:space:]]-o[[:space:]]|--output[[:space:]])' || true)
 }
@@ -539,7 +665,7 @@ check_flag_parity() {
             # SIGPIPE; the first ≤10 lines (through the `;;` line) are identical.
             body=$(awk -v start="$lno" 'NR<start{next} {print; n++; if (n>=10 || /;;/) exit}' "$script")
             # Value-taking signal: shift 2 OR $2 reference in the branch body.
-            if echo "$body" | grep -qE '(shift[[:space:]]+2|\$2|\$\{2)'; then
+            if grep -qE '(shift[[:space:]]+2|\$2|\$\{2)' <<<"$body"; then
                 value_flags["$flag"]=1
                 flag_line["$flag"]="$lno"
             fi
@@ -562,52 +688,8 @@ check_flag_parity() {
     done
 }
 
-# Rule 6 — pipefail var=$(... | head ...) SIGPIPE/truncation class guard.
-# Only fires when the script actually enables pipefail (otherwise an upstream
-# producer's non-zero/SIGPIPE exit is discarded by the shell and the risk is
-# absent). The dangerous shape is a top-level COMMAND-SUBSTITUTION assignment
-# whose pipeline ENDS in a truncating consumer (`head`, `head -n`, `head -c`):
-# head closes the pipe after N lines/bytes, the producer takes SIGPIPE (141),
-# and under pipefail the `$(...)` returns 141 — with `set -e` (the common
-# companion of pipefail) the plain assignment then aborts the whole script.
-# This was a CI-only break twice (#995) because msys bash ignores SIGPIPE, so it
-# kept passing locally while reddening every PR. Both prior instances were fixed
-# INLINE; this rule guards the class so it can't silently reappear.
-#
-# False-positive controls (keep noise low):
-#   * head must be the FINAL consumer — `… | head -1 | awk …` ends in awk, not
-#     head, so the producer is not the thing being SIGPIPE'd by head and the
-#     line is NOT flagged (matched by requiring `head[ flags] )` with no further
-#     `|` before the `$(` closer).
-#   * already-mitigated lines (`… | head …) || true` / `|| :`) are skipped — the
-#     author has explicitly accepted/handled the non-zero RC.
-check_pipefail_head() {
-    local script="$1"
-    local nc
-    nc=$(non_comment "$script")
-    # Gate on pipefail (set -o pipefail / set -euo pipefail / set -eo pipefail…).
-    if ! grep -qE '(^|[[:space:]])set[[:space:]]+(-[a-z]*o[[:space:]]+pipefail|-o[[:space:]]+pipefail)' <<<"$nc"; then
-        return
-    fi
-    # Held in a var (not inline in `[[ =~ ]]`): the `[^|)]` bracket trips bash's
-    # conditional parser if written literally. Top-level (optionally local/export)
-    # command-substitution assignment whose `$(...)` ends in a truncating head —
-    # `[^|)]*` between head's args and the `)` keeps head the LAST pipeline stage
-    # (a later `|` means head is not the consumer being SIGPIPE'd, so no flag).
-    local re='^[[:space:]]*(local[[:space:]]+|export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*=\$\(.*\|[[:space:]]*head([[:space:]]+[^|)]*)?\)'
-    while IFS=: read -r lno content; do
-        # Already-handled non-zero RC — author opted in.
-        case "$content" in
-            *'|| true'*|*'|| :'*) continue ;;
-        esac
-        if [[ "$content" =~ $re ]]; then
-            emit "$script" "$lno" "SHELL_LINT_PIPEFAIL_HEAD" "var=\$(... | head) under pipefail: head can SIGPIPE the producer (141) and abort the assignment; add '|| true' or restructure"
-        fi
-    done < <(printf '%s\n' "$nc" | grep -nE '=\$\(.*\|[[:space:]]*head([[:space:]]|\))' || true)
-}
-
 # Rule 8 — producer | early-break reader under pipefail (the general SIGPIPE-141
-# class Rule 6 only catches for the `$(... | head)` shape). This is the exact trap
+# class rule 6 only catches for `head`). This is the exact trap
 # that reddened CI on #1593: a producer piped into a shell FUNCTION whose body
 # reads with `while ... read` and `break`s early. The early break closes the read
 # end of the pipe before the producer finishes writing; the producer takes SIGPIPE
@@ -776,7 +858,6 @@ for script in ${TARGETS[@]+"${TARGETS[@]}"}; do
     check_curl_fail "$script"
     check_sha256 "$script"
     check_flag_parity "$script"
-    check_pipefail_head "$script"
     check_early_break_pipe "$script"
     check_py_probe "$script"
     after="${#VIOLATIONS[@]}"
@@ -787,7 +868,7 @@ for script in ${TARGETS[@]+"${TARGETS[@]}"}; do
     fi
 done
 
-# The files only rules 10 and 11 read.
+# The files only rules 6 and 10-12 read.
 for script in "${ALL_SHELL[@]}"; do
     if [[ "$RULED" == *$'\n'"$script"$'\n'* ]]; then continue; fi
     if [[ "$WIDE_FILES" == *$'\n'"$script"$'\n'* ]]; then

@@ -277,7 +277,7 @@ EOF
         case "$concl" in success | neutral | skipped) continue ;; esac
         if [ -z "$required_lines" ]; then
             kind="unknown"
-        elif printf '%s\n' "$required_lines" | grep -Fxq -- "$name"; then
+        elif grep -Fxq -- "$name" <<<"$required_lines"; then
             kind="required"
         else
             kind="non-required"
@@ -306,7 +306,7 @@ run_selftest() {
     # Case 1: a required check RED on the tip -> reported, kind=required.
     runs="$(printf 'Windows + MSVC\tcompleted\tsuccess\nDoc anchors + agent contract\tcompleted\tfailure\nCR finding gate\tcompleted\tsuccess\n')"
     out="$(devtip_not_green "$req" "$runs")"
-    if ! printf '%s' "$out" | grep -q "^Doc anchors + agent contract${TAB}required${TAB}latest run terminal failure"; then
+    if ! grep -q "^Doc anchors + agent contract${TAB}required${TAB}latest run terminal failure" <<<"$out"; then
         echo "develop-tip-required-green --selftest: FAIL — RED required check not reported as required" >&2; return 1
     fi
     # Case 2: all green -> MUST be silent.
@@ -325,21 +325,21 @@ run_selftest() {
     # Case 4: an in-progress (non-terminal) check -> NOT red (don't nag mid-run).
     runs="$(printf 'Windows + MSVC\tin_progress\t\nDoc anchors + agent contract\tcompleted\tsuccess\nCR finding gate\tcompleted\tsuccess\n')"
     out="$(devtip_not_green "$req" "$runs")"
-    if printf '%s' "$out" | grep -q "^Windows + MSVC${TAB}"; then
+    if grep -q "^Windows + MSVC${TAB}" <<<"$out"; then
         echo "develop-tip-required-green --selftest: FAIL — in-progress check flagged as red" >&2; return 1
     fi
     # Case 5 (#1957 class): a NON-required backstop RED on the tip -> reported,
     # kind=non-required. The required-only v1 was blind to exactly this.
     runs="$(printf 'Windows + MSVC\tcompleted\tsuccess\nWindows x64 installer smoke\tcompleted\tfailure\n')"
     out="$(devtip_not_green "$req" "$runs")"
-    if ! printf '%s' "$out" | grep -q "^Windows x64 installer smoke${TAB}non-required${TAB}latest run terminal failure"; then
+    if ! grep -q "^Windows x64 installer smoke${TAB}non-required${TAB}latest run terminal failure" <<<"$out"; then
         echo "develop-tip-required-green --selftest: FAIL — red non-required backstop not reported" >&2; return 1
     fi
     # Case 6 (#1957 hiding shape): a CANCELLED develop run -> reported as
     # unknown-not-green, with the distinct why-wording.
     runs="$(printf 'Windows x64 installer smoke\tcompleted\tcancelled\n')"
     out="$(devtip_not_green "$req" "$runs")"
-    if ! printf '%s' "$out" | grep -q "^Windows x64 installer smoke${TAB}non-required${TAB}latest run CANCELLED — result unknown"; then
+    if ! grep -q "^Windows x64 installer smoke${TAB}non-required${TAB}latest run CANCELLED — result unknown" <<<"$out"; then
         echo "develop-tip-required-green --selftest: FAIL — cancelled run not reported as unknown-not-green" >&2; return 1
     fi
     # Case 7: an advisory-named check red on the tip -> silent (merge-gate parity).
@@ -360,7 +360,7 @@ run_selftest() {
     # non-required arm; a required red blocks every PR whatever its name).
     runs="$(printf 'Sanitizer smoke (advisory)\tcompleted\tfailure\n')"
     out="$(devtip_not_green "$(printf 'Sanitizer smoke (advisory)\n')" "$runs")"
-    if ! printf '%s' "$out" | grep -q "^Sanitizer smoke (advisory)${TAB}required${TAB}latest run terminal failure"; then
+    if ! grep -q "^Sanitizer smoke (advisory)${TAB}required${TAB}latest run terminal failure" <<<"$out"; then
         echo "develop-tip-required-green --selftest: FAIL — advisory-named REQUIRED red was not reported" >&2; return 1
     fi
     # Case 10: required set unavailable (empty) -> the sweep still runs and a
@@ -369,7 +369,7 @@ run_selftest() {
     # branch protection).
     runs="$(printf 'Windows x64 installer smoke\tcompleted\tfailure\n')"
     out="$(devtip_not_green "" "$runs")"
-    if ! printf '%s' "$out" | grep -q "^Windows x64 installer smoke${TAB}unknown${TAB}latest run terminal failure"; then
+    if ! grep -q "^Windows x64 installer smoke${TAB}unknown${TAB}latest run terminal failure" <<<"$out"; then
         echo "develop-tip-required-green --selftest: FAIL — red not reported as kind=unknown with an empty required set" >&2; return 1
     fi
     echo "develop-tip-required-green --selftest: PASS — reports required AND non-required not-green (cancelled = unknown); advisory exempts only non-required; empty required set degrades to kind=unknown; silent on green / in-progress / absent(PR-only) / superseded cancel."
@@ -431,7 +431,7 @@ gather_and_nudge() {
         cause="$(_dt_cause "$owner_repo" "$walk" "$deadline")"
         [ -z "$cause" ] || echo "      $cause"
     done <<<"$reds"
-    if printf '%s\n' "$reds" | grep -q "$(printf '\t')unknown$(printf '\t')"; then
+    if grep -q "$(printf '\t')unknown$(printf '\t')" <<<"$reds"; then
         echo "(kind=unknown: the branch-protection required set was not readable from here, so"
         echo " whether these block PRs is unverified — treat them as potentially blocking.)"
     fi

@@ -288,10 +288,10 @@ while IFS=$'\t' read -r issue_num issue_title; do
     issue_slug=${issue_title#"Stale plan-lock: "}
 
     # Same grammar lock-claim.sh enforces; anything else is not ours to close.
-    printf '%s' "$issue_slug" | grep -qE '^[a-z0-9][a-z0-9-]{0,63}$' || continue
+    grep -qE '^[a-z0-9][a-z0-9-]{0,63}$' <<<"$issue_slug" || continue
 
     # Still stale this run -> the Issue is current, leave it open.
-    if printf '%s' "$stale_slugs" | grep -qFx "$issue_slug"; then
+    if grep -qFx "$issue_slug" <<<"$stale_slugs"; then
         continue
     fi
 

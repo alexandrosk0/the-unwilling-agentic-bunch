@@ -43,7 +43,7 @@ while [[ $# -gt 0 ]]; do
         --pr-url) PR_URL="$2"; shift 2 ;;
         --pr-url=*) PR_URL="${1#--pr-url=}"; shift ;;
         --help|-h)
-            grep -E '^# ' "$0" | head -25 | sed 's/^# //'
+            grep -E '^# ' "$0" | head -25 | sed 's/^# //' || true
             exit 0
             ;;
         *)

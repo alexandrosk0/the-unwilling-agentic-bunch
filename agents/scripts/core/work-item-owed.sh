@@ -48,7 +48,7 @@ ITEMS_DIR="${WORK_ITEMS_DIR:-docs/work/items}"
 # fail-set clean while still matching the pattern.
 has_file() {
     local d="$1" g="$2"
-    find "$d" -maxdepth 1 -name "$g" -print -quit 2>/dev/null | grep -q .
+    [ -n "$(find "$d" -maxdepth 1 -name "$g" -print -quit 2>/dev/null)" ]
 }
 
 # max_round <dir> <stem> — highest [round] among <stem>-<round>-*.md in the

@@ -59,7 +59,7 @@ fi
 # gate profile).
 allow='^(docs/|backlog/|agents/scripts/|agent-layer$|\.gitmodules$|.*\.md$)'
 
-if printf '%s\n' "$files" | grep -qvE -- "$allow"; then
+if grep -qvE -- "$allow" <<<"$files"; then
     exit 1
 fi
 

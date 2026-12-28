@@ -33,8 +33,8 @@ _is_wrapped() {
     local base="$1" root
     for root in "${WRAPPER_ROOTS[@]}"; do
         [ -d "$root" ] || continue
-        if grep -rhF "tests/bats/$base" "$root" --include='test-*.sh' 2>/dev/null \
-             | grep -qvE '^[[:space:]]*#'; then
+        if [ -n "$(grep -rhF "tests/bats/$base" "$root" --include='test-*.sh' 2>/dev/null \
+             | grep -vE '^[[:space:]]*#')" ]; then
             return 0
         fi
     done

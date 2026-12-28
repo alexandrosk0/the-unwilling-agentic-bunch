@@ -101,7 +101,7 @@ PY
         case "$n" in area:*) ;; *) continue ;; esac
         sub="${n#area:}"
         label_areas="$label_areas $sub "
-        if ! printf '%s\n' "$map_areas" | grep -qxF -- "$sub"; then
+        if ! grep -qxF -- "$sub" <<<"$map_areas"; then
             echo "PARITY FAIL: $n has no route in $AREA_MAP (add a route with \"area\": \"$sub\", list it in generic_areas, or drop the label)" >&2
             miss=1
         fi

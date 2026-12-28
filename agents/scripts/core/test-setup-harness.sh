@@ -260,7 +260,7 @@ PY
     rm -f "$T5_DIR/hooks/layer-run.sh"
     printf '%s\n' '{"hooks":{"SessionStart":[{"matcher":"","hooks":[{"type":"command","command":"bash \"$CLAUDE_PROJECT_DIR/agents/scripts/core/clear-session-context.sh\""}]}]}}' > "$T5_DEP"
     bash "$T5_SYNC" "$T5_TMPL" "$T5_DEP" >/dev/null 2>&1 || true
-    if jq -r '.hooks.SessionStart[].hooks[].command' "$T5_DEP" | grep -qxF 'bash "$CLAUDE_PROJECT_DIR/agents/scripts/core/clear-session-context.sh"'; then
+    if grep -qxF 'bash "$CLAUDE_PROJECT_DIR/agents/scripts/core/clear-session-context.sh"' <<<"$(jq -r '.hooks.SessionStart[].hooks[].command' "$T5_DEP")"; then
         ok "without a deployed layer-run.sh the legacy hook is not rerouted"
     else
         nope "sync rerouted a legacy hook to a dispatcher that is not deployed"
@@ -271,27 +271,27 @@ fi
 # -------------------------------------------------------------------- Test 6
 note "Test 6 - codex setup generates native hooks/agents without clobbering Claude setup"
 SETUP_CODEX_OUT=$(bash "$SETUP_HARNESS" codex 2>&1) || true  # assert on artifacts regardless of exit; keep the suite running
-if echo "$SETUP_CODEX_OUT" | grep -q 'Codex parity report:'; then
+if grep -q 'Codex parity report:' <<<"$SETUP_CODEX_OUT"; then
     ok "codex setup emits parity report"
 else
     nope "codex setup missing parity report"
 fi
-if echo "$SETUP_CODEX_OUT" | grep -q 'agents/{core,project}/\*.md = '; then
+if grep -q 'agents/{core,project}/\*.md = ' <<<"$SETUP_CODEX_OUT"; then
     ok "codex setup counts agents/{core,project}/*.md"
 else
     nope "codex setup did not count canonical agent files"
 fi
-if echo "$SETUP_CODEX_OUT" | grep -q '\.codex/agents/\*\.toml'; then
+if grep -q '\.codex/agents/\*\.toml' <<<"$SETUP_CODEX_OUT"; then
     ok "codex setup reports generated custom agents"
 else
     nope "codex setup missing generated custom-agent report"
 fi
-if echo "$SETUP_CODEX_OUT" | grep -q 'Safe SessionStart/Stop command hooks'; then
+if grep -q 'Safe SessionStart/Stop command hooks' <<<"$SETUP_CODEX_OUT"; then
     ok "codex setup reports Codex-native hook install"
 else
     nope "codex setup missing Codex-native hook install report"
 fi
-if echo "$SETUP_CODEX_OUT" | grep -q 'git-hooks'; then
+if grep -q 'git-hooks' <<<"$SETUP_CODEX_OUT"; then
     ok "codex setup reports git-hook wiring state"
 else
     nope "codex setup missing git-hook wiring report"

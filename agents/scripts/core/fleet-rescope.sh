@@ -198,11 +198,11 @@ else
     if [ -z "$wd_out" ]; then
         echo "fleet-rescope: WARN watchdog verdict UNCONFIRMED (probe unavailable) — proceeding; the abort is yours to gate" >&2
         verdict="(unconfirmed)"
-    elif printf '%s' "$wd_out" | grep -q ']: cascade'; then
+    elif grep -q ']: cascade' <<<"$wd_out"; then
         verdict="cascade"
     else
         # extract the verdict word for the message, best-effort
-        verdict="$(printf '%s' "$wd_out" | sed -n 's/.*\]: \([a-z]*\).*/\1/p' | head -1)"
+        verdict="$(printf '%s' "$wd_out" | sed -n 's/.*\]: \([a-z]*\).*/\1/p' | head -1 || true)"
         [ -z "$verdict" ] && verdict="(non-cascade)"
         echo "fleet-rescope: REFUSED — watchdog verdict is '${verdict}', not 'cascade'. Re-scope/relaunch is the cascade remedy; a ${verdict} fleet wants a different action (see workflow-fleets.md § Stall watchdog). Pass --force to override." >&2
         exit 3
