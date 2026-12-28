@@ -198,7 +198,7 @@ TEST_PORT="${SMATCHET_TEST_PORT:-58731}"
 PASSED=0; FAILED=0
 extract() { "$PY" -c "import sys,json,re; t=sys.stdin.read(); m=re.search(r'\{.*\}',t,re.S); d=json.loads(m.group(0)); print(json.dumps(d.get('data',{}).get('$1','MISSING')))"; }
 assert_eq() { if [ "$2" = "$3" ]; then echo "  PASS  $1"; PASSED=$((PASSED+1)); else echo "  FAIL  $1 expected=$3 got=$2"; FAILED=$((FAILED+1)); fi; }
-assert_contains() { if echo "$2" | grep -q "$3"; then echo "  PASS  $1"; PASSED=$((PASSED+1)); else echo "  FAIL  $1 needle=$3"; FAILED=$((FAILED+1)); fi; }
+assert_contains() { if grep -q -- "$3" <<<"$2"; then echo "  PASS  $1"; PASSED=$((PASSED+1)); else echo "  FAIL  $1 needle=$3"; FAILED=$((FAILED+1)); fi; }
 run() { "$EXE" cmd debug.<feature>_test --code="$1" --mcp-port="$TEST_PORT" --spawn --yes 2>&1; }
 
 OUT=$(run "<test code>")

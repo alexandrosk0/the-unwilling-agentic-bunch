@@ -122,7 +122,7 @@ ltc_lock_table_json() {
   if [ -n "$key" ]; then
     cache="$(_ltc_table_cache_path "$key")"
     if cached="$(cat "$cache" 2>/dev/null)" && [ -n "$cached" ]; then
-      cts="$(printf '%s\n' "$cached" | head -n1)"
+      cts="$(printf '%s\n' "$cached" | head -n1 || true)"
       case "$cts" in
         ''|*[!0-9]*) : ;;
         *) if [ $((now - cts)) -lt "${LTC_TABLE_TTL:-30}" ]; then

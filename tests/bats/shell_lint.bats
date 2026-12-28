@@ -136,6 +136,13 @@ setup() {
     [[ "$output" == *"Passed: 0  Failed: 1"* ]]
 }
 
+@test "rule 6 (pipefail-head): a fixture given by a relative path is still read" {
+    cd "$REPO_ROOT"
+    run bash "$LINT" --target tests/fixtures/shell_lint/known-bad-6-pipefail-head.sh
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"SHELL_LINT_PIPEFAIL_HEAD"* ]]
+}
+
 @test "rule 6 (pipefail-head): does NOT fire when mitigated with '|| true'" {
     run bash "$LINT" --target "$FIXTURE_DIR/known-good-6-pipefail-head-mitigated.sh"
     [ "$status" -eq 0 ]
@@ -561,8 +568,12 @@ some_command |& grep -q x
 x="$(if some_command | grep -q x; then echo yes; fi)"
 echo "$hay" | grep -q x || fallback
 { echo "a # b"; } | grep -q x # a comment
+some_command | /usr/bin/grep -q x
+some_command | { grep -q x; }
+some_command | env grep -q x
+some_command | grep 2>&1 -q x
 LINES
-    [ "$n" -eq 11 ]
+    [ "$n" -eq 15 ]
 }
 
 @test "rule 12 (grep -q): reads a continued command and names its first line" {
@@ -579,10 +590,10 @@ LINES
 @test "rule 12 (grep -q): code after quotes, heredocs and arithmetic shifts is still read" {
     local f="$BATS_TEST_TMPDIR/after.sh"
     suite "$f" 'set -euo pipefail' "awk '" '  /"/ { print }' "' x" 'cat <<EOF' "don't" 'EOF' 'n=$((1 << n))' \
-        'v="${v:-it"s"}"' 'w="${w#\'"'"'}"' 'some_command | grep -q x'
+        'v="${v:-it"s"}"' "q=\$'it\\'s'" 'w="${w#\'"'"'}"' 'some_command | grep -q x'
     run bash "$LINT" --target "$f"
     echo "$output"
-    [[ "$output" == *"after.sh:11: SHELL_LINT_PIPEFAIL_GREP_Q"* ]]
+    [[ "$output" == *"after.sh:12: SHELL_LINT_PIPEFAIL_GREP_Q"* ]]
     [[ "$output" != *"SHELL_LINT_UNREAD"* ]]
 }
 
@@ -597,7 +608,9 @@ LINES
         '# some_command | grep -q x' \
         "printf '%s\\n' 'a | grep -q x' > stub" \
         'echo "write a | grep -q x"' \
-        'cat > stub <<EOF' 'a | grep -q x' 'EOF'
+        'cat > stub <<EOF' 'a | grep -q x' 'EOF' "cat > stub <<'END-OF'" 'a | grep -q x' 'END-OF' \
+        'case "$1" in cat|head) ok ;; tail|head|sort) ok ;; esac' 'if [[ $x =~ ^(tail|head)$ ]]; then ok; fi' \
+        'some_command | grep -c -- -q'
     run bash "$LINT" --target "$f"
     echo "$output"
     [ "$status" -eq 0 ]
@@ -617,6 +630,37 @@ LINES
     [ "$(grep -c SHELL_LINT_PIPEFAIL_HEAD <<<"$output")" -eq 4 ]
 }
 
+@test "rule 6 (pipefail-head): a later || that does not read the pipeline is no guard" {
+    local line n=0 f="$BATS_TEST_TMPDIR/later.sh"
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        suite "$f" 'set -euo pipefail' "$line"
+        run bash "$LINT" --target "$f"
+        echo "[$line] -> $output"
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"later.sh:2: SHELL_LINT_PIPEFAIL_HEAD"* ]]
+        n=$((n + 1))
+    done <<'LINES'
+x=$(some_command | head -1); [ -n "$x" ] || exit 1
+x=$(some_command | head -1) && ok || bad
+if x=$(some_command | head -1); then ok; else bad || worse; fi
+LINES
+    [ "$n" -eq 3 ]
+    suite "$f" 'set -euo pipefail' 'x="$(some_command | head -1)" || true' 'some_command | head -1 | sort 2>&1 || true'
+    run bash "$LINT" --target "$f"
+    echo "$output"
+    [ "$status" -eq 0 ]
+}
+
+@test "rules 6 and 12: reads the line after a heredoc start that a backslash continues" {
+    local f="$BATS_TEST_TMPDIR/heredoc.sh"
+    suite "$f" 'set -euo pipefail' 'cat <<EOF \' '    | grep -q x' 'text' 'EOF'
+    run bash "$LINT" --target "$f"
+    echo "$output"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"heredoc.sh:2: SHELL_LINT_PIPEFAIL_GREP_Q"* ]]
+}
+
 @test "rules 6 and 12: only under pipefail, which a sourced library takes from its caller" {
     local dir="$BATS_TEST_TMPDIR/pf"
     suite "$dir/plain.sh" 'set -eu' 'some_command | grep -q x'
@@ -628,6 +672,13 @@ LINES
     suite "$dir/long.sh" 'set +e -u -o pipefail' 'some_command | grep -q x'
     run bash "$LINT" --target "$dir/long.sh"
     [[ "$output" == *"long.sh:2: SHELL_LINT_PIPEFAIL_GREP_Q"* ]]
+    local header
+    for header in 'set -Eeuo pipefail' 'set -eEuo pipefail' 'shopt -so pipefail' '#!/bin/bash -euo pipefail'; do
+        suite "$dir/header.sh" "$header" 'some_command | grep -q x'
+        run bash "$LINT" --target "$dir/header.sh"
+        echo "[$header] -> $output"
+        [[ "$output" == *"header.sh:2: SHELL_LINT_PIPEFAIL_GREP_Q"* ]]
+    done
     suite "$dir/a.bats" '@test "a" {' '    some_command | grep -q x' '}'
     run bash "$LINT" --target "$dir/a.bats"
     [ "$status" -eq 0 ]
@@ -652,14 +703,18 @@ LINES
     git init -q "$tree"
     for tool in bash awk git find sort dirname; do ln -s "$(command -v "$tool")" "$BATS_TEST_TMPDIR/bin12/$tool"; done
     for file in tools/deep/b.sh scripts/git-hooks/pre-push tests/fixtures/planted.sh; do
-        suite "$tree/$file" 'set -euo pipefail' 'some_command | grep -q x'
+        suite "$tree/$file" 'set -euo pipefail' '. "$here/shared.sh"' 'some_command | grep -q x'
     done
+    # Neither sets pipefail; only the first one is sourced by a script that does.
+    suite "$tree/tools/shared.sh" 'some_command | grep -q x'
+    suite "$tree/tools/alone.sh" 'some_command | grep -q x'
     PATH="$BATS_TEST_TMPDIR/bin12" run bash "$tree/agents/scripts/core/test-shell-lint.sh"
     echo "$output"
     [ "$status" -eq 1 ]
-    [[ "$output" == *"tools/deep/b.sh:2: SHELL_LINT_PIPEFAIL_GREP_Q"* ]]
-    [[ "$output" == *"scripts/git-hooks/pre-push:2: SHELL_LINT_PIPEFAIL_GREP_Q"* ]]
-    [[ "$output" != *"planted.sh"* ]]
+    [[ "$output" == *"tools/deep/b.sh:3: SHELL_LINT_PIPEFAIL_GREP_Q"* ]]
+    [[ "$output" == *"scripts/git-hooks/pre-push:3: SHELL_LINT_PIPEFAIL_GREP_Q"* ]]
+    [[ "$output" == *"tools/shared.sh:1: SHELL_LINT_PIPEFAIL_GREP_Q"* ]]
+    [[ "$output" != *"planted.sh"* && "$output" != *"alone.sh"* ]]
 }
 
 # ---------- known-good: all rules clean ----------
