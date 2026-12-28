@@ -247,7 +247,10 @@ link_file() {
       # Copy when the hardlink fails too (as link_agents does): a destination that
       # refresh_stale_workflow just removed must not stay missing or abort setup.
       cmd.exe //c mklink //H "$link_win" "$target_win" >/dev/null 2>&1 \
-        || cp "$(_layer_src "$target")" "$link"
+        || {
+          cp "$(_layer_src "$target")" "$link"
+          echo "  WARN  $link is a copy, not a link; re-run setup after layer updates" >&2
+        }
     fi
   else
     ln -s "$(realpath --relative-to="$(dirname "$link")" "$(_layer_src "$target")" 2>/dev/null || _layer_src "$target")" "$link"
