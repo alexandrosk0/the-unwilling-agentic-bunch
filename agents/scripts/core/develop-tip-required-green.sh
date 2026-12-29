@@ -38,7 +38,10 @@
 #                      runs opens or refreshes one Issue labelled `build-break`. It
 #                      touches only Issues that carry its marker, and closes them once
 #                      the check is green. Closed by hand while red: it opens a new one.
-#                      Exit 1 when it cannot read develop or write an Issue.
+#                      A commit it cannot read is left out and named; an Issue is then closed
+#                      only when the newest push run is green too. Exit 1 when it cannot write an
+#                      Issue, or when it could not read SMATCHET_DEVTIP_ISSUE_RUNS commits or
+#                      more: those could hide a red that is due for an Issue.
 #   --selftest         fixture-driven test of the pure not-green detector; exit 0/1.
 #
 # The walk (infra 2026-10-05-runner-image-change-reds-push-only-lane-…): a red
@@ -116,7 +119,10 @@ _dt_api_pages() {
         fi
         out="$(_dt_api "$1&page=$page" --jq "($2 | length), ($2 | .[] | $3)")" || return 1
         count="${out%%$'\n'*}"
-        case "$count" in '' | *[!0-9]*) return 1 ;; esac
+        case "$count" in '' | *[!0-9]*)
+            [ -z "${_DT_LOG:-}" ] || echo "develop-tip sweep: unexpected answer to page $page: $1" >&2
+            return 1 ;;
+        esac
         [ "$out" = "$count" ] || all+="${out#*$'\n'}"$'\n'
         [ "$count" -ge 100 ] || break
         page=$((page + 1))
@@ -160,6 +166,7 @@ _dt_walk() {
     max="$(_dt_int "${SMATCHET_DEVTIP_WALK_RUNS:-}" 15)"
     run_id="$(printf '%s\n' "$3" | sed -nE 's#^https://github\.com/[^/]+/[^/]+/actions/runs/([0-9]+)/.*#\1#p')"
     [ -n "$run_id" ] || return 1
+    [ "$SECONDS" -lt "$4" ] || return 2
     row="$(_dt_api "repos/$repo/actions/runs/$run_id" --jq '[.workflow_id, .event] | @tsv')" || return 2
     IFS=$'\t' read -r wf event <<<"$row"
     event="${5:-$event}"
@@ -472,8 +479,9 @@ gather_and_nudge() {
     return 0
 }
 
-# _dt_latest_executed <repo> <commits> <deadline> — `<name>\t<conclusion>\t<details_url>`: each check's newest
-# run that finished with a verdict, over the last <commits> develop commits.
+# _dt_latest_executed <repo> <commits> <deadline> <min> — `<name>\t<conclusion>\t<details_url>`: each check's newest
+# run that finished with a verdict, over the last <commits> develop commits. Returns 1 when none
+# could be read, else 2 when some were left out, 3 when these were <min> or more.
 _dt_latest_executed() {
     local shas sha rows all="" unread=0 read=0
     shas="$(_dt_api "repos/$1/commits?sha=develop&per_page=$2" --jq '.[].sha')" || return 1
@@ -489,6 +497,7 @@ _dt_latest_executed() {
     done <<<"$shas"
     printf '%s' "$all" | awk -F'\t' '$2 == "completed" && $3 != "" && $3 != "skipped" && $3 != "cancelled" && !seen[$1]++ {print $1 "\t" $3 "\t" $4}'
     [ "$read" -gt 0 ] || return 1
+    [ "$unread" -lt "$4" ] || return 3
     [ "$unread" -eq 0 ] || return 2
 }
 
@@ -532,8 +541,11 @@ sweep() {
     repo="$(_dt_repo)" || { echo "develop-tip sweep: cannot resolve the repo (set REPO)" >&2; return 1; }
     min="$(_dt_int "${SMATCHET_DEVTIP_ISSUE_RUNS:-}" 3)"
     deadline=$((SECONDS + $(_dt_int "${SMATCHET_DEVTIP_READ_SECS:-}" 300)))
-    rows="$(_dt_latest_executed "$repo" "$(_dt_int "${SMATCHET_DEVTIP_COMMITS:-}" 30)" "$deadline")" || partial=$?
+    rows="$(_dt_latest_executed "$repo" "$(_dt_int "${SMATCHET_DEVTIP_COMMITS:-}" 30)" "$deadline" "$min")" || partial=$?
     [ "$partial" -ne 1 ] || { echo "develop-tip sweep: cannot read develop's check runs" >&2; return 1; }
+    if [ "$partial" -eq 3 ]; then
+        echo "develop-tip sweep: $min or more commits left out, so a standing red can be missing here" >&2; rc=1
+    fi
     deadline=$((SECONDS + $(_dt_int "${SMATCHET_DEVTIP_BUDGET_SECS:-}" 240)))
     # An unreadable Issue list would read as "no Issue yet" and open a duplicate.
     issues="$(_dt_issues "$repo" "$deadline")" || { echo "develop-tip sweep: cannot list the open Issues" >&2; return 1; }

@@ -425,15 +425,56 @@ _own_issue() {
     _runs failure failure failure success
     _checks s110 "$LANE" failure 110
     _commits s110 gone s109
-    _slow "repos/o/r/commits/s110/check-runs?per_page=100" 3
-    SMATCHET_DEVTIP_REQUEST_SECS=1 run bash "$SCRIPT" --sweep
+    _slow "repos/o/r/commits/s110/check-runs?per_page=100" 4
+    SMATCHET_DEVTIP_REQUEST_SECS=2 run bash "$SCRIPT" --sweep
     echo "$output"
     [ "$status" -eq 0 ]
-    [[ "$output" == *"no answer within 1 s: repos/o/r/commits/s110/check-runs"* ]]
+    [[ "$output" == *"no answer within 2 s: repos/o/r/commits/s110/check-runs"* ]]
     [[ "$output" == *"::warning::develop-tip sweep: commit s110 left out"* ]]
     [[ "$output" == *"HTTP 404"*"request failed (exit 1): repos/o/r/commits/gone/check-runs"* ]]
     [[ "$output" == *"commit gone left out"* ]]
     [[ "$output" == *"opened #77: $LANE"* ]]
+}
+
+@test "a commit whose second page cannot be read is left out" {
+    _tip failure
+    _commits s109 s108
+    _checks s108 "$LANE" success 108
+    _api "repos/o/r/commits/s109/check-runs?per_page=100" \
+        "$(jq -n '{check_runs: [range(100) | {name: "c\(.)", status: "completed", conclusion: "success"}]}')"
+    run bash "$SCRIPT" --sweep
+    echo "$output"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"check-runs?per_page=100&page=2"* ]]
+    [[ "$output" == *"commit s109 left out"* ]]
+}
+
+@test "sweep still works but ends red when as many commits are left out as make a standing red" {
+    _tip success
+    _commits gone1 gone2 gone3 s109
+    _own_issue
+    _runs success failure
+    run bash "$SCRIPT" --sweep
+    echo "$output"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"3 or more commits left out"* ]]
+    [[ "$output" == *"closed #8"* ]]
+    _commits gone1 gone2 s109
+    run bash "$SCRIPT" --sweep
+    [ "$status" -eq 0 ]
+}
+
+@test "a sweep whose time for the run history is up opens and closes nothing" {
+    _tip failure
+    _runs failure failure failure success
+    _commits s109
+    _slow "repos/o/r/issues?state=open&per_page=100" 2
+    SMATCHET_DEVTIP_BUDGET_SECS=1 run bash "$SCRIPT" --sweep
+    echo "$output"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"could not read the run history of $LANE"* ]]
+    [ "$(grep -c 'actions/' "$GH_LOG")" -eq 0 ]
+    [ ! -s "$FIX/writes" ]
 }
 
 @test "sweep fails when no commit can be read, and stops reading when its time is up" {
