@@ -468,8 +468,8 @@ _own_issue() {
     _tip failure
     _runs failure failure failure success
     _commits s109
-    _slow "repos/o/r/issues?state=open&per_page=100" 2
-    SMATCHET_DEVTIP_BUDGET_SECS=1 run bash "$SCRIPT" --sweep
+    _slow "repos/o/r/issues?state=open&per_page=100" 3
+    SMATCHET_DEVTIP_BUDGET_SECS=2 run bash "$SCRIPT" --sweep
     echo "$output"
     [ "$status" -eq 1 ]
     [[ "$output" == *"could not read the run history of $LANE"* ]]
