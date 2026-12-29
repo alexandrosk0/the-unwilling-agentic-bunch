@@ -78,3 +78,22 @@ run_refresh() {
     [ "$(printf '%s\n' "$output" | grep -c 'refresh_stale_workflow ".claude/workflows/')" -eq 2 ]
     [ "$(printf '%s\n' "$output" | grep -c '^ *link_file ".claude/workflows/')" -eq 2 ]
 }
+
+@test "the token-tracking links are refreshed before link_file" {
+    run grep -A1 'refresh_stale_workflow "\$tt_dst" "\$ROOT/\$tt_src"' "$SCRIPT"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'link_file "$tt_dst" "$tt_src"'* ]]
+    for p in skills/agent-tokens/SKILL.md hooks/agent-token-log.py hooks/agents-statusline.py hooks/skill-load-log.py; do
+        grep -qF "\".claude/$p:${p##*/}\"" "$SCRIPT"
+        [ -f "$LAYER_ROOT/agents/_shared/token-tracking/${p##*/}" ]
+    done
+}
+
+@test "a missing source leaves the destination in place" {
+    printf 'old\n' > "$BASE/host/.claude/workflows/w.js"
+    rm "$BASE/src/w.js"
+    run_refresh
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+    [ -f "$BASE/host/.claude/workflows/w.js" ]
+}

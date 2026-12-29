@@ -511,11 +511,10 @@ fi
 # -------------------------------------------------------------------------
 # 7. agent-token-log.py canonical vs .claude/hooks/ copy drift check.
 # -------------------------------------------------------------------------
-# `link_file()` in agents/scripts/core/setup-harness.sh short-circuits when the
-# destination exists, so an independent copy at `.claude/hooks/agent-token-log.py`
-# (different inode, possibly stale) can silently diverge from the canonical at
-# `agents/_shared/token-tracking/agent-token-log.py`: edits to the canonical
-# don't propagate and the live SubagentStop hook runs the stale copy.
+# An independent copy at `.claude/hooks/agent-token-log.py` (different inode)
+# diverges from the canonical at `agents/_shared/token-tracking/agent-token-log.py`
+# after a layer update, and the live SubagentStop hook runs the stale copy until
+# setup-harness.sh runs again and replaces it.
 echo
 echo "[7/13] agent-token-log.py — canonical vs .claude/hooks/ copy drift"
 canonical=agents/_shared/token-tracking/agent-token-log.py
@@ -527,7 +526,7 @@ if [[ ! -f "$hook_copy" ]]; then
 elif cmp -s "$canonical" "$hook_copy"; then
   check_pass "canonical and hook copy byte-identical"
 else
-  check_fail "DRIFT: $canonical vs $hook_copy differ — run \`cp -f $canonical $hook_copy\` or \`bash agents/scripts/core/setup-harness.sh claude-code\` (after \`rm $hook_copy\`)"
+  check_fail "DRIFT: $canonical vs $hook_copy differ — run \`cp -f $canonical $hook_copy\` or \`bash agents/scripts/core/setup-harness.sh claude-code\`"
 fi
 
 # -------------------------------------------------------------------------

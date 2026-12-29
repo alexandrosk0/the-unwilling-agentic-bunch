@@ -213,13 +213,15 @@ _clear_dir_link() {
   fi
 }
 
-# A saved workflow in .claude/workflows/ that is a plain file differing from its
-# source is a stale copy: a hardlink left behind by a submodule update (new
+# A saved workflow in .claude/workflows/ (or a token-tracking hook or skill file)
+# that is a plain file differing from its source is a stale copy: a hardlink left behind by a submodule update (new
 # inodes) or an old cp fallback. link_file skips anything that exists, so the
 # old script, with its old model pins, would keep running by name. Remove it so
 # link_file relinks. A current hardlink or copy compares equal and stays.
 refresh_stale_workflow() {
   local dst="$1" src="$2"
+  # No source to relink from: keep whatever is there.
+  [[ -f "$src" ]] || return 0
   if [[ -f "$dst" && ! -L "$dst" ]] && ! cmp -s "$src" "$dst"; then
     echo "  refresh    $dst (stale copy replaced)"
     rm -f "$dst"
@@ -519,10 +521,19 @@ PY
   # Special case: token-tracking lives at a non-conforming path
   # (agents/_shared/token-tracking/, not agents/_shared/skills/token-tracking/).
   # Until that's normalised, link the single file by hand.
-  link_file ".claude/skills/agent-tokens/SKILL.md"            "agents/_shared/token-tracking/SKILL.md"
-  link_file ".claude/hooks/agent-token-log.py"                "agents/_shared/token-tracking/agent-token-log.py"
-  link_file ".claude/hooks/agents-statusline.py"              "agents/_shared/token-tracking/agents-statusline.py"
-  link_file ".claude/hooks/skill-load-log.py"                 "agents/_shared/token-tracking/skill-load-log.py"
+  # A stale plain copy here keeps the old hook running after a layer update
+  # (old token rows, a blank report), so refresh each one as the workflows are.
+  local tt_pair tt_dst tt_src
+  for tt_pair in \
+    ".claude/skills/agent-tokens/SKILL.md:SKILL.md" \
+    ".claude/hooks/agent-token-log.py:agent-token-log.py" \
+    ".claude/hooks/agents-statusline.py:agents-statusline.py" \
+    ".claude/hooks/skill-load-log.py:skill-load-log.py"; do
+    tt_dst="${tt_pair%%:*}"
+    tt_src="agents/_shared/token-tracking/${tt_pair##*:}"
+    refresh_stale_workflow "$tt_dst" "$ROOT/$tt_src"
+    link_file "$tt_dst" "$tt_src"
+  done
 
   install_git_hooks
 
