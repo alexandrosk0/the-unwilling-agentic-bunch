@@ -12,7 +12,8 @@
 # gh is a stub: it logs each call to $GH_LOG and answers `gh api <path>` from
 # $FIX/api/<path, with every other character as _>, piped through the call's
 # own --jq filter, so the filters are exercised too. A path with no fixture
-# fails, like a 404.
+# fails, like a 404. Page 1 has the fixture of the path without the page; a file
+# in $FIX/slow of the same name makes the answer take that many seconds.
 #
 # selftest: asserts-failure
 #
@@ -32,7 +33,8 @@ setup() {
     export FIX GH_LOG REPO=o/r
     unset SMATCHET_DEVTIP_REQUIRED_FIXTURE SMATCHET_DEVTIP_CHECKRUNS_FIXTURE SMATCHET_DEVTIP_DOCS_RE
     unset SMATCHET_DEVTIP_WALK_RUNS SMATCHET_DEVTIP_WALK_CHECKS SMATCHET_DEVTIP_BUDGET_SECS SMATCHET_DEVTIP_ISSUE_RUNS
-    mkdir -p "$FIX/bin" "$FIX/api"
+    unset SMATCHET_DEVTIP_READ_SECS SMATCHET_DEVTIP_REQUEST_SECS SMATCHET_DEVTIP_COMMITS
+    mkdir -p "$FIX/bin" "$FIX/api" "$FIX/slow"
     : > "$GH_LOG"
     cat > "$FIX/bin/gh" <<'EOF'
 #!/usr/bin/env bash
@@ -56,8 +58,10 @@ if [ "$method" != GET ]; then
     echo '{"number":77}' | jq -r "$filter"
     exit 0
 fi
-file="$FIX/api/$(printf '%s' "$path" | tr -c 'A-Za-z0-9' '_')"
-[ -f "$file" ] || exit 1
+key="$(printf '%s' "${path%&page=1}" | tr -c 'A-Za-z0-9' '_')"
+file="$FIX/api/$key"
+[ ! -f "$FIX/slow/$key" ] || sleep "$(cat "$FIX/slow/$key")"
+[ -f "$file" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
 jq -r "$filter" "$file"
 EOF
     chmod +x "$FIX/bin/gh"
@@ -389,6 +393,89 @@ _commits() { _api "repos/o/r/commits?sha=develop&per_page=30" "$(jq -n '[$ARGS.p
     [ "$status" -eq 1 ]
     [[ "$output" == *"cannot list the open Issues"* ]]
     [ ! -s "$FIX/writes" ]
+}
+
+# _slow <path> <seconds>
+_slow() { echo "$2" > "$FIX/slow/$(printf '%s' "$1" | tr -c 'A-Za-z0-9' '_')"; }
+
+# _own_issue — Issue #8, written by the sweep for the lane.
+_own_issue() {
+    _api "repos/o/r/issues?state=open&per_page=100" \
+        "[{\"number\":8,\"author_association\":\"NONE\",\"user\":{\"login\":\"github-actions[bot]\"},\"title\":\"x\",\"body\":\"$(_block)\"}]"
+}
+
+@test "every page of a commit's check runs is read, each with its own time limit" {
+    _tip failure
+    _runs failure failure failure success
+    _commits s109
+    local first="repos/o/r/commits/s109/check-runs?per_page=100" second
+    second="$first&page=2"
+    cp "$FIX/api/$(printf '%s' "$first" | tr -c 'A-Za-z0-9' '_')" "$FIX/api/$(printf '%s' "$second" | tr -c 'A-Za-z0-9' '_')"
+    _api "$first" "$(jq -n '{check_runs: [range(100) | {name: "c\(.)", status: "completed", conclusion: "success"}]}')"
+    _slow "$first" 2
+    _slow "$second" 2
+    SMATCHET_DEVTIP_REQUEST_SECS=3 run bash "$SCRIPT" --sweep
+    echo "$output"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"opened #77: $LANE"* ]]
+}
+
+@test "sweep names a commit it cannot read, says why, and judges the others" {
+    _tip failure
+    _runs failure failure failure success
+    _checks s110 "$LANE" failure 110
+    _commits s110 gone s109
+    _slow "repos/o/r/commits/s110/check-runs?per_page=100" 3
+    SMATCHET_DEVTIP_REQUEST_SECS=1 run bash "$SCRIPT" --sweep
+    echo "$output"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"no answer within 1 s: repos/o/r/commits/s110/check-runs"* ]]
+    [[ "$output" == *"::warning::develop-tip sweep: commit s110 left out"* ]]
+    [[ "$output" == *"HTTP 404"*"request failed (exit 1): repos/o/r/commits/gone/check-runs"* ]]
+    [[ "$output" == *"commit gone left out"* ]]
+    [[ "$output" == *"opened #77: $LANE"* ]]
+}
+
+@test "sweep fails when no commit can be read, and stops reading when its time is up" {
+    _tip failure
+    _commits gone
+    run bash "$SCRIPT" --sweep
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"cannot read develop's check runs"* ]]
+    _commits s109 s108
+    _checks s108 "$LANE" failure 108
+    _slow "repos/o/r/commits/s109/check-runs?per_page=100" 4.2
+    _runs failure failure failure success
+    SMATCHET_DEVTIP_READ_SECS=4 run bash "$SCRIPT" --sweep
+    echo "$output"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"out of time before page 1: repos/o/r/commits/s108/"* ]]
+    [[ "$output" == *"opened #77"* ]]
+}
+
+@test "with a commit left out, a green on an older commit does not close the Issue of a red lane" {
+    _tip success
+    _commits gone s109
+    _own_issue
+    _runs failure success
+    run bash "$SCRIPT" --sweep
+    echo "$output"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Issue #8 stays open, a newer push run is red: $LANE"* ]]
+    [ ! -s "$FIX/writes" ]
+    # Green in the run history too: closed.
+    _runs success failure
+    run bash "$SCRIPT" --sweep
+    echo "$output"
+    [[ "$output" == *"closed #8: $LANE is green"* ]]
+}
+
+@test "the nudge says nothing about a request that fails" {
+    _tip success
+    rm "$FIX/api/$(printf 'repos/o/r/commits/s109/check-runs?per_page=100' | tr -c 'A-Za-z0-9' '_')"
+    run bash "$SCRIPT" --nudge
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
 }
 
 @test "the repo comes from the origin remote, without a GraphQL call" {
