@@ -52,7 +52,7 @@ The raw `cmake --build --preset …` form below stays valid and is what CI runs;
 
 `sudo apt-get install -y libclang-rt-18-dev` (generally `libclang-rt-$LLVM_VERSION-dev`)
 
-Then `cmake --preset ninja-tsan-linux && cmake --build --preset ninja-tsan-linux && ctest --preset ninja-tsan-linux`. Its FetchContent deps are git clones, except nlohmann/json, a release archive: where the network policy refuses those (infra `remote-container-fetchcontent-403`), run `scripts/dev/remote-container-bootstrap.sh --no-configure` first and pass `-DFETCHCONTENT_SOURCE_DIR_JSON=$PWD/.fetchcontent-src/json-manual`. Verified end-to-end in a remote container 2026-07-09: package install → configure → 97-target build → link → suite green.
+Then `cmake --preset ninja-tsan-linux && cmake --build --preset ninja-tsan-linux && ctest --preset ninja-tsan-linux`. Its FetchContent deps are git clones, except nlohmann/json, a release archive: where the network policy refuses those (infra `remote-container-fetchcontent-403`), run `bash scripts/dev/remote-container-bootstrap.sh --no-configure` first and pass `-DFETCHCONTENT_SOURCE_DIR_JSON=$PWD/.fetchcontent-src/json-manual`. Verified end-to-end in a remote container 2026-07-09: package install → configure → 97-target build → link → suite green.
 
 ## Fast Linux unit signal (`ninja-test-linux`) — a linux-container agent's runnable test tier
 
