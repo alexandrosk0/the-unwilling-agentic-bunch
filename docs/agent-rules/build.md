@@ -52,11 +52,11 @@ The raw `cmake --build --preset …` form below stays valid and is what CI runs;
 
 `sudo apt-get install -y libclang-rt-18-dev` (generally `libclang-rt-$LLVM_VERSION-dev`)
 
-Then `cmake --preset ninja-tsan-linux && cmake --build --preset ninja-tsan-linux && ctest --preset ninja-tsan-linux`. The preset's FetchContent deps are all git-clone based, so it configures through the agent proxy without the release-tarball 403 workaround other presets need (infra `remote-container-fetchcontent-403`). Verified end-to-end in a remote container 2026-07-09: package install → configure → 97-target build → link → suite green.
+Then `cmake --preset ninja-tsan-linux && cmake --build --preset ninja-tsan-linux && ctest --preset ninja-tsan-linux`. Its FetchContent deps are git clones, except nlohmann/json, a release archive: where the network policy refuses those (infra `remote-container-fetchcontent-403`), run `scripts/dev/remote-container-bootstrap.sh --no-configure` first and pass `-DFETCHCONTENT_SOURCE_DIR_JSON=$PWD/.fetchcontent-src/json-manual`. Verified end-to-end in a remote container 2026-07-09: package install → configure → 97-target build → link → suite green.
 
 ## Fast Linux unit signal (`ninja-test-linux`) — a linux-container agent's runnable test tier
 
-`ninja-test-linux` builds + runs the **same** curated ImGui-free Core unit subset as `ninja-tsan-linux` but **without the sanitizer** — a fast local unit signal for a `linux-container` environment (finding C3 / Proposal P6), where the MSVC test presets and the ImGui doctest rig are `[n/a]` (`scripts/dev/doctor.sh --tier linux-container`; `project.config.json` § environments). It needs no `libclang-rt` package (no TSan runtime) and, like the TSan preset, resolves `doctest` via git clone (no release-tarball egress). Run it end-to-end:
+`ninja-test-linux` builds + runs the **same** curated ImGui-free Core unit subset as `ninja-tsan-linux` but **without the sanitizer** — a fast local unit signal for a `linux-container` environment (finding C3 / Proposal P6), where the MSVC test presets and the ImGui doctest rig are `[n/a]` (`scripts/dev/doctor.sh --tier linux-container`; `project.config.json` § environments). It needs no `libclang-rt` package (no TSan runtime) and has the same dependencies as the TSan preset, the nlohmann/json archive included. Run it end-to-end:
 
 `cmake --preset ninja-test-linux && cmake --build --preset ninja-test-linux && ctest --preset ninja-test-linux`
 
@@ -105,7 +105,7 @@ All four bit multiple agents during the multi-grid Slice-0/1 + perf-gate-revival
 
 ## Remote-container (cloud sandbox) posix-core-check bootstrap
 
-In the Claude Code remote container the network policy allows `git clone` but **403s GitHub release-asset / codeload tarball downloads**, so a bare `cmake --preset posix-core-check` dies at cpr's internal FetchContent of `curl-7.80.0.tar.xz`; glfw's configure also needs `xorg-dev` + `libgl1-mesa-dev` (never built in this preset, but `find_package(X11 REQUIRED)` runs). Run `bash scripts/dev/remote-container-bootstrap.sh` once per container — it shallow-clones curl at the pinned tag into `.fetchcontent-src/curl-manual`, apt-installs the two packages, and configures the preset with `-DFETCHCONTENT_SOURCE_DIR_CURL` pointing at the clone (idempotent; `--no-configure` provisions only). Origin: infra `remote-container-fetchcontent-403` (2026-07-05 session, PRs #1614/#1615).
+In the Claude Code remote container the network policy allows `git clone` but **403s GitHub release-asset / codeload tarball downloads**, so a bare `cmake --preset posix-core-check` dies at the pinned nlohmann/json and libcurl release archives (not every container has this policy: a configure that gets past them needs no workaround); glfw's configure also needs `xorg-dev` + `libgl1-mesa-dev` (never built in this preset, but `find_package(X11 REQUIRED)` runs). Run `bash scripts/dev/remote-container-bootstrap.sh` once per container — it shallow-clones both at their pinned tags into `.fetchcontent-src/{curl,json}-manual`, apt-installs the two packages, and configures the preset with `-DFETCHCONTENT_SOURCE_DIR_CURL` and `-DFETCHCONTENT_SOURCE_DIR_JSON` pointing at the clones (idempotent; `--no-configure` provisions only). Origin: infra `remote-container-fetchcontent-403` (2026-07-05 session, PRs #1614/#1615).
 
 ## ASan over the test rig
 
