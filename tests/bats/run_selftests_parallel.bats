@@ -124,6 +124,21 @@ _headings() {
     [ "$(grep -cE '(^|[^_A-Z])TESTS(\+)?=' "$all")" -eq 1 ]
 }
 
+@test "a suite marked to start first does, and every suite still runs once" {
+    printf '#!/usr/bin/env bash\n# selftests: first\necho "Passed: 5  Failed: 0"\n' > "$DEV/test-zz-long.sh"
+    # Only a line of its own is the marker.
+    _suite "$CORE/test-aa-mention.sh" 'echo "about # selftests: first"; echo "Passed: 1  Failed: 0"'
+    _parallel --jobs 1
+    [ "$status" -eq 0 ]
+    started="$(sed -n 's/^\[worker 1\] \(.*\): start$/\1/p' <<<"$output")"
+    [ "$started" = "scripts/dev/test-zz-long.sh
+agent-layer/agents/scripts/core/test-aa-mention.sh
+agent-layer/agents/scripts/core/test-two-bats.sh
+agent-layer/agents/scripts/project/test-three.sh
+scripts/dev/test-one.sh" ]
+    grep -q '^ALL SUITES  Passed: 15  Failed: 0  Scripts: 5 ' <<<"$output"
+}
+
 @test "suites run at the same time, each in its own checkout and TMPDIR" {
     # Each of the two waits until the other has started, so one after the other cannot pass.
     export MEET="$BATS_TEST_TMPDIR/meet"
