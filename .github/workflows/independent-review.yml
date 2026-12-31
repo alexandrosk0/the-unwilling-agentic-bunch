@@ -1,12 +1,13 @@
 name: Independent review
 
 # A pull request that edits the review-enforcement surface (RA_ENFORCEMENT_GLOBS in
-# agents/scripts/core/lib/review-ack.sh: gate scripts, lint rules, dev scripts, git
-# hooks, CI, harness hooks, gate config) must record a review by someone other than
-# its author: an `independent-review: <reviewer>; N findings, … (head=<sha>)` line in
-# the PR body, bound to the PR head. A self-review is where a blind spot in gate logic
-# costs most (process 2026-08-17 cr-finding-gate-accepts-a-verdict-line-without-a-review,
-# action 3). A pull request outside that surface passes without the line.
+# agents/scripts/core/lib/review-ack.sh: gate scripts, lint rules, dev, CI and release
+# scripts, git hooks, workflows, harness hooks, gate config) must record a review by
+# someone other than its author: an `independent-review: <reviewer>; N findings, …
+# (head=<sha>)` line in the PR body, bound to the PR head. A self-review is where a
+# blind spot in gate logic costs most (process 2026-08-17
+# cr-finding-gate-accepts-a-verdict-line-without-a-review, action 3). A pull
+# request outside that surface passes without the line.
 #
 # Like the verdict line, this proves a claim was recorded for the head, not that the
 # review ran. It runs the PR's own copy of check-pr-intent.sh, so a PR that edits the

@@ -351,7 +351,8 @@ staged_fp() {
 
 # CI runs the PR's own copy of the aggregate, the merge-gates poller, the project
 # lint gates, the workflows / actions, the harness guards and the gate config, so
-# an edit to any of them is a self-certifying edit and must be flagged.
+# an edit to any of them is a self-certifying edit and must be flagged. So must one
+# to a CI runner, or to the release gate, which decides what ships.
 @test "ra_touches_enforcement_surface flags every self-certifying gate path" {
     local p
     for p in agents/scripts/core/all-checks-green.sh \
@@ -362,6 +363,9 @@ staged_fp() {
              .github/workflows/all-checks-green.yml \
              .github/actions/cr-finding-gate/action.yml \
              docs/harness/claude-code/hooks/guard-auto-merge-arm.sh \
+             scripts/ci/detect-changes.sh \
+             scripts/publish/release-gate.py \
+             scripts/publish/lib/rules.py \
              project.config.json; do
         git -C "$REPO_TMP" reset --quiet --hard
         mkdir -p "$REPO_TMP/$(dirname "$p")"

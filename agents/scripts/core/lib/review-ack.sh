@@ -92,8 +92,8 @@ RA_CPP_GLOBS=(
     'tests/*.cpp' 'tests/*.h'
 )
 
-# The repo's own review-enforcement surface: gate scripts, dev scripts, git hooks,
-# CI workflows / actions, harness hooks and the gate config.
+# The repo's own review-enforcement surface: gate scripts, dev, CI and release scripts,
+# git hooks, CI workflows / actions, harness hooks and the gate config.
 # A diff touching ONLY these is never substantive under the C++-only test above,
 # so the scripts that enforce review could rewrite themselves with a hand-written
 # `n/a` verdict (process 2026-09-14 review-gate-substantive-check-is-cpp-only).
@@ -118,6 +118,8 @@ RA_ENFORCEMENT_GLOBS=(
     'agents/scripts/core/*'      # gate scripts, merge-gates.sh + merge-gates.d/, all-checks-green.sh
     'agents/scripts/project/*'   # test-lint-rules.sh + lint-rules.d/
     'scripts/dev/*'
+    'scripts/ci/*'               # what CI jobs run: the change filter, coverage and soak runners
+    'scripts/publish/*'          # the release gate, its runners and its approved-difference lists
     'scripts/git-hooks/*'
     '.github/*'                  # workflows (all-checks-green.yml …) + actions (cr-finding-gate)
     'docs/harness/*/hooks/*'     # harness guards, e.g. guard-auto-merge-arm.sh
