@@ -84,10 +84,10 @@ PY
 
 # _check_independent <body-text> <changed-files-file> — the independent-review
 # requirement for a diff that edits the review-enforcement surface itself
-# (RA_ENFORCEMENT_GLOBS: gate scripts, lint rules, dev scripts, git hooks, CI,
-# harness hooks, gate config, the agent-layer gitlink). A self-review is where a
-# blind spot in gate logic is most expensive, so such a diff must also record a
-# review by someone other than the author: `independent-review: <who>; N
+# (RA_ENFORCEMENT_GLOBS: gate scripts, lint rules, dev, CI and release scripts, git
+# hooks, workflows, harness hooks, gate config, the agent-layer gitlink). A
+# self-review is where a blind spot in gate logic is most expensive, so such a diff
+# must also record a review by someone other than the author: `independent-review: <who>; N
 # findings[, <disposition>] (head=<sha>)` (process 2026-08-17
 # cr-finding-gate-accepts-a-verdict-line-without-a-review, action 3). Like the
 # verdict line, this proves a claim was recorded for THIS head, never that the

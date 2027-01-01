@@ -79,7 +79,8 @@ stage_line() {  # <path>
     stage_line "$UP"
     local before after p
     before="$(staged_fp)"
-    for p in scripts/dev/gate.sh .github/workflows/w.yml agents/scripts/core/g.sh project.config.json; do
+    for p in scripts/dev/gate.sh scripts/ci/run.sh scripts/publish/approved.json \
+             .github/workflows/w.yml agents/scripts/core/g.sh project.config.json; do
         mkdir -p "$(dirname "$REPO_TMP/$p")"
         echo x > "$REPO_TMP/$p"; git -C "$REPO_TMP" add "$p"
         after="$(staged_fp)"
