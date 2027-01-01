@@ -36,9 +36,6 @@ ROWS=""
 AC_SANDBOX=""
 
 setup() {
-    # A hook run takes well over ten seconds in Git Bash (process startup) and
-    # under one on Linux, so explicit budgets and wall-clock bounds grow there.
-    case "${OSTYPE:-}" in msys*|cygwin*) AC_SLOW=25 ;; *) AC_SLOW=0 ;; esac
     REPO_ROOT="$(git rev-parse --show-toplevel)"
     HOOK="$REPO_ROOT/docs/harness/claude-code/hooks/guard-plan-lock.sh"
 
@@ -418,6 +415,10 @@ enable_autoclaim() {
     export SMATCHET_LOCK_BYPASS_REPO_CHECK=1
     # Per-test lock-table cache: the cache lives under TMPDIR.
     export TMPDIR="$AC_SANDBOX/tmp"; mkdir -p "$TMPDIR"
+    # Far more than a claim takes on a loaded runner: a spent budget fails open
+    # by design, so a tight one would test the runner's speed.
+    AC_BUDGET=89
+    export SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT="$AC_BUDGET"
     git -C "$PROJ" checkout -q -b "$AC_BRANCH"
 }
 
@@ -481,6 +482,37 @@ exit "$rc"
 SHIM
     chmod +x "$SHIM_DIR/git"
     export PATH="$SHIM_DIR:$PATH"
+}
+
+# cut_hung <text> [<file>]: the budget runs out during the one bounded call whose
+# command line contains <text> (from when <file> exists, if given), however long
+# the steps before it took. The real timeout(1) cuts it off, after 1 s instead of
+# the rest of the budget, and assert_cut checks the limit the hook had asked for.
+cut_hung() {
+    local real
+    real="$(command -v timeout)"
+    mkdir -p "$AC_SANDBOX/cut"
+    cat > "$AC_SANDBOX/cut/timeout" <<CUT
+#!/usr/bin/env bash
+args=" \$* "
+if [[ "\$args" == *"$1"* ]] && { [ -z "${2:-}" ] || [ -e "${2:-}" ]; }; then
+    printf '%s\n' "\$1" >> "$AC_SANDBOX/cut/limit"
+    shift
+    exec "$real" 1 "\$@"
+fi
+exec "$real" "\$@"
+CUT
+    chmod +x "$AC_SANDBOX/cut/timeout"
+    export PATH="$AC_SANDBOX/cut:$PATH"
+}
+
+# The hook bounded the cut call once, by what was left of the budget.
+assert_cut() {
+    local limit
+    limit="$(cat "$AC_SANDBOX/cut/limit")"
+    [[ "$limit" =~ ^[0-9]+$ ]]
+    [ "$limit" -ge 1 ]
+    [ "$limit" -le "$AC_BUDGET" ]
 }
 
 # Another session of this branch, in its own clone, that grows plan-lock
@@ -615,10 +647,12 @@ assert_note_without_decision() {
     seed_table_cache '[]'
     install_git_shim
     export SHIM_HANG=" :refs/locks/$slug "   # the release's delete push hangs
+    cut_hung /lock-release.sh
     start=$SECONDS
-    SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT=$((4 + AC_SLOW)) run run_hook "Source/Core/src/Sync/Race.cpp"
-    [ $((SECONDS - start)) -lt $((15 + AC_SLOW)) ]
+    run run_hook "Source/Core/src/Sync/Race.cpp"
+    [ $((SECONDS - start)) -lt 80 ]   # the hang is 90 s
     [ "$status" -eq 0 ]
+    assert_cut
     [[ "$output" == *'"permissionDecision":"deny"'* ]]
     reason="$(reason_of "$output")"
     [[ "$reason" == *"another branch's plan-lock 'theirs'"* ]]
@@ -667,7 +701,9 @@ if [ "\$1" = push ] && [[ "\$args" == *"refs/locks/mywork"* ]]; then : > "$AC_SA
 exit "\$rc"
 SHIM2
     chmod +x "$SHIM_DIR/git"
-    SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT=$((4 + AC_SLOW)) run run_hook "Source/Core/src/Sync/C.cpp"
+    cut_hung /lock-claim-update.sh "$AC_SANDBOX/armed"
+    run run_hook "Source/Core/src/Sync/C.cpp"
+    assert_cut
     [ "$status" -eq 0 ]
     [[ "$output" == *'"permissionDecision":"deny"'* ]]
     reason="$(reason_of "$output")"
@@ -759,8 +795,10 @@ GROW
     seed_table_cache '[]'
     install_git_shim
     export SHIM_HANG='+refs/locks/*:refs/locks/*'   # locks-show's table fetch hangs
-    SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT=$((3 + AC_SLOW)) run run_hook "Source/Core/src/Sync/New.cpp"
+    cut_hung ltc_covering_slug
+    run run_hook "Source/Core/src/Sync/New.cpp"
     [ "$status" -eq 0 ]
+    assert_cut
     assert_note_without_decision "$output"
     ctx="$(context_of "$output")"
     [[ "$ctx" == *"auto-claimed plan-lock '$slug'"* ]]
@@ -861,12 +899,38 @@ GROW
     git -C "$PROJ" remote set-url origin "ssh://plan-lock.invalid/x.git"
     export GIT_SSH_COMMAND="sh -c 'sleep 90' hung-ssh"
     seed_table_cache '[]'
+    cut_hung /lock-claim.sh
     start=$SECONDS
-    SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT=$((2 + AC_SLOW)) run run_hook "Source/Core/src/Sync/New.cpp"
-    [ $((SECONDS - start)) -lt $((10 + 2 * AC_SLOW)) ]
+    run run_hook "Source/Core/src/Sync/New.cpp"
+    [ $((SECONDS - start)) -lt 80 ]   # the hang is 90 s
     [ "$status" -eq 0 ]
+    assert_cut
     assert_note_without_decision "$output"
     [[ "$(context_of "$output")" == *"exit 124"* ]]
+}
+
+@test "auto-claim: without a budget in the environment the hook's own default bounds the claim" {
+    command -v timeout >/dev/null 2>&1 || skip "no timeout(1)"
+    enable_autoclaim
+    reg "$REGDIR" sibling-a
+    seed_table_cache '[]'
+    unset SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT
+    case "${OSTYPE:-}" in msys*|cygwin*) AC_BUDGET=25 ;; *) AC_BUDGET=8 ;; esac
+    install_git_shim
+    export SHIM_HANG=" push "
+    cut_hung /lock-claim.sh
+    run run_hook "Source/Core/src/Sync/New.cpp"
+    [ "$status" -eq 0 ]
+    if [ -e "$AC_SANDBOX/cut/limit" ]; then
+        assert_cut
+        [[ "$(context_of "$output")" == *"exit 124"* ]]
+    else
+        # The steps before the claim used the default up: the hook noticed that
+        # before the claim, or as it was about to start it.
+        ctx="$(context_of "$output")"
+        [[ "$ctx" == *"took the whole $AC_BUDGET s auto-claim budget"* ||
+            "$ctx" == *"Auto-claim failed (lock-claim.sh "*" exit 124"* ]]
+    fi
 }
 
 # Stand-ins for timeout(1) / gtimeout: "absent" fails the --version probe;
@@ -951,10 +1015,10 @@ fake_limiter() { # $1 = name, $2 = absent|real
     reg "$REGDIR" sibling-a
     install_git_shim
     export SHIM_SLOW='+refs/locks/*:refs/locks/*' SHIM_SLOW_SECS=3   # the cold-cache table read
-    start=$SECONDS
+    cut_hung /lock-claim.sh   # records the claim's limit, should it start
     SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT=2 run run_hook "Source/Core/src/Sync/New.cpp"
-    [ $((SECONDS - start)) -lt $((10 + AC_SLOW)) ]
     [ "$status" -eq 0 ]
+    [ ! -e "$AC_SANDBOX/cut/limit" ]
     assert_note_without_decision "$output"
     [[ "$(context_of "$output")" == *"the lock-table read took the whole 2 s auto-claim budget"* ]]
     [ -z "$(lock_refs)" ]
@@ -993,7 +1057,9 @@ fake_limiter() { # $1 = name, $2 = absent|real
     seed_table_cache '[]'
     install_git_shim
     export SHIM_HANG=" :refs/locks/$slug "   # the rollback's release push hangs
-    SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT=$((4 + AC_SLOW)) run run_hook "Source/Core/src/Sync/Race.cpp"
+    cut_hung /lock-release.sh
+    run run_hook "Source/Core/src/Sync/Race.cpp"
+    assert_cut
     [[ "$(reason_of "$output")" == *"did not complete"* ]]
     grep -qs "$slug" "$TMPDIR"/.smatchet-planlock-unresolved-*
     unset SHIM_HANG
@@ -1028,7 +1094,9 @@ if [ "\$1" = push ] && [[ "\$args" == *"refs/locks/mywork"* ]]; then : > "$AC_SA
 exit "\$rc"
 SHIM2
     chmod +x "$SHIM_DIR/git"
-    SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT=$((4 + AC_SLOW)) run run_hook "Source/Core/src/Sync/C.cpp"
+    cut_hung /lock-claim-update.sh "$AC_SANDBOX/armed"
+    run run_hook "Source/Core/src/Sync/C.cpp"
+    assert_cut
     [[ "$(reason_of "$output")" == *"did not complete"* ]]
     rm -f "$AC_SANDBOX/armed" "$SHIM_DIR/git"
     # The remediation (drop the path), then the coordinated re-add, both by hand.
@@ -1079,11 +1147,8 @@ SHIM2
     enable_autoclaim
     reg "$REGDIR" sibling-a
     slug="$(expected_slug feat-auto-claim "$AC_BRANCH")"
-    # The digit 8 or 9 is what an octal read rejects. 8 s is shorter than one
-    # claim takes on Windows, so use 39 s there.
-    budget=08
-    [ "$AC_SLOW" -eq 0 ] || budget=039
-    SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT="$budget" run run_hook "Source/Core/src/Sync/New.cpp"
+    # The digit 8 or 9 is what an octal read rejects.
+    SMATCHET_PLAN_LOCK_AUTOCLAIM_TIMEOUT=089 run run_hook "Source/Core/src/Sync/New.cpp"
     [ "$status" -eq 0 ]
     [[ "$(context_of "$output")" == *"auto-claimed plan-lock '$slug'"* ]]
 }
